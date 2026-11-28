@@ -3,13 +3,14 @@
 //! Its count is the number of streams Vush has open on the connection: from
 //! the moment a hop takes a slot, which it does in the same poll as it hands
 //! h2 its request, until the hop drops the slot, after the stream's last h2
-//! handle. A hop takes a slot only while the count is below the server's
-//! limit, so h2 never has to hold a request until a stream that ended
-//! normally frees. A stream that ends with a reset, because its hop ended
-//! early or the server answered before the upload was done, stays counted
-//! in h2 until the connection's task writes the reset, so a request handed
-//! over just after waits for that write, which h2 makes only while the
-//! socket has room, never for the server to free a stream.
+//! handle. Takes granted but not yet polled count too. A hop takes a slot
+//! only while the count is below the server's limit, so h2 never has to
+//! hold a request until a stream that ended normally frees. A stream that
+//! ends with a reset, because its hop ended early or the server answered
+//! before the upload was done, stays counted in h2 until the connection's
+//! task writes the reset, so a request handed over just after waits for
+//! that write, which h2 makes only while the socket has room, never for the
+//! server to free a stream.
 //!
 //! - **Taking.** [`Gate::take`] joins the queue at once, so takes are served
 //!   in the order they were made, whatever the order of their polls. A take
@@ -19,13 +20,21 @@
 //!   goes straight to the take that has waited longest, so the count doesn't
 //!   change.
 //! - **Limits.** [`Gate::set_limit`] grants waiting takes while the count is
-//!   below the new limit. A lowered limit grants nothing until the count
-//!   falls below it.
+//!   below the new limit. A limit lowered below the count withdraws the
+//!   grants of takes not yet polled, the newest first, until the count is
+//!   down to the limit or no grant is left. A withdrawn take keeps its place
+//!   in the queue, waits from its next poll, and is granted again in turn,
+//!   when a slot frees or the limit rises. Slots already held can't be
+//!   withdrawn, so a request handed to h2 just before a `SETTINGS` lowered
+//!   the limit is past the gate: h2 holds it until a stream frees, and can
+//!   send it after its hop ended. A lowered limit grants nothing until the
+//!   count falls below it.
 //! - **Closing.** [`Gate::close`] gives every take, waiting or made later,
 //!   [`Closed`]. Slots already held still free.
 //!
 //! It is built on a std mutex, held only to change the count and the queue,
-//! never across an `.await`. Wakers are woken after it is released.
+//! never across an `.await`, so a take is withdrawn or polled into its slot,
+//! never both. Wakers are woken after it is released.
 
 use std::collections::VecDeque;
 use std::future::Future;
@@ -60,7 +69,8 @@ struct State {
 
 struct Entry {
     id: u64,
-    /// Counted in `open`: the take gets its slot when it is next polled.
+    /// Counted in `open`: the take gets its slot when it is next polled,
+    /// unless a lowered limit withdraws the grant first.
     granted: bool,
     /// The waker of the take's last `Pending` poll.
     waker: Option<Waker>,
@@ -103,14 +113,16 @@ impl Gate {
         }
     }
 
-    /// Sets the limit, and grants waiting takes while the count is below
-    /// it.
+    /// Sets the limit. A limit below the count withdraws grants not yet
+    /// polled, the newest first, until the count is down to it. Then it
+    /// grants waiting takes while the count is below it.
     pub(crate) fn set_limit(&self, limit: usize) {
         let mut state = self.lock();
         if state.limit == limit {
             return;
         }
         state.limit = limit;
+        state.withdraw();
         let woken = state.admit();
         drop(state);
         wake(woken);
@@ -167,6 +179,20 @@ impl State {
             _ => None,
         };
         woken
+    }
+
+    /// Withdraws the grants of takes not yet polled, the newest first, while
+    /// the count is above the limit. Each keeps its place in the queue, and
+    /// its next poll waits. Its waker was taken when it was granted, so it
+    /// has none to give.
+    fn withdraw(&mut self) {
+        for entry in self.queue.iter_mut().rev().filter(|entry| entry.granted) {
+            if self.open <= self.limit {
+                break;
+            }
+            entry.granted = false;
+            self.open -= 1;
+        }
     }
 
     /// Frees one counted slot, which goes to the take that has waited
@@ -406,6 +432,90 @@ mod tests {
         }
     }
 
+    /// Codex's reproduction. Of a limit of two, one slot is held and one take
+    /// is granted but not yet polled. Lowering the limit to one withdraws
+    /// that grant: the take waits, and its waker is kept, until the held
+    /// slot frees.
+    #[test]
+    fn a_lowered_limit_withdraws_a_grant_not_yet_taken() {
+        let gate = Gate::new(2);
+        let held = slot(&mut gate.take());
+        let mut granted = gate.take();
+        assert_eq!(gate.open(), 2, "granted when made");
+
+        gate.set_limit(1);
+        let woken = Arc::new(Woken::default());
+        let polled =
+            Pin::new(&mut granted).poll(&mut Context::from_waker(&Waker::from(woken.clone())));
+        assert!(polled.is_pending(), "the grant was withdrawn");
+        assert_eq!(gate.open(), 1);
+
+        drop(held);
+        assert!(woken.0.load(Ordering::SeqCst), "the freed slot wakes it");
+        let _slot = slot(&mut granted);
+        assert_eq!(gate.open(), 1);
+    }
+
+    /// Withdrawn grants keep their places, and are granted again in the order
+    /// the takes were made, one per freed slot.
+    #[test]
+    fn withdrawn_grants_are_granted_again_in_order() {
+        let gate = Gate::new(3);
+        let held = slot(&mut gate.take());
+        let (mut g1, mut g2) = (gate.take(), gate.take());
+        let mut queued = gate.take();
+        assert_eq!(gate.open(), 3, "g1 and g2 were granted when made");
+
+        gate.set_limit(1);
+        assert_eq!(gate.open(), 1, "both grants were withdrawn");
+        for take in [&mut g2, &mut g1, &mut queued] {
+            assert!(poll_once(take).is_pending());
+        }
+
+        drop(held);
+        assert!(poll_once(&mut g2).is_pending(), "g1 was made first");
+        assert!(poll_once(&mut queued).is_pending());
+        let s1 = slot(&mut g1);
+        drop(s1);
+        assert!(poll_once(&mut queued).is_pending(), "g2 was made first");
+        let s2 = slot(&mut g2);
+        drop(s2);
+        let _s3 = slot(&mut queued);
+        assert_eq!(gate.open(), 1);
+    }
+
+    /// A limit lowered and then raised again grants a withdrawn take anew.
+    #[test]
+    fn a_raised_limit_grants_a_withdrawn_take_again() {
+        let gate = Gate::new(2);
+        let _held = slot(&mut gate.take());
+        let mut granted = gate.take();
+        gate.set_limit(1);
+        assert!(poll_once(&mut granted).is_pending());
+
+        gate.set_limit(2);
+        let _slot = slot(&mut granted);
+        assert_eq!(gate.open(), 2);
+    }
+
+    /// Slots already held stay held when the limit falls below them. Only
+    /// grants not yet polled are withdrawn.
+    #[test]
+    fn a_lowered_limit_leaves_held_slots_held() {
+        let gate = Gate::new(2);
+        let (one, two) = (slot(&mut gate.take()), slot(&mut gate.take()));
+        gate.set_limit(1);
+        assert_eq!(gate.open(), 2);
+        let mut waiter = gate.take();
+        drop(one);
+        assert!(
+            poll_once(&mut waiter).is_pending(),
+            "the count is at the limit"
+        );
+        drop(two);
+        let _slot = slot(&mut waiter);
+    }
+
     #[test]
     fn closing_wakes_every_waiter_with_closed() {
         let gate = Gate::new(2);
@@ -426,6 +536,22 @@ mod tests {
         assert_eq!(gate.open(), 1, "the held slot");
         drop(held);
         assert_eq!(gate.open(), 0);
+    }
+
+    /// A gate whose only grant is withdrawn has no slot open, so it is idle
+    /// from then.
+    #[test]
+    fn a_withdrawn_last_grant_leaves_the_gate_idle() {
+        let gate = Gate::new(1);
+        let mut granted = gate.take();
+        assert_eq!(gate.idle_since(), None);
+        let before = Instant::now();
+        gate.set_limit(0);
+        assert!(gate.idle_since().is_some_and(|since| since >= before));
+        assert!(poll_once(&mut granted).is_pending());
+        gate.set_limit(1);
+        assert_eq!(gate.idle_since(), None);
+        let _slot = slot(&mut granted);
     }
 
     #[test]
