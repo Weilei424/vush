@@ -326,8 +326,8 @@
   - [x] Vush's own pool serves `http1`, with HTTP/1.1 on hyper's connection API, certain reuse and the idle sweep (plan Task 2).
   - [x] The stream gate serves `http2`. An expired or dropped hop's request never reaches the server, and the connects log goes (plan Task 3).
   - [x] `auto` on the own pool, and hyper-util's client goes, along with "the shared connection attempt failed" (plan Task 4).
-  - [ ] hyper-util's `client-legacy` feature and `tower-service` removed (plan Task 5).
-  - [ ] Documents: `ARCHITECTURE_NOTES.md` §4.3 and §7, the implementation plan, and P7.2's note (plan Task 6).
+  - [x] hyper-util's `client-legacy` feature and `tower-service` removed (plan Task 5).
+  - [x] Documents: `ARCHITECTURE_NOTES.md` §4.3 and §7, the implementation plan, and P7.2's note (plan Task 6).
   - [ ] CI green on all four runners after the user pushes, and Phase 2 marked complete (plan Task 7).
 
 ## Phase 3 Execution Checklist — Scenario interpreter
@@ -382,7 +382,8 @@
 
 - [ ] P7.1 Implement reproducible controlled-target benchmark harness and reference workload fixtures.
 - [ ] P7.2 Compare to k6 with equivalent request loads, connections, protocol, hardware and warmup.
-  - From P2.6: count the connections Vush opens per VU in a back-to-back HTTP/1.1 run, against k6's. hyper-util returns an HTTP/1.1 connection to its pool from a task of its own, so a hop can open a new connection when the idle one isn't back yet. If Vush opens noticeably more than k6, reconsider owning the pool.
+  - From P2.6: compare connection counts with k6's, per VU in a back-to-back HTTP/1.1 run. HTTP/1.1 reuse is certain since P2.7.
+  - Open an extra HTTP/2 connection at the stream limit, as Go's client and k6 do?
 - [ ] P7.3 Measure generator throughput, per-VU CPU/RSS, startup, latency accuracy and queue lag under saturation.
 - [ ] P7.4 Benchmark sleeping VUs at multiple scales, with 100K as aspirational if hardware allows.
 - [ ] P7.5 Profile and optimize measured hotspots with correctness/performance regression checks.
@@ -411,7 +412,7 @@
 - [x] Phase 0: minimal Cargo workspace/crate boundaries and actual repository conventions. Decided 2026-11-01: `crates/vush` (bin), `crates/vush-core`, `crates/vush-http`; toolchain pinned in `rust-toolchain.toml`; CI on Linux x86_64/arm64 and macOS arm64/x86_64.
 - [x] Phase 1: exact source-location validation behavior. Schema names and provisional default limits decided 2026-11-02 (P1.1). Decided 2026-11-03 (P1.2): every error carries a key path and a line and column in both formats, and never quotes a value from the file.
 - [x] Phase 2: where the protocol-neutral executor trait lives. Decided 2026-11-11 (P2.1): `HttpExecutor` in `vush_core::protocol::http`, implemented by `vush-http`, so crate dependencies stay acyclic and `vush-core` has none. The plan compiler's home is decided: `crates/vush-config` (2026-11-02, P1.1), so `crates/vush` doesn't need a library target for it.
-- [x] Phase 2: maintained HTTP/TLS dependencies and retry/pooling implementation. The YAML library is decided: `saphyr-parser` (2026-11-03, P1.2). Retries run in core's attempt loop (decided in P2.1). Decided 2026-11-12 (P2.2 design): hyper + hyper-util with Vush's own connector, rustls with `ring`, and the system's trusted roots. Pooling and retries decided 2026-11-15 (P2.3).
+- [x] Phase 2: maintained HTTP/TLS dependencies and retry/pooling implementation. The YAML library is decided: `saphyr-parser` (2026-11-03, P1.2). Retries run in core's attempt loop (decided in P2.1). Decided 2026-11-12 (P2.2 design), revised 2026-11-27 (P2.7): hyper's connection API for HTTP/1.1 and h2 for HTTP/2, with Vush's own pool and connector, rustls with `ring`, and the system's trusted roots. Pooling and retries decided 2026-11-15 (P2.3).
 - [ ] Phases 3–4: hook failure/cleanup precedence, state reset semantics, VU worker ownership. Also whether `all` and `any` stop at the first decisive condition (the schema example relies on it), whether `vu.id` and `vu.iteration` start at 0 or 1, what exceeding `max_response_size` or `deadline` does, and how `exists` treats JSON `null`.
 - [ ] Whichever phase adds `vush run`: a `--dry-run` that makes every check a run makes before traffic, such as `${env.NAME}` being set and `tls.ca_file` being readable. It never prints the plan's `Debug` output, which holds literal header and body text. Moved from Phase 1 on 2026-11-08.
 - [ ] Phase 5: hard cap vs target request-rate, burst/fairness policy, retry attempt rate, scheduling tick precision, emergency signals.
