@@ -6,6 +6,12 @@
 //! under `http2`, the hops waiting on its connect in progress. The pool's
 //! module docs give the rules. The pool's lock guards every origin. It is
 //! held only to change them, and connections are closed outside it.
+//!
+//! A connect that finishes or is let go, and a hop that stops waiting, drop
+//! their origin if they leave it with nothing. So a pool whose connects all
+//! fail, which stores no connection and never starts its sweep, keeps no
+//! origin for them. The sweep drops the other origins left with nothing. An
+//! origin with nothing is the same to every rule as no origin.
 
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
@@ -265,6 +271,7 @@ impl Pool {
                 .origins
                 .get_mut(&key)
                 .and_then(|origin| origin.take_waiter(starter));
+            state.tidy(&key);
             match giver {
                 Some(giver) => giver.give(Offer::Fresh(result)).err().and_then(Offer::h1),
                 None => result.ok().and_then(Lent::h1),
@@ -295,7 +302,7 @@ impl Pool {
         let runtime = Handle::try_current().ok();
         let (offers, unused, stale, start) = {
             let mut state = self.lock();
-            let origin = state.origins.entry(key).or_default();
+            let origin = state.origins.entry(key.clone()).or_default();
             let stale = origin.take_stale_h2(Instant::now());
             let place = |conn: &Arc<H2Conn>| Lent::H2(conn.clone(), conn.link.gate.take());
             // Places taken under the lock, so no hop that finds the
@@ -335,6 +342,7 @@ impl Pool {
                     (offers, None, true)
                 }
             };
+            state.tidy(&key);
             (
                 offers,
                 unused,
@@ -373,10 +381,12 @@ impl Pool {
         let gone = {
             let mut state = self.lock();
             let origin = state.origins.get_mut(key);
-            match owed {
+            let gone = match owed {
                 Owed::Starter(id) => (origin.and_then(|origin| origin.take_waiter(id)), None),
                 Owed::Waiters => (None, origin.and_then(|origin| origin.connecting.take())),
-            }
+            };
+            state.tidy(key);
+            gone
         };
         drop(gone);
     }
@@ -385,10 +395,12 @@ impl Pool {
     fn forget(&self, key: &Key, id: u64) {
         let gone = {
             let mut state = self.lock();
-            state
+            let gone = state
                 .origins
                 .get_mut(key)
-                .and_then(|origin| origin.take_waiter(id))
+                .and_then(|origin| origin.take_waiter(id));
+            state.tidy(key);
+            gone
         };
         drop(gone);
     }
@@ -492,7 +504,7 @@ impl Pool {
         let runtime = Handle::try_current().ok();
         let (offers, replaced, start) = {
             let mut state = self.lock();
-            let origin = state.origins.entry(key).or_default();
+            let origin = state.origins.entry(key.clone()).or_default();
             let waiters = origin.connecting.take().unwrap_or_default();
             // Only one connect runs at a time, so nothing is replaced.
             let (stored, replaced) = match &result {
@@ -511,6 +523,7 @@ impl Pool {
                     (giver, offer)
                 })
                 .collect();
+            state.tidy(&key);
             (
                 offers,
                 replaced,
@@ -566,6 +579,14 @@ impl State {
     #[cfg(test)]
     pub(super) fn origins(&self) -> usize {
         self.origins.len()
+    }
+
+    /// Drops `key`'s origin if it holds nothing. It holds no connection or
+    /// giver then, so it can drop under the lock.
+    fn tidy(&mut self, key: &Key) {
+        if self.origins.get(key).is_some_and(Origin::is_empty) {
+            self.origins.remove(key);
+        }
     }
 
     /// Gives `conn` to the longest-waiting hop for `key`, or else stores it
@@ -633,7 +654,7 @@ impl Origin {
         if this { self.h2.take() } else { None }
     }
 
-    /// Whether the origin holds nothing, so the sweep can drop it.
+    /// Whether the origin holds nothing, so it can be dropped.
     fn is_empty(&self) -> bool {
         self.idle.is_empty()
             && self.waiters.is_empty()
@@ -772,7 +793,7 @@ mod tests {
     use vush_core::plan::HttpVersion;
     use vush_core::protocol::{Failure, FailureKind, FailureStage};
 
-    use crate::client::{Hop, new_pool};
+    use crate::client::{Hop, Pool, new_pool};
     use crate::connector::{Connector, Resolver};
     use crate::stage::StageMarker;
     use crate::tls::{Verification, client_config};
@@ -802,11 +823,75 @@ mod tests {
         (connector, calls)
     }
 
+    /// A connector for `version` whose every lookup fails at once.
+    fn failing(version: HttpVersion) -> Connector {
+        let resolver: Resolver =
+            Arc::new(|_, _| Box::pin(async { Err(std::io::Error::other("no such host")) }));
+        let tls = client_config(Verification::Roots(RootCertStore::empty()), version);
+        Connector::with_resolver(tls, version, Duration::from_secs(30), resolver)
+    }
+
+    /// Sends a `GET` to `url` through `pool` and gives its failure, if any.
+    async fn failure(pool: &Pool, url: &str) -> Option<Failure> {
+        let marker = Arc::new(StageMarker::new());
+        let sent = Arc::default();
+        let mut handed = None;
+        let request = Request::get(url).body(Bytes::new()).unwrap();
+        let hop = Hop {
+            marker: &marker,
+            sent: &sent,
+            handed: &mut handed,
+        };
+        pool.send(request, hop).await.err()
+    }
+
+    /// Hops to three hosts whose connects all fail leave no origin behind.
+    /// The pool never stores a connection, so its sweep never starts and
+    /// can't drop them.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn failed_connects_leave_no_origin_behind() {
+        for version in [HttpVersion::Http1, HttpVersion::Http2, HttpVersion::Auto] {
+            let pool = new_pool(failing(version), version);
+            for host in ["a", "b", "c"] {
+                let failed = failure(&pool, &format!("http://{host}.vush.test/")).await;
+                assert_eq!(
+                    failed.map(|failure| failure.kind),
+                    Some(FailureKind::Dns),
+                    "{version:?}"
+                );
+            }
+            assert_eq!(pool.origins(), 0, "{version:?}");
+        }
+    }
+
+    /// A hop dropped while it waits for its connect leaves no origin behind
+    /// under `http1` and `auto`, where the origin doesn't hold the connect.
+    /// Under `http2`, the origin holds its connect in progress, which later
+    /// hops wait on, so it stays.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_hop_that_stops_waiting_leaves_no_origin_behind() {
+        for (version, left) in [
+            (HttpVersion::Http1, 0),
+            (HttpVersion::Auto, 0),
+            (HttpVersion::Http2, 1),
+        ] {
+            // Its first lookup never ends.
+            let (connector, _) = flaky(version);
+            let pool = new_pool(connector, version);
+            let mut hop = Box::pin(failure(&pool, "http://flaky.vush.test/"));
+            let polled = std::future::poll_fn(|cx| Poll::Ready(hop.as_mut().poll(cx))).await;
+            assert!(polled.is_pending(), "{version:?}");
+            drop(hop);
+            assert_eq!(pool.origins(), left, "{version:?}");
+        }
+    }
+
     /// A hop starts its connect on a runtime that then shuts down, which
     /// drops the connect's task before it settles. The hop doesn't wait on
     /// it until its deadline: it starts one connect anew, whose lookup fails
     /// at once. Under `http2`, this frees the origin's connect in progress,
-    /// which every later hop would otherwise have waited on.
+    /// which every later hop would otherwise have waited on. Letting the hop
+    /// go leaves no origin behind.
     #[test]
     fn a_hop_whose_connect_was_dropped_connects_again() {
         for version in [HttpVersion::Http2, HttpVersion::Auto] {
@@ -839,6 +924,7 @@ mod tests {
                 .expect("the connect looked the host up");
             });
             drop(doomed);
+            assert_eq!(pool.origins(), 0, "{version:?}: the let-go left its origin");
 
             let outcome = runtime()
                 .block_on(async { tokio::time::timeout(Duration::from_secs(5), hop).await })
