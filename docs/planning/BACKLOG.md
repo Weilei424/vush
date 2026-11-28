@@ -325,7 +325,7 @@
   - [x] Pin what a server receives on each version, before the switch (plan Task 1).
   - [x] Vush's own pool serves `http1`, with HTTP/1.1 on hyper's connection API, certain reuse and the idle sweep (plan Task 2).
   - [x] The stream gate serves `http2`. An expired or dropped hop's request never reaches the server, and the connects log goes (plan Task 3).
-  - [ ] `auto` on the own pool, and hyper-util's client goes, along with "the shared connection attempt failed" (plan Task 4).
+  - [x] `auto` on the own pool, and hyper-util's client goes, along with "the shared connection attempt failed" (plan Task 4).
   - [ ] hyper-util's `client-legacy` feature and `tower-service` removed (plan Task 5).
   - [ ] Documents: `ARCHITECTURE_NOTES.md` §4.3 and §7, the implementation plan, and P7.2's note (plan Task 6).
   - [ ] CI green on all four runners after the user pushes, and Phase 2 marked complete (plan Task 7).
