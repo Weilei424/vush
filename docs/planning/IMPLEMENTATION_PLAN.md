@@ -83,6 +83,7 @@ A root `AGENTS.md`, `CLAUDE.md`, or `GEMINI.md` is required by the user's planni
 3. Make per-request credentials/cookies explicit; never globally share per-VU secrets through the transport pool.
 4. Support redirects, finite timeouts, opt-in retry policy, body-size limit and safe diagnostics.
 5. Exercise an in-process local HTTP test server with delayed, chunked, oversized, redirecting, TLS/HTTP2 and error responses.
+6. (P2.7) Own the connection pool: HTTP/1.1 on hyper's connection API and HTTP/2 on h2, with a stream gate in front of each HTTP/2 connection, so a hop that ends while it waits for a stream never sends its request, and HTTP/1.1 reuse is certain for hops in a row.
 
 **Success criteria:** Correct request and response behavior; keepalive/pooling observable in fixtures; no accidental state leakage; timeouts/oversize/retry behavior verified; no external service needed for tests.
 
