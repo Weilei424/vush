@@ -33,8 +33,9 @@
 //!   [`Closed`]. Slots already held still free.
 //!
 //! It is built on a std mutex, held only to change the count and the queue,
-//! never across an `.await`, so a take is withdrawn or polled into its slot,
-//! never both. Wakers are woken after it is released.
+//! never across an `.await`. Withdrawal and polling both run under it, so a
+//! take is withdrawn or polled into its slot, never both. Wakers are woken
+//! after it is released.
 
 use std::collections::VecDeque;
 use std::future::Future;
