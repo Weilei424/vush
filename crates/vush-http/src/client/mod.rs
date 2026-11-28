@@ -58,10 +58,11 @@
 //!   connection, which hyper then closes. An HTTP/2 stream's slot frees at
 //!   the end of its body.
 //!
-//! A task started with the pool's first stored connection sweeps the pool
-//! every [`IDLE_TIMEOUT`]. Like every task the pool starts, it holds the pool
-//! weakly, so dropping the pool drops its connections, which hyper and h2
-//! then close.
+//! A task started with the first connection the pool stores on a runtime
+//! sweeps the pool every [`IDLE_TIMEOUT`]. If the task drops with its
+//! runtime, the next connection stored on a runtime starts another. Like
+//! every task the pool starts, it holds the pool weakly, so dropping the
+//! pool drops its connections, which hyper and h2 then close.
 //!
 //! A pool's lock is never held across an `.await`, or while calling into
 //! hyper or h2: connections are checked, cloned and dropped outside it.
@@ -356,13 +357,18 @@ impl Pool {
     }
 
     /// Starts the task that sweeps the pool every [`IDLE_TIMEOUT`]. It holds
-    /// the pool weakly, so it ends once the pool is gone.
+    /// the pool weakly, so it ends once the pool is gone. Its guard clears
+    /// the pool's flag when the task's future drops: when it ends, or with
+    /// its runtime, even before its first poll.
     fn start_sweeping(&self, runtime: &Handle) {
-        let pool = Arc::downgrade(&self.shared);
+        let sweeping = Sweeping {
+            pool: Arc::downgrade(&self.shared),
+        };
+        // The guard moves into the future, so it drops with it.
         runtime.spawn(async move {
             loop {
                 tokio::time::sleep(IDLE_TIMEOUT).await;
-                let Some(pool) = Pool::upgrade(&pool) else {
+                let Some(pool) = Pool::upgrade(&sweeping.pool) else {
                     return;
                 };
                 pool.sweep(Instant::now());
@@ -386,6 +392,12 @@ impl Pool {
         self.lock().origins()
     }
 
+    /// Whether the pool's sweep is running.
+    #[cfg(test)]
+    fn sweeping(&self) -> bool {
+        self.lock().sweeping()
+    }
+
     /// The pool `shared` points to, if it is still there.
     fn upgrade(shared: &Weak<Shared>) -> Option<Self> {
         shared.upgrade().map(|shared| Self { shared })
@@ -396,6 +408,22 @@ impl Pool {
             .state
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// The sweep's hold on its pool. Dropped with the sweep's future, it clears
+/// the pool's flag, so the next connection stored on a runtime starts a new
+/// sweep. With the pool gone, it does nothing.
+struct Sweeping {
+    pool: Weak<Shared>,
+}
+
+impl Drop for Sweeping {
+    fn drop(&mut self) {
+        if let Some(pool) = Pool::upgrade(&self.pool) {
+            // Drops nothing under the lock.
+            pool.lock().sweep_ended();
+        }
     }
 }
 
@@ -765,6 +793,34 @@ mod tests {
         for addr in [a, b] {
             assert!(hop(&pool, addr).await.setup.is_some(), "a new connection");
         }
+    }
+
+    fn runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+
+    /// A pool that outlives the runtime its sweep ran on starts a new sweep
+    /// with the next connection it stores on another. The sweep's task drops
+    /// with its runtime, and the flag goes with it.
+    #[test]
+    fn a_sweep_dropped_with_its_runtime_starts_again() {
+        let pool = pool(HttpVersion::Http1);
+        let first = runtime();
+        first.block_on(async {
+            assert!(!pool.sweeping());
+            hop(&pool, spawn_h1().await).await;
+            assert!(pool.sweeping(), "the first stored connection starts it");
+        });
+        drop(first);
+        assert!(!pool.sweeping(), "the sweep ended with its runtime");
+
+        runtime().block_on(async {
+            hop(&pool, spawn_h1().await).await;
+            assert!(pool.sweeping(), "a connection stored on the next starts it");
+        });
     }
 
     /// Reusing an HTTP/1.1 connection starts its idle clock again. Both
