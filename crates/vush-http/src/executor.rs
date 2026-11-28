@@ -187,6 +187,11 @@ pub(crate) enum Transport {
 ///     takes back a stream given to a waiting hop that hasn't used it yet,
 ///     but a server that lowers its limit can still be sent a request handed
 ///     to h2 just before, after its hop ended.
+///   - **The deadline at hand-over.** A hop checks its deadline just before
+///     it hands its request to a connection, in the same poll. Once it has
+///     passed, the hop hands nothing over and fails as `timeout` in
+///     `connect`, naming no connection, even when a connection or a stream
+///     came free in the poll its timer fires in.
 ///   - **A request turned down unsent.** A connection that closes or dies
 ///     before it takes the request, or that sent `GOAWAY`, sends the hop to
 ///     another connection, while a draining one finishes its open streams.
@@ -363,7 +368,7 @@ impl Executor {
         // head, and itself under HTTP/2, when h2 takes the request.
         let marker = Arc::new(StageMarker::new());
         marker.set(FailureStage::Connect);
-        let hop = self.drive(sending, &marker, progress, jar);
+        let hop = self.drive(sending, &marker, deadline, progress, jar);
         let mut hop = std::pin::pin!(hop);
         let outcome = match deadline {
             None => hop.await,
@@ -383,13 +388,15 @@ impl Executor {
 
     /// Sends the request through its pool, waits for its head, and reads the
     /// response with [`Executor::read_response`]. The pool names, in
-    /// `progress.handed`, the connection it hands the request to. `jar` is
-    /// the session's jar, if it has one, with the target the head's
-    /// `Set-Cookie` values are stored against.
+    /// `progress.handed`, the connection it hands the request to, and hands
+    /// it none once `deadline` has passed. `jar` is the session's jar, if it
+    /// has one, with the target the head's `Set-Cookie` values are stored
+    /// against.
     async fn drive(
         &self,
         sending: Sending<'_>,
         marker: &Arc<StageMarker>,
+        deadline: Option<Instant>,
         progress: &mut Progress,
         jar: Option<(&mut Jar, &Target)>,
     ) -> Result<HttpResponse, Failure> {
@@ -402,6 +409,7 @@ impl Executor {
             marker,
             sent,
             handed: &mut progress.handed,
+            deadline,
         };
         let head = pool.send(request, hop).await?;
         marker.set(FailureStage::Body);
