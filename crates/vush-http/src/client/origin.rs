@@ -44,7 +44,10 @@ pub(super) struct State {
     /// The ID of the next hop to wait.
     next_waiter: u64,
     /// Whether the sweep's task is running: set when it starts, and cleared
-    /// when it ends or drops with its runtime.
+    /// when it ends or drops with its runtime. A connection stored on a newer
+    /// runtime while an older runtime's sweep still runs starts none, so if
+    /// that older runtime then ends and nothing more is stored, nothing sweeps
+    /// the newer runtime's idle connections. Vush's CLI runs one runtime.
     sweeping: bool,
 }
 
