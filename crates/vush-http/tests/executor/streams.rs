@@ -118,7 +118,7 @@ async fn an_expired_hop_granted_a_stream_never_sends(version: HttpVersion) {
         _ = &mut a => panic!("the held hop ended"),
         path = server.arrival() => assert_eq!(path, "/hold-first"),
     }
-    let timeout = Duration::from_millis(100);
+    let timeout = Duration::from_millis(300);
     let mut b = owned(&executor, get(format!("https://{addr}/expired")), timeout);
     assert!(poll_once(&mut b).await.is_pending(), "b waits at the gate");
     // b's deadline is at most `timeout` after its first poll. This waits
