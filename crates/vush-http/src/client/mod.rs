@@ -624,4 +624,30 @@ mod tests {
             assert!(hop(&pool, addr).await.setup.is_some(), "a new connection");
         }
     }
+
+    /// Reusing an HTTP/1.1 connection starts its idle clock again. Both
+    /// connections are idle at `t0`, and only `b`'s is used after it, so a
+    /// sweep 90 s after `t0` closes `a`'s and keeps `b`'s, which the next hop
+    /// to `b` takes.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn reuse_restarts_an_http1_connections_idle_clock() {
+        let (a, b) = (spawn_h1().await, spawn_h1().await);
+        let pool = pool(HttpVersion::Http1);
+        for addr in [a, b] {
+            assert!(hop(&pool, addr).await.setup.is_some());
+        }
+        let t0 = Instant::now();
+        assert!(
+            hop(&pool, b).await.setup.is_none(),
+            "b's connection was reused"
+        );
+
+        pool.sweep(t0 + IDLE_TIMEOUT);
+        assert_eq!(pool.origins(), 1, "only a's connection was closed");
+        assert!(
+            hop(&pool, b).await.setup.is_none(),
+            "b's connection was kept"
+        );
+        assert!(hop(&pool, a).await.setup.is_some(), "a new connection to a");
+    }
 }
