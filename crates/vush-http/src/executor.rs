@@ -1299,7 +1299,8 @@ mod tests {
         // Its connect waits on the lookup that never ends.
         let mut connecting = Box::pin(executor.send(&mut s1, &request, NAMED_TIMEOUT));
         assert!(poll_once(&mut connecting).await.is_pending());
-        // A waiter, because `connecting` holds the connecting lock.
+        // It waits on the origin's connect in progress, which `connecting`
+        // started.
         let mut waiting = Box::pin(executor.send(&mut s2, &request, NAMED_TIMEOUT));
         assert!(poll_once(&mut waiting).await.is_pending());
 
@@ -1312,7 +1313,8 @@ mod tests {
         assert_eq!(first.outcome.as_ref().unwrap_err(), &timed_out);
         assert_eq!(first.connection, None);
 
-        // This hop takes the free lock, and its lookup fails at once.
+        // That connect has failed, so this hop starts one of its own, and
+        // its lookup fails at once.
         let later = executor.send(&mut s3, &request, NAMED_TIMEOUT).await;
         assert_eq!(
             later.outcome.as_ref().unwrap_err(),
