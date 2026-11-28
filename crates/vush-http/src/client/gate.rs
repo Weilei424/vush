@@ -8,7 +8,8 @@
 //! normally frees. A stream that ends with a reset, because its hop ended
 //! early or the server answered before the upload was done, stays counted
 //! in h2 until the connection's task writes the reset, so a request handed
-//! over just after waits for that write, never for the server.
+//! over just after waits for that write, which h2 makes only while the
+//! socket has room, never for the server to free a stream.
 //!
 //! - **Taking.** [`Gate::take`] joins the queue at once, so takes are served
 //!   in the order they were made, whatever the order of their polls. A take
