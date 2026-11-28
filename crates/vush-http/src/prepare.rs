@@ -128,10 +128,10 @@ pub(crate) fn prepare(request: &HttpRequest) -> Result<Prepared, Failure> {
         // `from_bytes` refuses 0x00-0x1F except tab, and 0x7F.
         let value = HeaderValue::from_bytes(value.as_bytes())
             .map_err(|_| invalid(text::HEADER_VALUE_CONTROL))?;
-        // hyper and hyper-util add `Host` and `Content-Length` with calls
-        // that panic if the map would have to grow past its largest size.
-        // The cap keeps every request far below that, even when names
-        // collide in the map's hash.
+        // The pool's `client::h1::shape` adds `Host`, and hyper adds
+        // `Content-Length`, with calls that panic if the map would have to
+        // grow past its largest size. The cap keeps every request far below
+        // that, even when names collide in the map's hash.
         if headers.keys_len() == MAX_REQUEST_HEADERS && !headers.contains_key(&name) {
             return Err(too_many());
         }
@@ -528,7 +528,7 @@ mod tests {
         names
     }
 
-    /// What hyper-util and hyper do to the map after `prepare`, with the
+    /// What Vush's pool and hyper do to the map after `prepare`, with the
     /// same calls, which panic when the map can't grow.
     fn add_like_hyper(headers: &mut HeaderMap) {
         headers
