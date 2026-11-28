@@ -11,7 +11,8 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
+use std::task::Poll;
+use std::time::{Duration, Instant};
 
 use tokio::task::JoinHandle;
 use vush_core::plan::HttpVersion;
@@ -91,6 +92,70 @@ async fn an_expired_hop_never_reaches_the_server_over_http2() {
 #[tokio::test(flavor = "multi_thread")]
 async fn an_expired_hop_never_reaches_the_server_over_auto() {
     an_expired_hop_never_reaches_the_server(HttpVersion::Auto).await;
+}
+
+/// Codex's second scenario (ruling R14). A hop waits at the gate behind the
+/// connection's one stream, and its deadline passes before the stream frees.
+/// The freed stream goes to it, and its next poll takes the slot before its
+/// timer can fire. It hands h2 nothing: it fails as `timeout` in `connect`,
+/// naming no connection, and its request never reaches the server.
+///
+/// The held hop is driven on the test's own task, so its slot frees, and the
+/// waiting hop's place is granted, in a poll the test makes.
+async fn an_expired_hop_granted_a_stream_never_sends(version: HttpVersion) {
+    let ca = TestCa::generate();
+    let mut server = spawn_h2_streams(Some(1), Some(&ca)).await;
+    let addr = server.addr;
+    let executor = Arc::new(trusting(&ca, version));
+
+    let mut a = owned(
+        &executor,
+        get(format!("https://{addr}/hold-first")),
+        TIMEOUT,
+    );
+    tokio::select! {
+        biased;
+        _ = &mut a => panic!("the held hop ended"),
+        path = server.arrival() => assert_eq!(path, "/hold-first"),
+    }
+    let timeout = Duration::from_millis(100);
+    let mut b = owned(&executor, get(format!("https://{addr}/expired")), timeout);
+    assert!(poll_once(&mut b).await.is_pending(), "b waits at the gate");
+    // b's deadline is at most `timeout` after its first poll. This waits
+    // until it has passed, and 10 ms more, past the timer's 1 ms tick, so
+    // b's timer is due too, as in Codex's scenario: the hop must not need
+    // it. It waits for a condition, and times nothing.
+    let passed = Instant::now() + timeout + Duration::from_millis(10);
+    while Instant::now() < passed {
+        tokio::task::yield_now().await;
+    }
+
+    server.release("/hold-first");
+    let a = a.await;
+    response(&a);
+    let Poll::Ready(b) = poll_once(&mut b).await else {
+        panic!("b still waits, though a's stream went to it");
+    };
+    assert_eq!(failure(&b), (FailureKind::Timeout, FailureStage::Connect));
+    assert_eq!(b.connection, None);
+    assert!(b.timing.setup.is_none());
+
+    let c = send(&executor, &get(format!("https://{addr}/control"))).await;
+    response(&c);
+    assert_eq!(c.connection, a.connection);
+    assert_eq!(server.received(), ["/hold-first", "/control"]);
+    assert_eq!(server.most_open(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_expired_hop_granted_a_stream_never_sends_over_http2() {
+    an_expired_hop_granted_a_stream_never_sends(HttpVersion::Http2).await;
+}
+
+/// ALPN picks `h2`, so the same holds under `auto`.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_expired_hop_granted_a_stream_never_sends_over_auto() {
+    an_expired_hop_granted_a_stream_never_sends(HttpVersion::Auto).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
