@@ -38,6 +38,12 @@
 //!   in `connect` and naming no connection. In the poll that gives it a
 //!   slot, it hands h2 its request, so a hop that ends while it waits never
 //!   sends it.
+//! - **Deadlines.** Just before it hands its request over, in the same poll,
+//!   a hop checks its deadline. A hop past it hands nothing over, names no
+//!   connection, and fails as `timeout` in `connect`: its HTTP/1.1
+//!   connection, unused, goes back to the pool, and its HTTP/2 slot to the
+//!   next hop at the gate. So a hop whose timer would fire in the poll that
+//!   gives it a connection or a slot never sends its request.
 //! - **Unsent requests.** A request that never reached its connection, because
 //!   the connection closed, died, or was retired by a `GOAWAY`, goes to
 //!   another connection, or fails the hop as `connection_closed` in
@@ -82,7 +88,7 @@ use self::gate::Take;
 use self::h2::{Exchange, H2Body, H2Conn};
 use self::origin::{H1Conn, Key, Lent, State, close_h2};
 use crate::body::CountingBody;
-use crate::classify::classify;
+use crate::classify::{classify, timeout};
 use crate::connector::{ConnInfo, Connector};
 use crate::executor::IDLE_TIMEOUT;
 use crate::stage::{StageMarker, Unwritten};
@@ -101,6 +107,19 @@ pub(crate) struct Hop<'a> {
     pub sent: &'a Arc<AtomicU64>,
     /// The connection the request is handed to, set by the pool.
     pub handed: &'a mut Option<Handed>,
+    /// The hop's deadline, if it has one: the std `Instant` the executor
+    /// times the hop against. The pool checks it just before it hands the
+    /// request over, and a hop past it hands nothing over and fails as
+    /// `timeout` in `connect`.
+    pub deadline: Option<Instant>,
+}
+
+impl Hop<'_> {
+    /// Whether the hop's deadline has passed, so it must hand nothing over.
+    fn expired(&self) -> bool {
+        self.deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
+    }
 }
 
 /// The connection a request was handed to.
@@ -228,9 +247,11 @@ impl Pool {
 
     /// Sends `request` on the HTTP/1.1 connection `conn`, once hyper is
     /// ready for it, and waits for the head. hyper is handed a copy, shaped
-    /// for HTTP/1.1 (see [`h1_request`]). It gives `None` when the request
-    /// never reached the connection and [`after_unsent`] sends the hop on to
-    /// another.
+    /// for HTTP/1.1 (see [`h1_request`]). A hop whose deadline has passed by
+    /// then hands it nothing and fails as `timeout` in `connect`, and the
+    /// connection, unused, goes back to the pool. It gives `None` when the
+    /// request never reached the connection and [`after_unsent`] sends the
+    /// hop on to another.
     async fn try_h1(
         &self,
         key: &Key,
@@ -248,11 +269,18 @@ impl Pool {
             // It closed before it took the request.
             return after_unsent(fresh, false).map_or(Ok(None), Err);
         };
+        let copy = h1_request(request, hop);
+        if hop.expired() {
+            // The copy drops without moving the hop to `headers`.
+            disarm(&copy);
+            self.put(key.clone(), conn);
+            return Err(timeout(FailureStage::Connect));
+        }
         *hop.handed = Some(Handed {
             info: conn.info.clone(),
             setup: conn.info.take_setup(),
         });
-        match conn.sender.send(h1_request(request, hop)).await {
+        match conn.sender.send(copy).await {
             Ok(head) => {
                 let lease = Lease {
                     pool: Arc::downgrade(&self.shared),
@@ -269,9 +297,7 @@ impl Pool {
             Err(h1::Refused::Unsent(back)) => {
                 *hop.handed = None;
                 // The copy drops without moving the hop to `headers`.
-                if let Some(mark) = back.extensions().get::<Unwritten>() {
-                    mark.disarm();
-                }
+                disarm(&back);
                 after_unsent(fresh, false).map_or(Ok(None), Err)
             }
             Err(h1::Refused::Failed(error)) => Err(classify(&error, FailureStage::Headers)),
@@ -280,10 +306,12 @@ impl Pool {
 
     /// Sends `request` on the HTTP/2 connection `conn` and waits for the
     /// head. The hop waits at the connection's gate for `take`, in `connect`,
-    /// and hands h2 the request in the poll that gives it a slot. Its body
-    /// then goes out inside the hop, counted into `hop.sent`. It gives `None`
-    /// when the request never reached h2 and [`after_unsent`] sends the hop
-    /// on to another connection.
+    /// and hands h2 the request in the poll that gives it a slot. A hop whose
+    /// deadline has passed by then hands h2 nothing and fails as `timeout` in
+    /// `connect`, and its slot goes to the next hop. The body goes out inside
+    /// the hop, counted into `hop.sent`. It gives `None` when the request
+    /// never reached h2 and [`after_unsent`] sends the hop on to another
+    /// connection.
     async fn try_h2(
         &self,
         key: &Key,
@@ -296,7 +324,13 @@ impl Pool {
             // The connection was retired while the hop waited.
             return after_unsent(fresh, conn.link.drained()).map_or(Ok(None), Err);
         };
-        // In the same poll as the slot, so the hop can't end in between.
+        // In the same poll as the slot, with no `.await` in between, so the
+        // hop can't end before h2 takes the request, or take it once its
+        // deadline has passed.
+        if hop.expired() {
+            drop(slot);
+            return Err(timeout(FailureStage::Connect));
+        }
         let opened = match conn.open(request) {
             Ok(opened) => opened,
             Err(refused) => {
@@ -385,6 +419,14 @@ fn h1_request(request: &Request<Bytes>, hop: &Hop<'_>) -> Request<CountingBody> 
     copy.extensions_mut()
         .insert(Unwritten::new(hop.marker.clone()));
     copy
+}
+
+/// Disarms the mark of `request`, a copy that never reached hyper's
+/// connection, so it drops without moving the hop to `headers`.
+fn disarm(request: &Request<CountingBody>) {
+    if let Some(mark) = request.extensions().get::<Unwritten>() {
+        mark.disarm();
+    }
 }
 
 /// A connection a hop holds until hyper is ready for its request. If the
@@ -513,14 +555,14 @@ mod tests {
     use std::convert::Infallible;
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
     use std::sync::Arc;
-    use std::sync::atomic::AtomicU64;
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
 
     use bytes::Bytes;
     use http::{Request, Response};
     use http_body_util::{BodyExt, Full};
     use hyper::service::service_fn;
-    use hyper_util::rt::TokioIo;
+    use hyper_util::rt::{TokioExecutor, TokioIo};
     use rustls::RootCertStore;
     use tokio::net::TcpListener;
     use vush_core::plan::HttpVersion;
@@ -581,28 +623,127 @@ mod tests {
         new_pool(connector, version)
     }
 
-    /// Sends a `GET` to `addr` through `pool` and reads the body to its end,
-    /// which gives the connection back. It gives what the request was
-    /// handed to.
-    pub(super) async fn hop(pool: &Pool, addr: SocketAddr) -> Handed {
+    /// A plaintext server on 127.0.0.1 that answers every request `200`, with
+    /// the count of requests that reached it: over HTTP/1.1, or under
+    /// `http2` over HTTP/2 with prior knowledge and a limit of one stream.
+    pub(super) async fn spawn_counted(version: HttpVersion) -> (SocketAddr, Arc<AtomicUsize>) {
+        let listener = TcpListener::bind((IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let requests = Arc::new(AtomicUsize::new(0));
+        let counted = requests.clone();
+        tokio::spawn(async move {
+            while let Ok((tcp, _)) = listener.accept().await {
+                let counted = counted.clone();
+                tokio::spawn(async move {
+                    let service = service_fn(move |_| {
+                        counted.fetch_add(1, Ordering::SeqCst);
+                        async { Ok::<_, Infallible>(Response::new(Full::new(Bytes::new()))) }
+                    });
+                    let io = TokioIo::new(tcp);
+                    let _ = if version == HttpVersion::Http2 {
+                        hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                            .max_concurrent_streams(1)
+                            .serve_connection(io, service)
+                            .await
+                    } else {
+                        hyper::server::conn::http1::Builder::new()
+                            .serve_connection(io, service)
+                            .await
+                    };
+                });
+            }
+        });
+        (addr, requests)
+    }
+
+    /// Sends a `GET` to `url` through `pool`, timed against `deadline`, and
+    /// reads the body to its end, which gives the connection back. It gives
+    /// the hop's outcome and what the request was handed to, if anything.
+    pub(super) async fn try_hop(
+        pool: &Pool,
+        url: &str,
+        deadline: Option<Instant>,
+    ) -> (Result<(), Failure>, Option<Handed>) {
         let marker = Arc::new(StageMarker::new());
         marker.set(FailureStage::Connect);
         let sent = Arc::new(AtomicU64::new(0));
         let mut handed = None;
-        let request = Request::get(format!("http://{addr}/"))
-            .body(Bytes::new())
-            .unwrap();
+        let request = Request::get(url).body(Bytes::new()).unwrap();
         let hop = Hop {
             marker: &marker,
             sent: &sent,
             handed: &mut handed,
+            deadline,
         };
-        let response = pool.send(request, hop).await.expect("the hop succeeds");
-        let mut body = response.into_body();
-        while let Some(frame) = body.frame().await {
-            frame.expect("the body arrives whole");
-        }
+        let outcome = match pool.send(request, hop).await {
+            Ok(response) => {
+                let mut body = response.into_body();
+                while let Some(frame) = body.frame().await {
+                    frame.expect("the body arrives whole");
+                }
+                Ok(())
+            }
+            Err(failure) => Err(failure),
+        };
+        (outcome, handed)
+    }
+
+    /// Sends a `GET` to `addr` through `pool` and reads the body to its end,
+    /// which gives the connection back. It gives what the request was
+    /// handed to.
+    pub(super) async fn hop(pool: &Pool, addr: SocketAddr) -> Handed {
+        let (outcome, handed) = try_hop(pool, &format!("http://{addr}/"), None).await;
+        outcome.expect("the hop succeeds");
         handed.expect("the request was handed to a connection")
+    }
+
+    /// A hop whose deadline has passed by the time its connection is free
+    /// hands it nothing: it fails as `timeout` in `connect` and names no
+    /// connection. Under HTTP/1.1 the connection, unused, goes back to the
+    /// pool, where the next hop takes it. Under HTTP/2 the slot goes on, so
+    /// the next hop gets the server's one stream.
+    async fn an_expired_hop_hands_nothing_over(version: HttpVersion) {
+        let (addr, requests) = spawn_counted(version).await;
+        let pool = pool(version);
+        let url = format!("http://{addr}/");
+        let first = hop(&pool, addr).await;
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+
+        // Passed by the time the pool checks it.
+        let (outcome, handed) = try_hop(&pool, &url, Some(Instant::now())).await;
+        assert_eq!(
+            outcome,
+            Err(Failure {
+                kind: FailureKind::Timeout,
+                stage: FailureStage::Connect,
+                message: "the hop ran out of time",
+            }),
+            "{version:?}"
+        );
+        assert!(handed.is_none(), "{version:?}: no connection is named");
+
+        let next = tokio::time::timeout(Duration::from_secs(5), hop(&pool, addr))
+            .await
+            .unwrap_or_else(|_| panic!("{version:?}: the next hop got no connection"));
+        assert_eq!(next.info.id, first.info.id, "{version:?}");
+        assert!(next.setup.is_none(), "{version:?}");
+        assert_eq!(
+            requests.load(Ordering::SeqCst),
+            2,
+            "{version:?}: the expired hop's request never reached the server"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_expired_hop_hands_an_http1_connection_nothing() {
+        an_expired_hop_hands_nothing_over(HttpVersion::Http1).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_expired_hop_hands_an_http2_stream_nothing() {
+        an_expired_hop_hands_nothing_over(HttpVersion::Http2).await;
     }
 
     #[tokio::test(flavor = "multi_thread")]
