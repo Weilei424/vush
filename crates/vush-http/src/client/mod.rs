@@ -25,8 +25,9 @@
 //!   none, it waits on the origin's connect in progress, or starts one on a
 //!   task of its own. The connect serves every hop waiting on it, even when
 //!   the hop that started it is dropped, and each gets the connect's own
-//!   failure. The hops take their places at the connection's gate in the
-//!   order they asked.
+//!   failure. A hop that stops waiting leaves it, and a connect no hop waits
+//!   on still finishes and stores its connection. The hops take their
+//!   places at the connection's gate in the order they asked.
 //! - **Fresh connections.** A connection is fresh for a hop when it came
 //!   from the connect the hop started, or, under `http2`, waited on. A
 //!   connect whose task ends before it gives its result, dropped with its
