@@ -43,7 +43,8 @@ pub(super) struct State {
     origins: HashMap<Key, Origin>,
     /// The ID of the next hop to wait.
     next_waiter: u64,
-    /// Whether the sweep's task has started.
+    /// Whether the sweep's task is running: set when it starts, and cleared
+    /// when it ends or drops with its runtime.
     sweeping: bool,
 }
 
@@ -302,7 +303,7 @@ impl Pool {
     ///   to `starter` alone, as fresh, and its gate turns the hop away (see
     ///   [`after_unsent`](super::after_unsent)).
     ///
-    /// The first connection the pool stores starts its sweep.
+    /// A connection stored on a runtime while no sweep runs starts one.
     fn adopt(&self, key: Key, starter: u64, conn: Arc<H2Conn>) {
         let runtime = Handle::try_current().ok();
         let (offers, unused, stale, start) = {
@@ -427,8 +428,8 @@ impl Pool {
     }
 
     /// Gives `conn` back to `key`'s origin: to the longest-waiting hop, or
-    /// else to the idle list. A closed connection is dropped. The first
-    /// connection the pool stores starts its sweep.
+    /// else to the idle list. A closed connection is dropped. A connection
+    /// stored on a runtime while no sweep runs starts one.
     pub(super) fn put(&self, key: Key, conn: H1Conn) {
         if conn.sender.is_closed() {
             return;
@@ -536,8 +537,8 @@ impl Pool {
     /// Gives a finished `http2` connect's result to every hop still waiting
     /// on it. The connection becomes the origin's, unless it is draining
     /// already, even when no hop waits, and each hop gets its place at the
-    /// connection's gate, in the order the hops asked. The first connection
-    /// the pool stores starts its sweep.
+    /// connection's gate, in the order the hops asked. A connection stored
+    /// on a runtime while no sweep runs starts one.
     fn settle(&self, key: Key, result: Result<Arc<H2Conn>, Failure>) {
         let runtime = Handle::try_current().ok();
         let (offers, replaced, start) = {
@@ -639,6 +640,12 @@ impl State {
         self.origins.len()
     }
 
+    /// Whether the sweep's task is running, as the flag says.
+    #[cfg(test)]
+    pub(super) fn sweeping(&self) -> bool {
+        self.sweeping
+    }
+
     /// Drops `key`'s origin if it holds nothing. It holds no connection or
     /// giver then, so it can drop under the lock.
     fn tidy(&mut self, key: &Key) {
@@ -668,12 +675,18 @@ impl State {
         true
     }
 
-    /// Whether a connection just stored starts the pool's sweep: the first
-    /// stored on a runtime does.
+    /// Whether a connection just stored starts the pool's sweep: one stored
+    /// on a runtime while no sweep runs does.
     fn claim_sweep(&mut self, runtime: Option<&Handle>) -> bool {
         let start = !self.sweeping && runtime.is_some();
         self.sweeping |= start;
         start
+    }
+
+    /// The sweep's task has ended, or dropped with its runtime, so the next
+    /// connection stored on a runtime starts another.
+    pub(super) fn sweep_ended(&mut self) {
+        self.sweeping = false;
     }
 }
 
