@@ -54,7 +54,8 @@ pub const MIB: u64 = 1_048_576;
 // ---- Gated reuse ----
 //
 // Since P2.7, the pool puts an HTTP/1.1 connection back before `send`
-// returns, so a hop right after another always finds it.
+// returns, once the body was read to the end and no write is pending, so a
+// hop right after another finds it.
 //
 // A test that asserts two hops share a connection still bounds its server:
 // it answers only as many TLS handshakes as connections the test expects,
