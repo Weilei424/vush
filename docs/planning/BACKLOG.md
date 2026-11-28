@@ -331,7 +331,7 @@
   - [x] `auto` on the own pool, and hyper-util's client goes, along with "the shared connection attempt failed" (plan Task 4).
   - [x] hyper-util's `client-legacy` feature and `tower-service` removed (plan Task 5).
   - [x] Documents: `ARCHITECTURE_NOTES.md` §4.3 and §7, the implementation plan, and P7.2's note (plan Task 6).
-  - [ ] Fixes from Codex's first P2.7 review (2026-11-28, on `c45ef22`):
+  - [x] Fixes from Codex's first P2.7 review (2026-11-28, on `c45ef22`):
     - A hop whose deadline passes while it waits, and that is granted a stream or a connection before it is polled again, sends nothing. The pool checks the deadline just before it hands the request over, and the hop times out in `connect`.
     - A stream place granted but not yet taken is withdrawn when the server lowers its limit, so Vush never hands h2 a request beyond a limit it already knows.
     - A hop that stops waiting for an `http2` connect leaves no registration behind, so a slow connect holds nothing for hops that left, and its result makes no gate places for them.
