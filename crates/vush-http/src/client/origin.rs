@@ -58,8 +58,10 @@ struct Origin {
     /// The HTTP/2 connection that takes new streams.
     h2: Option<Arc<H2Conn>>,
     /// While an `http2` connect is in progress, the hops waiting on it, in
-    /// the order they asked.
-    connecting: Option<Vec<Giver<Connected>>>,
+    /// the order they asked. A hop that stops waiting takes itself out, and
+    /// the list stays, empty or not, until the connect settles or is let
+    /// go, so a later hop joins the connect rather than starting another.
+    connecting: Option<Vec<Waiter<Connected>>>,
 }
 
 pub(super) struct Idle {
@@ -67,9 +69,11 @@ pub(super) struct Idle {
     since: Instant,
 }
 
-struct Waiter {
+/// A waiting hop, with its ID from [`State`]'s `next_waiter`: under `http1`
+/// and `auto` for an [`Offer`], and under `http2` for its connect's result.
+struct Waiter<T = Offer> {
     id: u64,
-    giver: Giver<Offer>,
+    giver: Giver<T>,
 }
 
 /// An HTTP/1.1 connection: hyper's sender for it, and the connector's info.
@@ -145,9 +149,10 @@ enum Next {
 enum NextH2 {
     /// The origin's connection.
     Conn(Arc<H2Conn>),
-    /// No connection: the hop waits on the origin's connect, and starts it
-    /// when `start`.
+    /// No connection: the hop waits on the origin's connect, as the waiter
+    /// `id`, and starts it when `start`.
     Wait {
+        id: u64,
         taker: Taker<Connected>,
         start: bool,
     },
@@ -391,6 +396,22 @@ impl Pool {
         drop(gone);
     }
 
+    /// Takes the waiter `id` out of the hops waiting on `key`'s `http2`
+    /// connect, if it is still there. The connect goes on, and keeps the
+    /// origin while it runs.
+    fn forget_connect(&self, key: &Key, id: u64) {
+        let gone = {
+            let mut state = self.lock();
+            let gone = state
+                .origins
+                .get_mut(key)
+                .and_then(|origin| origin.take_connect_waiter(id));
+            state.tidy(key);
+            gone
+        };
+        drop(gone);
+    }
+
     /// Takes the waiter `id` out of `key`'s queue, if it is still there.
     fn forget(&self, key: &Key, id: u64) {
         let gone = {
@@ -427,7 +448,8 @@ impl Pool {
     /// A connection for a hop to `key` under `http2`, the hop's place at its
     /// gate, and whether the connection is fresh for the hop: from the
     /// connect it waited on. With no connection taking streams, the hop
-    /// waits on the origin's connect in progress, or starts one.
+    /// waits on the origin's connect in progress, or starts one. A hop that
+    /// stops waiting takes itself out, and the connect goes on.
     pub(super) async fn checkout_h2(
         &self,
         key: &Key,
@@ -436,15 +458,25 @@ impl Pool {
         loop {
             let (next, stale) = {
                 let mut state = self.lock();
-                let origin = state.origins.entry(key.clone()).or_default();
+                let State {
+                    origins,
+                    next_waiter,
+                    ..
+                } = &mut *state;
+                let origin = origins.entry(key.clone()).or_default();
                 let stale = origin.take_stale_h2(Instant::now());
                 let next = match &origin.h2 {
                     Some(conn) => NextH2::Conn(conn.clone()),
                     None => {
+                        let id = *next_waiter;
+                        *next_waiter += 1;
                         let (giver, taker) = handoff();
                         let start = origin.connecting.is_none();
-                        origin.connecting.get_or_insert_default().push(giver);
-                        NextH2::Wait { taker, start }
+                        origin
+                            .connecting
+                            .get_or_insert_default()
+                            .push(Waiter { id, giver });
+                        NextH2::Wait { id, taker, start }
                     }
                 };
                 (next, stale)
@@ -457,11 +489,17 @@ impl Pool {
                     let take = conn.link.gate.take();
                     return Ok((conn, take, false));
                 }
-                NextH2::Wait { taker, start } => {
+                NextH2::Wait { id, taker, start } => {
                     if start {
                         self.connect_h2(key.clone(), uri.clone());
                     }
-                    match taker.await {
+                    let wait = ConnectWait {
+                        pool: self,
+                        key,
+                        id,
+                        taker,
+                    };
+                    match wait.await {
                         Some(Ok((conn, take))) => return Ok((conn, take, true)),
                         Some(Err(failure)) => return Err(failure),
                         // The connect's task ended before it gave its result
@@ -495,11 +533,11 @@ impl Pool {
         });
     }
 
-    /// Gives a finished `http2` connect's result to every hop that waited on
-    /// it. The connection becomes the origin's, unless it is draining
-    /// already, and each hop gets its place at the connection's gate, in the
-    /// order the hops asked. The first connection the pool stores starts its
-    /// sweep.
+    /// Gives a finished `http2` connect's result to every hop still waiting
+    /// on it. The connection becomes the origin's, unless it is draining
+    /// already, even when no hop waits, and each hop gets its place at the
+    /// connection's gate, in the order the hops asked. The first connection
+    /// the pool stores starts its sweep.
     fn settle(&self, key: Key, result: Result<Arc<H2Conn>, Failure>) {
         let runtime = Handle::try_current().ok();
         let (offers, replaced, start) = {
@@ -515,12 +553,12 @@ impl Pool {
             // connection gets ahead of these.
             let offers: Vec<_> = waiters
                 .into_iter()
-                .map(|giver| {
+                .map(|waiter| {
                     let offer = match &result {
                         Ok(conn) => Ok((conn.clone(), conn.link.gate.take())),
                         Err(failure) => Err(*failure),
                     };
-                    (giver, offer)
+                    (waiter.giver, offer)
                 })
                 .collect();
             state.tidy(&key);
@@ -557,6 +595,26 @@ impl Pool {
         // Dropped outside the lock, where h2 may close it.
         drop(gone);
         link.gate.close();
+    }
+}
+
+#[cfg(test)]
+impl Pool {
+    /// How many hops the `http2` connect in progress to `uri`'s origin has
+    /// registered, or `None` with no connect in progress.
+    fn connect_waiters(&self, uri: &Uri) -> Option<usize> {
+        let key = super::origin(uri)?;
+        let state = self.lock();
+        state.origins.get(&key)?.connecting.as_ref().map(Vec::len)
+    }
+
+    /// How many takes the gate of the HTTP/2 connection stored for `uri`'s
+    /// origin has made, or `None` with none stored.
+    fn stored_h2_takes(&self, uri: &Uri) -> Option<u64> {
+        let key = super::origin(uri)?;
+        let state = self.lock();
+        let conn = state.origins.get(&key)?.h2.as_ref()?;
+        Some(conn.link.gate.takes())
     }
 }
 
@@ -633,6 +691,14 @@ impl Origin {
     fn take_waiter(&mut self, id: u64) -> Option<Giver<Offer>> {
         let at = self.waiters.iter().position(|waiter| waiter.id == id)?;
         self.waiters.remove(at).map(|waiter| waiter.giver)
+    }
+
+    /// Takes the waiter `id` out of the hops waiting on the `http2` connect
+    /// in progress, if it is still there. The list stays, even empty.
+    fn take_connect_waiter(&mut self, id: u64) -> Option<Giver<Connected>> {
+        let waiting = self.connecting.as_mut()?;
+        let at = waiting.iter().position(|waiter| waiter.id == id)?;
+        Some(waiting.remove(at).giver)
     }
 
     /// Takes out the HTTP/2 connection if it can't take a stream: it is
@@ -778,21 +844,52 @@ impl Drop for Wait<'_> {
     }
 }
 
+/// A hop's wait on its origin's `http2` connect. Dropping it, once the hop
+/// got the connect's result or ended, takes the hop out of the connect's
+/// waiters, so the connect makes it no place at its gate, and a result given
+/// to it but not taken drops outside the lock, where its place at the gate
+/// passes to the next hop.
+struct ConnectWait<'a> {
+    pool: &'a Pool,
+    key: &'a Key,
+    id: u64,
+    taker: Taker<Connected>,
+}
+
+impl Future for ConnectWait<'_> {
+    type Output = Option<Connected>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Connected>> {
+        Pin::new(&mut self.taker).poll(cx)
+    }
+}
+
+impl Drop for ConnectWait<'_> {
+    fn drop(&mut self) {
+        let given = self.taker.close();
+        self.pool.forget_connect(self.key, self.id);
+        drop(given);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::future::Future;
-    use std::sync::Arc;
+    use std::net::SocketAddr;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
     use std::task::Poll;
     use std::time::Duration;
 
     use bytes::Bytes;
-    use http::Request;
+    use http::{Request, Uri};
     use rustls::RootCertStore;
     use tokio::runtime::{Builder, Runtime};
     use vush_core::plan::HttpVersion;
     use vush_core::protocol::{Failure, FailureKind, FailureStage};
 
+    use crate::client::handoff::{Giver, handoff};
+    use crate::client::tests::{spawn_counted, try_hop};
     use crate::client::{Hop, Pool, new_pool};
     use crate::connector::{Connector, Resolver};
     use crate::stage::StageMarker;
@@ -829,6 +926,105 @@ mod tests {
             Arc::new(|_, _| Box::pin(async { Err(std::io::Error::other("no such host")) }));
         let tls = client_config(Verification::Roots(RootCertStore::empty()), version);
         Connector::with_resolver(tls, version, Duration::from_secs(30), resolver)
+    }
+
+    /// A connector for `version` whose lookups give `addr`, the first only
+    /// once the test gives to the giver, with the count of lookups. Its
+    /// limit is far off.
+    fn held(version: HttpVersion, addr: SocketAddr) -> (Connector, Giver<()>, Arc<AtomicUsize>) {
+        let (go, wait) = handoff::<()>();
+        let wait = Mutex::new(Some(wait));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counted = calls.clone();
+        let resolver: Resolver = Arc::new(move |_, _| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            let wait = wait.lock().unwrap().take();
+            Box::pin(async move {
+                if let Some(wait) = wait {
+                    wait.await;
+                }
+                Ok(vec![addr])
+            })
+        });
+        let tls = client_config(Verification::Roots(RootCertStore::empty()), version);
+        let connector = Connector::with_resolver(tls, version, Duration::from_secs(30), resolver);
+        (connector, go, calls)
+    }
+
+    /// The URL of the origin [`held`] resolves.
+    const HELD: &str = "http://held.vush.test/";
+
+    /// Polls `future` once.
+    async fn poll_once<F: Future + Unpin>(future: &mut F) -> Poll<F::Output> {
+        std::future::poll_fn(|cx| Poll::Ready(std::pin::Pin::new(&mut *future).poll(cx))).await
+    }
+
+    /// Codex's reproduction. Under `http2`, three hops in turn wait on the
+    /// origin's connect, whose lookup pends, and are dropped. Each takes
+    /// itself out, so the connect runs on with no hop registered, and a
+    /// fourth hop joins it rather than starting another. When it ends, its
+    /// gate makes one take, the fourth hop's, which gets the connection. The
+    /// connection is stored.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn hops_that_stop_waiting_on_an_http2_connect_leave_no_registration() {
+        let (addr, requests) = spawn_counted(HttpVersion::Http2).await;
+        let (connector, go, lookups) = held(HttpVersion::Http2, addr);
+        let pool = new_pool(connector, HttpVersion::Http2);
+        let uri: Uri = HELD.parse().unwrap();
+        for _ in 0..3 {
+            let mut hop = Box::pin(try_hop(&pool, HELD, None));
+            assert!(poll_once(&mut hop).await.is_pending());
+            drop(hop);
+        }
+        assert_eq!(pool.connect_waiters(&uri), Some(0));
+
+        let mut fourth = Box::pin(try_hop(&pool, HELD, None));
+        assert!(poll_once(&mut fourth).await.is_pending());
+        assert_eq!(pool.connect_waiters(&uri), Some(1));
+        assert!(go.give(()).is_ok(), "the lookup waits");
+        let (outcome, handed) = tokio::time::timeout(Duration::from_secs(5), fourth)
+            .await
+            .expect("the fourth hop got the connection");
+        assert_eq!(outcome, Ok(()));
+        let handed = handed.expect("the request was handed to a connection");
+        assert!(handed.setup.is_some(), "the connection's first request");
+        assert_eq!(pool.stored_h2_takes(&uri), Some(1), "the fourth hop's take");
+        assert_eq!(lookups.load(Ordering::SeqCst), 1, "one connect");
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+    }
+
+    /// A connect whose one hop stopped waiting still ends and stores its
+    /// connection, with no take made for that hop. The next hop takes it, as
+    /// the connection's first request, with no new connect.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_connect_no_hop_waits_on_still_stores_its_connection() {
+        let (addr, requests) = spawn_counted(HttpVersion::Http2).await;
+        let (connector, go, lookups) = held(HttpVersion::Http2, addr);
+        let pool = new_pool(connector, HttpVersion::Http2);
+        let uri: Uri = HELD.parse().unwrap();
+        let mut hop = Box::pin(try_hop(&pool, HELD, None));
+        assert!(poll_once(&mut hop).await.is_pending());
+        drop(hop);
+        assert!(go.give(()).is_ok(), "the lookup waits");
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while pool.stored_h2_takes(&uri).is_none() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the connect stored its connection");
+        assert_eq!(
+            pool.stored_h2_takes(&uri),
+            Some(0),
+            "no take for the hop that left"
+        );
+        let (outcome, handed) = try_hop(&pool, HELD, None).await;
+        assert_eq!(outcome, Ok(()));
+        let handed = handed.expect("the request was handed to a connection");
+        assert!(handed.setup.is_some(), "the connection's first request");
+        assert_eq!(lookups.load(Ordering::SeqCst), 1, "no new connect");
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
     }
 
     /// Sends a `GET` to `url` through `pool` and gives its failure, if any.
