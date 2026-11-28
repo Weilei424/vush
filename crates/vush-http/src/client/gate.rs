@@ -147,6 +147,12 @@ impl Gate {
         self.lock().open
     }
 
+    /// How many takes the gate has made.
+    #[cfg(test)]
+    pub(crate) fn takes(&self) -> u64 {
+        self.lock().next
+    }
+
     /// When the count last fell to 0, or when the gate was made, or `None`
     /// while a slot is held.
     pub(crate) fn idle_since(&self) -> Option<Instant> {
