@@ -697,11 +697,22 @@ mod tests {
     ) -> (Result<(), Failure>, Option<Handed>) {
         let marker = Arc::new(StageMarker::new());
         marker.set(FailureStage::Connect);
+        try_hop_marked(pool, url, deadline, &marker).await
+    }
+
+    /// [`try_hop`], with the hop's stage in `marker`, which the caller sets
+    /// to `connect` first.
+    async fn try_hop_marked(
+        pool: &Pool,
+        url: &str,
+        deadline: Option<Instant>,
+        marker: &Arc<StageMarker>,
+    ) -> (Result<(), Failure>, Option<Handed>) {
         let sent = Arc::new(AtomicU64::new(0));
         let mut handed = None;
         let request = Request::get(url).body(Bytes::new()).unwrap();
         let hop = Hop {
-            marker: &marker,
+            marker,
             sent: &sent,
             handed: &mut handed,
             deadline,
@@ -729,10 +740,11 @@ mod tests {
     }
 
     /// A hop whose deadline has passed by the time its connection is free
-    /// hands it nothing: it fails as `timeout` in `connect` and names no
-    /// connection. Under HTTP/1.1 the connection, unused, goes back to the
-    /// pool, where the next hop takes it. Under HTTP/2 the slot goes on, so
-    /// the next hop gets the server's one stream.
+    /// hands it nothing: it fails as `timeout` in `connect`, names no
+    /// connection, and its marker stays in `connect`, so under HTTP/1.1 the
+    /// request copy it dropped was disarmed. Under HTTP/1.1 the connection,
+    /// unused, goes back to the pool, where the next hop takes it. Under
+    /// HTTP/2 the slot goes on, so the next hop gets the server's one stream.
     async fn an_expired_hop_hands_nothing_over(version: HttpVersion) {
         let (addr, requests) = spawn_counted(version).await;
         let pool = pool(version);
@@ -741,7 +753,9 @@ mod tests {
         assert_eq!(requests.load(Ordering::SeqCst), 1);
 
         // Passed by the time the pool checks it.
-        let (outcome, handed) = try_hop(&pool, &url, Some(Instant::now())).await;
+        let marker = Arc::new(StageMarker::new());
+        marker.set(FailureStage::Connect);
+        let (outcome, handed) = try_hop_marked(&pool, &url, Some(Instant::now()), &marker).await;
         assert_eq!(
             outcome,
             Err(Failure {
@@ -752,6 +766,7 @@ mod tests {
             "{version:?}"
         );
         assert!(handed.is_none(), "{version:?}: no connection is named");
+        assert_eq!(marker.get(), FailureStage::Connect, "{version:?}");
 
         let next = tokio::time::timeout(Duration::from_secs(5), hop(&pool, addr))
             .await
