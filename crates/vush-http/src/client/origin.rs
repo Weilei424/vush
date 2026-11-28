@@ -841,6 +841,7 @@ mod tests {
             marker: &marker,
             sent: &sent,
             handed: &mut handed,
+            deadline: None,
         };
         pool.send(request, hop).await.err()
     }
@@ -907,6 +908,7 @@ mod tests {
                 marker: &marker,
                 sent: &sent,
                 handed: &mut handed,
+                deadline: None,
             };
             let mut hop = Box::pin(pool.send(request, hop));
 
