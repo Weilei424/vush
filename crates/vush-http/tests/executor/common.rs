@@ -53,18 +53,16 @@ pub const MIB: u64 = 1_048_576;
 
 // ---- Gated reuse ----
 //
-// hyper-util returns an HTTP/1.1 connection to its pool from a task of its
-// own, so a hop that starts right after another races a new connect
-// against that return.
+// Since P2.7, the pool puts an HTTP/1.1 connection back before `send`
+// returns, so a hop right after another always finds it.
 //
-// A test that asserts two hops share a connection makes the race
-// impossible. Its server answers only as many TLS handshakes as
-// connections the test expects, so an extra connect waits in its
-// handshake and never finishes, and only the pooled connection can serve
-// the hop. Count the connections the test opens, and open them all before
-// its first reuse hop.
+// A test that asserts two hops share a connection still bounds its server:
+// it answers only as many TLS handshakes as connections the test expects,
+// so an extra connect waits in its handshake and never finishes, and only
+// the pooled connection can serve the hop. Count the connections the test
+// opens, and open them all before its first reuse hop.
 //
-// HTTP/2 isn't affected, because hyper-util shares its connection at once.
+// HTTP/2 shares one connection per origin, so it needs no such bound.
 
 /// The hop timeout of every test that doesn't state its own.
 pub const TIMEOUT: Duration = Duration::from_secs(5);
@@ -1490,7 +1488,7 @@ enum End {
     GoAway,
 }
 
-/// A server for a hop that hyper-util moves to a new connection. See
+/// A server for a hop that the pool moves to a new connection. See
 /// [`spawn_h2_mover`].
 pub struct Mover {
     pub addr: SocketAddr,
