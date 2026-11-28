@@ -322,6 +322,9 @@
     - each HTTP/2 connection takes one stream until the server's first `SETTINGS` arrive;
     - no safety net for a server that lowers its limit later: a request handed to h2 just before can go out after its hop ended, and the docs say so;
     - a `GOAWAY` moves the hops whose requests never went out, unless the connection was fresh for the hop and never opened a stream.
+  - Follow-ups from the final review, two tests to add later:
+    - lib tests that pin a connection given to a since-dropped hop going back to the pool (a waiting hop dropped after an offer, and a hop dropped inside `Held::ready`), and the write-waiting give-back task returning the connection once the server reads;
+    - a two-hop `GOAWAY(0)` hostile-server test, under `http2` and `auto`, that bounds the connections accepted. Under `auto`, a hop that moves gets a new waiter ID, so the bound of one failure per hop then rests on a race.
   - [x] Pin what a server receives on each version, before the switch (plan Task 1).
   - [x] Vush's own pool serves `http1`, with HTTP/1.1 on hyper's connection API, certain reuse and the idle sweep (plan Task 2).
   - [x] The stream gate serves `http2`. An expired or dropped hop's request never reaches the server, and the connects log goes (plan Task 3).
@@ -352,6 +355,7 @@
   - Decide a ceiling on VU counts from measurements. P1.3 sets none.
 - [ ] P4.3 Add configurable per-iteration state reset and shared/scenario/VU connection scope.
   - From P2.4: `reset_each_iteration` restores a clone of the session taken after `vu_setup`. A clone has its own cookie jar.
+  - From P2.7: the pool's sweep task outlives its pool by up to 90 s, because it sleeps first and sees the pool gone only at its next tick. Under `pool: vu`, each session's pool starts its own sweep task, where hyper-util's idle task exited when its pool was dropped. Decide whether the sweep should stop with its pool when per-VU pools arrive.
 - [ ] P4.4 Implement per-VU setup/teardown and cleanup on retirement/scale-down.
 - [ ] P4.5 Verify isolation under concurrency, memory bounds and closed-loop semantics.
 
@@ -388,6 +392,9 @@
 - [ ] P7.4 Benchmark sleeping VUs at multiple scales, with 100K as aspirational if hardware allows.
 - [ ] P7.5 Profile and optimize measured hotspots with correctness/performance regression checks.
   - From P2.4: the jar's `mark_used` compares every picked ID with every stored cookie (about 9M compares at the 3000 cap when all match). `self.cookies` is sorted by creation number, so sorting the IDs and using `binary_search` would make it near-linear. Measure first.
+  - From P2.7:
+    - `take_waiter` and `forget` scan an origin's waiter queue under the pool lock, so a burst of n waiters on one origin costs O(n²).
+    - Each HTTP/1.1 attempt hands hyper a shaped copy of the request (a `HeaderMap` clone and a `Bytes` clone), under `http1` too, where a hop can't move to HTTP/2, and `h2_request` copies the head too. Measure before changing either.
 - [ ] P7.6 Publish baseline conditions, numerical budgets and known limits, without unsupported superiority claims.
 
 ## Phase 8 Execution Checklist — MVP release
