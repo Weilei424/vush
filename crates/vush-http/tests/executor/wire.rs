@@ -13,6 +13,9 @@ use crate::common::{
     spawn_tls, trusting, wire,
 };
 
+/// The default `User-Agent` header, as the server records it.
+const USER_AGENT: &str = concat!("user-agent: vush/", env!("CARGO_PKG_VERSION"));
+
 fn strings(items: &[&str]) -> Vec<String> {
     items.iter().map(|item| (*item).to_owned()).collect()
 }
@@ -56,7 +59,7 @@ async fn http1_requests_arrive_as_today() {
             version: "HTTP/1.1".to_owned(),
             method: "GET".to_owned(),
             uri: "/p?q=1".to_owned(),
-            headers: strings(&["user-agent: vush/0.1.0", "host: 127.0.0.1:PORT"]),
+            headers: strings(&[USER_AGENT, "host: 127.0.0.1:PORT"]),
             body: b"".to_vec(),
         },
         Wire {
@@ -65,7 +68,7 @@ async fn http1_requests_arrive_as_today() {
             uri: "/p".to_owned(),
             headers: strings(&[
                 "content-type: application/json",
-                "user-agent: vush/0.1.0",
+                USER_AGENT,
                 "host: 127.0.0.1:PORT",
                 "content-length: 7",
             ]),
@@ -75,14 +78,14 @@ async fn http1_requests_arrive_as_today() {
             version: "HTTP/1.1".to_owned(),
             method: "POST".to_owned(),
             uri: "/p".to_owned(),
-            headers: strings(&["user-agent: vush/0.1.0", "host: 127.0.0.1:PORT"]),
+            headers: strings(&[USER_AGENT, "host: 127.0.0.1:PORT"]),
             body: b"".to_vec(),
         },
         Wire {
             version: "HTTP/1.1".to_owned(),
             method: "GET".to_owned(),
             uri: "/p".to_owned(),
-            headers: strings(&["host: example.test", "user-agent: vush/0.1.0"]),
+            headers: strings(&["host: example.test", USER_AGENT]),
             body: b"".to_vec(),
         },
     ];
@@ -98,7 +101,7 @@ async fn http2_requests_arrive_as_today() {
             version: "HTTP/2.0".to_owned(),
             method: "GET".to_owned(),
             uri: "http://127.0.0.1:PORT/p?q=1".to_owned(),
-            headers: strings(&["user-agent: vush/0.1.0"]),
+            headers: strings(&[USER_AGENT]),
             body: b"".to_vec(),
         },
         Wire {
@@ -107,7 +110,7 @@ async fn http2_requests_arrive_as_today() {
             uri: "http://127.0.0.1:PORT/p".to_owned(),
             headers: strings(&[
                 "content-type: application/json",
-                "user-agent: vush/0.1.0",
+                USER_AGENT,
                 "content-length: 7",
             ]),
             body: br#"{"a":1}"#.to_vec(),
@@ -116,14 +119,14 @@ async fn http2_requests_arrive_as_today() {
             version: "HTTP/2.0".to_owned(),
             method: "POST".to_owned(),
             uri: "http://127.0.0.1:PORT/p".to_owned(),
-            headers: strings(&["user-agent: vush/0.1.0", "content-length: 0"]),
+            headers: strings(&[USER_AGENT, "content-length: 0"]),
             body: b"".to_vec(),
         },
         Wire {
             version: "HTTP/2.0".to_owned(),
             method: "GET".to_owned(),
             uri: "http://127.0.0.1:PORT/p".to_owned(),
-            headers: strings(&["host: example.test", "user-agent: vush/0.1.0"]),
+            headers: strings(&["host: example.test", USER_AGENT]),
             body: b"".to_vec(),
         },
     ];
@@ -144,7 +147,7 @@ async fn auto_over_tls_requests_arrive_as_today() {
             version: "HTTP/2.0".to_owned(),
             method: "GET".to_owned(),
             uri: "https://127.0.0.1:PORT/p?q=1".to_owned(),
-            headers: strings(&["user-agent: vush/0.1.0"]),
+            headers: strings(&[USER_AGENT]),
             body: b"".to_vec(),
         },
         Wire {
@@ -153,7 +156,7 @@ async fn auto_over_tls_requests_arrive_as_today() {
             uri: "https://127.0.0.1:PORT/p".to_owned(),
             headers: strings(&[
                 "content-type: application/json",
-                "user-agent: vush/0.1.0",
+                USER_AGENT,
                 "content-length: 7",
             ]),
             body: br#"{"a":1}"#.to_vec(),
@@ -162,14 +165,14 @@ async fn auto_over_tls_requests_arrive_as_today() {
             version: "HTTP/2.0".to_owned(),
             method: "POST".to_owned(),
             uri: "https://127.0.0.1:PORT/p".to_owned(),
-            headers: strings(&["user-agent: vush/0.1.0", "content-length: 0"]),
+            headers: strings(&[USER_AGENT, "content-length: 0"]),
             body: b"".to_vec(),
         },
         Wire {
             version: "HTTP/2.0".to_owned(),
             method: "GET".to_owned(),
             uri: "https://127.0.0.1:PORT/p".to_owned(),
-            headers: strings(&["host: example.test", "user-agent: vush/0.1.0"]),
+            headers: strings(&["host: example.test", USER_AGENT]),
             body: b"".to_vec(),
         },
     ];
