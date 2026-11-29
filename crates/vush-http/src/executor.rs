@@ -223,11 +223,13 @@ pub(crate) enum Transport {
 ///   own pool, with its own TLS session cache so users never resume each
 ///   other's sessions, and its clones share both. Every pool closes an
 ///   HTTP/1.1 connection idle for 90 s, and an HTTP/2 connection that has
-///   had no open stream for 90 s. A hop whose body was read to the end puts
-///   its HTTP/1.1 connection back before `send` returns: to the hop that has
-///   waited longest for one, or else to the idle list. So hops in a row on
-///   one session share a connection. A connection still writing a request
-///   the server answered early goes back only once that write is done.
+///   had no open stream and no hop waiting at its gate for 90 s, so a
+///   connection with hops waiting isn't idle. A hop whose body was read to
+///   the end puts its HTTP/1.1 connection back before `send` returns: to the
+///   hop that has waited longest for one, or else to the idle list. So hops
+///   in a row on one session share a connection. A connection still writing
+///   a request the server answered early goes back only once that write is
+///   done.
 /// - `cookies`, with the limits' `max_cookies`, sets whether each session
 ///   has a cookie jar and its size: none under `cookies: false` or
 ///   `max_cookies: 0`. A session reads every `Set-Cookie` of a response
