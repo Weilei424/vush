@@ -214,8 +214,9 @@ impl H2Conn {
 /// calls `retire` when h2 turns its probe down, with whether a `GOAWAY` was
 /// the cause, and when the connection ends. A task dropped before either,
 /// with its runtime, calls it as it drops. A runtime that is shutting down
-/// drops a new task at once, inside the spawn, so `start` is never called
-/// under the pool's lock, which `retire` takes.
+/// drops a new task at once, inside the spawn, and `retire` takes the pool's
+/// lock, so `start` must never be called under that lock. `open_h2` calls it
+/// from a connect's task, holding no lock.
 pub(super) fn start<R>(
     sender: SendRequest<Bytes>,
     connection: H2Connection,
