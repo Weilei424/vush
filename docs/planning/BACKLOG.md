@@ -319,7 +319,7 @@
   - Spec: `docs/superpowers/specs/2026-11-27-phase-2-7-own-connection-pool-design.md` · Plan: `docs/superpowers/plans/2026-11-27-phase-2-7-own-connection-pool.md` (local only).
   - It changes P2.2's decision "hyper + hyper-util with Vush's own connector". It also makes HTTP/1.1 reuse certain for hops in a row, and gives every hop waiting for an `http2` connect that connect's own failure.
   - Decided 2026-11-27:
-    - each HTTP/2 connection takes one stream until the server's first `SETTINGS` arrive;
+    - each HTTP/2 connection takes one stream until the server's first `SETTINGS` arrive; revised by the user on 2026-11-29, after Codex's second P2.7 review, to take no stream until then;
     - no safety net for a server that lowers its limit later: a request handed to h2 just before can go out after its hop ended, and the docs say so;
     - a `GOAWAY` moves the hops whose requests never went out, unless the connection was fresh for the hop and never opened a stream.
   - Follow-ups from the final review, two tests to add later:
@@ -336,6 +336,10 @@
     - A stream place granted but not yet taken is withdrawn when the server lowers its limit, so Vush never hands h2 a request beyond a limit it already knows.
     - A hop that stops waiting for an `http2` connect leaves no registration behind, so a slow connect holds nothing for hops that left, and its result makes no gate places for them.
     - The idle sweep restarts when its task ends with its runtime, so a pool that outlives its first runtime still closes idle connections.
+  - [ ] Fixes from Codex's second P2.7 review (2026-11-29, on `c6080a8`):
+    - A new HTTP/2 connection takes no stream until the server's first `SETTINGS` arrive, so a server whose first `SETTINGS` advertise 0 streams never receives a request from a hop that already timed out. The user chose this over keeping the one-stream start. The cost, up to about one round trip on each new connection's first request, isn't measured.
+    - An HTTP/2 connection whose task ends with its runtime is retired, so later hops to that origin don't wait at its gate.
+    - Setup times go to the hop that opens the connection's first stream, even when hops on other threads open streams at the same moment.
   - [ ] CI green on all four runners after the user pushes, and Phase 2 marked complete (plan Task 7).
 
 ## Phase 3 Execution Checklist — Scenario interpreter
