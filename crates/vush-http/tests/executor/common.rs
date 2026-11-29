@@ -6,7 +6,7 @@
 //! checks only that the hop took at least that long, so no assertion races a
 //! sleep.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::convert::Infallible;
 use std::error::Error as StdError;
 use std::future::{Future, pending};
@@ -1961,7 +1961,9 @@ pub async fn spawn_h2_ids() -> StreamIds {
 /// h2 writes in the first poll of its connection's task, so they can't
 /// arrive before then. `LateSettings` holds them until `raise` instead. It
 /// acknowledges the client's `SETTINGS` once its own are out, and reports
-/// each request's stream ID as its `HEADERS` arrive.
+/// each request's stream ID as its `HEADERS` arrive. It records the client
+/// `SETTINGS` it reads, the stream limit of each `SETTINGS` it sends, and
+/// which of those the client has acknowledged.
 #[derive(Clone, Copy, Debug)]
 pub enum RawScript {
     /// Sends `SETTINGS` for one stream. It holds each request, and answers
@@ -2015,6 +2017,20 @@ pub struct RawH2 {
     opened: mpsc::UnboundedReceiver<u32>,
     raise: watch::Sender<bool>,
     accepted: Arc<AtomicUsize>,
+    seen: Arc<watch::Sender<Seen>>,
+}
+
+/// What a raw HTTP/2 server has seen and sent of `SETTINGS`, over all its
+/// connections.
+#[derive(Default)]
+struct Seen {
+    /// The client `SETTINGS` it has read, not counting ACKs.
+    client: usize,
+    /// The stream limit of each `SETTINGS` it has sent, in the order sent.
+    advertised: Vec<u8>,
+    /// The stream limit of each of its `SETTINGS` the client has
+    /// acknowledged, in the order the ACKs arrived.
+    acked: Vec<u8>,
 }
 
 impl RawH2 {
@@ -2039,6 +2055,31 @@ impl RawH2 {
     pub fn accepted(&self) -> usize {
         self.accepted.load(Ordering::SeqCst)
     }
+
+    /// Waits until the server has read the client's `SETTINGS`, which h2
+    /// writes in the first poll of the connection's task.
+    pub async fn client_settings(&self) {
+        self.wait_until(|seen| seen.client > 0).await;
+    }
+
+    /// Waits until the client has acknowledged `SETTINGS` of the server's
+    /// that allowed zero streams. h2 applies `SETTINGS` in the step that
+    /// queues their ACK, so h2's limit is zero by then.
+    pub async fn zero_acked(&self) {
+        self.wait_until(|seen| seen.acked.contains(&0)).await;
+    }
+
+    /// The stream limit of each `SETTINGS` the server has sent so far, on
+    /// every connection, in the order sent.
+    pub fn advertised(&self) -> Vec<u8> {
+        self.seen.borrow().advertised.clone()
+    }
+
+    /// Waits until what the server has seen makes `done` true.
+    async fn wait_until(&self, done: impl FnMut(&Seen) -> bool) {
+        // `self` holds the sender, so the wait can't fail.
+        let _ = self.seen.subscribe().wait_for(done).await;
+    }
 }
 
 /// Runs `script` on every connection it accepts.
@@ -2049,6 +2090,8 @@ pub async fn spawn_raw_h2(script: RawScript) -> RawH2 {
     let (raise, raise_rx) = watch::channel(false);
     let accepted = Arc::new(AtomicUsize::new(0));
     let count = accepted.clone();
+    let seen = Arc::new(watch::Sender::new(Seen::default()));
+    let record = seen.clone();
     tokio::spawn(async move {
         while let Ok((tcp, _)) = listener.accept().await {
             let first = count.fetch_add(1, Ordering::SeqCst) == 0;
@@ -2078,7 +2121,8 @@ pub async fn spawn_raw_h2(script: RawScript) -> RawH2 {
                     continue;
                 }
             };
-            tokio::spawn(scripted(tcp, plan, opened_tx.clone(), raise_rx.clone()));
+            let (opened, raise) = (opened_tx.clone(), raise_rx.clone());
+            tokio::spawn(scripted(tcp, plan, opened, raise, record.clone()));
         }
     });
     RawH2 {
@@ -2086,6 +2130,7 @@ pub async fn spawn_raw_h2(script: RawScript) -> RawH2 {
         opened,
         raise,
         accepted,
+        seen,
     }
 }
 
@@ -2101,6 +2146,19 @@ fn max_streams(streams: u8) -> [u8; 15] {
 /// A `SETTINGS` ACK.
 const SETTINGS_ACK: [u8; 9] = [0, 0, 0, SETTINGS, ACK, 0, 0, 0, 0];
 
+/// Sends `SETTINGS` for `limit` streams, and records them as sent, and as
+/// owed an ACK in `unacked`.
+async fn advertise(
+    stream: &TcpStream,
+    limit: u8,
+    unacked: &mut VecDeque<u8>,
+    seen: &watch::Sender<Seen>,
+) {
+    write_all(stream, &max_streams(limit)).await;
+    unacked.push_back(limit);
+    seen.send_modify(|seen| seen.advertised.push(limit));
+}
+
 /// Answers each stream in `held` with `:status 200`, which ends it, and
 /// empties `held`.
 async fn answer_held(stream: &TcpStream, held: &mut Vec<u32>) {
@@ -2112,12 +2170,14 @@ async fn answer_held(stream: &TcpStream, held: &mut Vec<u32>) {
     }
 }
 
-/// A script's `plan` on one connection.
+/// A script's `plan` on one connection. It records what it sees and sends
+/// of `SETTINGS` in `seen`.
 async fn scripted(
     stream: TcpStream,
     plan: Plan,
     opened: mpsc::UnboundedSender<u32>,
     mut raise: watch::Receiver<bool>,
+    seen: Arc<watch::Sender<Seen>>,
 ) {
     let stream = Arc::new(stream);
     if read_exact(&stream, 24).await.len() < 24 {
@@ -2145,6 +2205,9 @@ async fn scripted(
     // them.
     let mut settings_out = false;
     let mut acks_owed = 0;
+    // The limits of the server's `SETTINGS` the client hasn't acknowledged
+    // yet. It acknowledges them in the order they were sent.
+    let mut unacked = VecDeque::new();
     let mut held = Vec::new();
     let mut raised = false;
     let mut listening = plan.raised.is_some();
@@ -2153,14 +2216,20 @@ async fn scripted(
             frame = frames.recv() => match frame {
                 None => return,
                 Some((SETTINGS, flags, _)) if flags & ACK == 0 => {
+                    seen.send_modify(|seen| seen.client += 1);
                     if !settings_out && let Some(limit) = plan.first {
-                        write_all(&stream, &max_streams(limit)).await;
+                        advertise(&stream, limit, &mut unacked, &seen).await;
                         settings_out = true;
                     }
                     if settings_out {
                         write_all(&stream, &SETTINGS_ACK).await;
                     } else {
                         acks_owed += 1;
+                    }
+                }
+                Some((SETTINGS, _, _)) => {
+                    if let Some(limit) = unacked.pop_front() {
+                        seen.send_modify(|seen| seen.acked.push(limit));
                     }
                 }
                 Some((HEADERS, _, id)) => {
@@ -2181,7 +2250,7 @@ async fn scripted(
                 listening = false;
                 if up && let Some(limit) = plan.raised {
                     raised = true;
-                    write_all(&stream, &max_streams(limit)).await;
+                    advertise(&stream, limit, &mut unacked, &seen).await;
                     if !settings_out {
                         settings_out = true;
                         for _ in 0..std::mem::take(&mut acks_owed) {
