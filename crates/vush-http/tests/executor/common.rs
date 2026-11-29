@@ -1198,13 +1198,11 @@ pub fn no_content(stream: TcpStream) -> BoxFuture {
 /// so its head could be lost and the reset land before it.
 pub fn h2_reset_after_one_frame(stream: TcpStream) -> BoxFuture {
     Box::pin(async move {
-        if !read_to_request_headers(&stream).await {
+        if !settings_to_request_headers(&stream).await {
             return;
         }
         #[rustfmt::skip]
         let frames: &[u8] = &[
-            // SETTINGS, empty
-            0, 0, 0, 0x4, 0x0, 0, 0, 0, 0,
             // SETTINGS with ACK, for the client's
             0, 0, 0, 0x4, 0x1, 0, 0, 0, 0,
             // HEADERS on stream 1 with END_HEADERS: `:status: 200` (HPACK index 8)
@@ -1219,10 +1217,14 @@ pub fn h2_reset_after_one_frame(stream: TcpStream) -> BoxFuture {
     })
 }
 
-/// Reads the client's preface, then its frames up to the request's
-/// `HEADERS`. Gives `false` if the client ended first.
-async fn read_to_request_headers(stream: &TcpStream) -> bool {
+/// Reads the client's preface, sends the server's first `SETTINGS`, empty,
+/// and then reads the client's frames up to the request's `HEADERS`, which
+/// the client sends only once those `SETTINGS` have arrived. Gives `false`
+/// if the client ended first.
+async fn settings_to_request_headers(stream: &TcpStream) -> bool {
     read_exact(stream, 24).await;
+    // SETTINGS, empty
+    write_all(stream, &[0, 0, 0, 0x4, 0x0, 0, 0, 0, 0]).await;
     loop {
         let header = read_exact(stream, 9).await;
         if header.len() < 9 {
@@ -1236,18 +1238,16 @@ async fn read_to_request_headers(stream: &TcpStream) -> bool {
     }
 }
 
-/// Reads like [`h2_reset_after_one_frame`] up to the request's `HEADERS`,
-/// then answers with `SETTINGS`, a `SETTINGS` ACK and a `GOAWAY` for last
-/// stream 0 with `NO_ERROR`. The request is never answered.
+/// Sends `SETTINGS` and reads like [`h2_reset_after_one_frame`] up to the
+/// request's `HEADERS`, then answers with a `SETTINGS` ACK and a `GOAWAY`
+/// for last stream 0 with `NO_ERROR`. The request is never answered.
 pub fn h2_goaway_before_response(stream: TcpStream) -> BoxFuture {
     Box::pin(async move {
-        if !read_to_request_headers(&stream).await {
+        if !settings_to_request_headers(&stream).await {
             return;
         }
         #[rustfmt::skip]
         let frames: &[u8] = &[
-            // SETTINGS, empty
-            0, 0, 0, 0x4, 0x0, 0, 0, 0, 0,
             // SETTINGS with ACK, for the client's
             0, 0, 0, 0x4, 0x1, 0, 0, 0, 0,
             // GOAWAY: last stream 0, NO_ERROR
@@ -1258,18 +1258,16 @@ pub fn h2_goaway_before_response(stream: TcpStream) -> BoxFuture {
     })
 }
 
-/// Reads like [`h2_reset_after_one_frame`] up to the request's `HEADERS`,
-/// then sends `SETTINGS`, a `SETTINGS` ACK and a `DATA` frame on stream 0,
-/// which HTTP/2 forbids.
+/// Sends `SETTINGS` and reads like [`h2_reset_after_one_frame`] up to the
+/// request's `HEADERS`, then sends a `SETTINGS` ACK and a `DATA` frame on
+/// stream 0, which HTTP/2 forbids.
 pub fn h2_data_on_stream_zero(stream: TcpStream) -> BoxFuture {
     Box::pin(async move {
-        if !read_to_request_headers(&stream).await {
+        if !settings_to_request_headers(&stream).await {
             return;
         }
         #[rustfmt::skip]
         let frames: &[u8] = &[
-            // SETTINGS, empty
-            0, 0, 0, 0x4, 0x0, 0, 0, 0, 0,
             // SETTINGS with ACK, for the client's
             0, 0, 0, 0x4, 0x1, 0, 0, 0, 0,
             // DATA on stream 0: "x"
@@ -1912,17 +1910,49 @@ async fn hold_upload(request: Request<Incoming>, streams: &Streams) -> Reply {
 // ---- Raw HTTP/2 servers ----
 
 /// What a raw HTTP/2 server does with each connection. See
-/// [`spawn_raw_h2`].
+/// [`spawn_raw_h2`]. Each script but `GoAwayAtOnce` reads the client's
+/// preface, and sends its first `SETTINGS` only in reply to the client's,
+/// which h2 writes in the first poll of its connection's task, so they can't
+/// arrive before then. It acknowledges the client's `SETTINGS` once its own
+/// are out, and reports each request's stream ID as its `HEADERS` arrive.
 #[derive(Clone, Copy, Debug)]
 pub enum RawScript {
-    /// Reads the client's preface, then sends `SETTINGS` for one stream. It
-    /// acknowledges the client's `SETTINGS`, holds each request, and answers
+    /// Sends `SETTINGS` for one stream. It holds each request, and answers
     /// both `:status 200` once it has two. [`RawH2::raise`] sends `SETTINGS`
     /// for two streams.
     RaiseToTwo,
+    /// Sends `SETTINGS` for zero streams, which RFC 9113 §6.5.2 allows.
+    /// [`RawH2::raise`] sends `SETTINGS` for one stream. It holds each
+    /// request until then, and answers each `:status 200` from then on.
+    ZeroThenOne,
+    /// Sends no `SETTINGS` until [`RawH2::raise`], which sends its first, for
+    /// one stream. It holds each request until then, and answers each
+    /// `:status 200` from then on.
+    LateSettings,
     /// Sends `SETTINGS` and a `GOAWAY` for last stream 0 at once, before
     /// reading anything, and then holds the connection.
     GoAwayAtOnce,
+}
+
+/// How a scripted connection sets its stream limit and answers.
+#[derive(Clone, Copy)]
+struct Plan {
+    /// The limit its first `SETTINGS`, sent in reply to the client's,
+    /// advertise, or `None` to send them only on `raise`.
+    first: Option<u8>,
+    /// The limit `raise` sends, or `None` if `raise` does nothing.
+    raised: Option<u8>,
+    /// When it answers the requests it holds.
+    answer: Answer,
+}
+
+/// When a scripted connection answers the requests it holds.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Answer {
+    /// All of them, once it holds two.
+    AtTwo,
+    /// Each one, once `raise` has sent its `SETTINGS`.
+    Raised,
 }
 
 /// A server that speaks HTTP/2 frame by frame, in plaintext with prior
@@ -1940,7 +1970,14 @@ impl RawH2 {
         self.opened.recv().await.expect("the server ended")
     }
 
-    /// Sends `SETTINGS` for two streams on each `RaiseToTwo` connection.
+    /// The stream ID of every request `HEADERS` that has arrived and that
+    /// [`RawH2::stream_opened`] hasn't given yet, in arrival order, without
+    /// waiting.
+    pub fn opened_now(&mut self) -> Vec<u32> {
+        std::iter::from_fn(|| self.opened.try_recv().ok()).collect()
+    }
+
+    /// Sends the `SETTINGS` its script sends on `raise`, on each connection.
     pub fn raise(&self) {
         self.raise.send_replace(true);
     }
@@ -1962,14 +1999,28 @@ pub async fn spawn_raw_h2(script: RawScript) -> RawH2 {
     tokio::spawn(async move {
         while let Ok((tcp, _)) = listener.accept().await {
             count.fetch_add(1, Ordering::SeqCst);
-            match script {
-                RawScript::RaiseToTwo => {
-                    tokio::spawn(raise_to_two(tcp, opened_tx.clone(), raise_rx.clone()));
-                }
+            let plan = match script {
+                RawScript::RaiseToTwo => Plan {
+                    first: Some(1),
+                    raised: Some(2),
+                    answer: Answer::AtTwo,
+                },
+                RawScript::ZeroThenOne => Plan {
+                    first: Some(0),
+                    raised: Some(1),
+                    answer: Answer::Raised,
+                },
+                RawScript::LateSettings => Plan {
+                    first: None,
+                    raised: Some(1),
+                    answer: Answer::Raised,
+                },
                 RawScript::GoAwayAtOnce => {
                     tokio::spawn(goaway_at_once(tcp));
+                    continue;
                 }
-            }
+            };
+            tokio::spawn(scripted(tcp, plan, opened_tx.clone(), raise_rx.clone()));
         }
     });
     RawH2 {
@@ -1989,9 +2040,24 @@ fn max_streams(streams: u8) -> [u8; 15] {
     [0, 0, 6, SETTINGS, 0, 0, 0, 0, 0, 0, 0x3, 0, 0, 0, streams]
 }
 
-/// The `RaiseToTwo` script on one connection.
-async fn raise_to_two(
+/// A `SETTINGS` ACK.
+const SETTINGS_ACK: [u8; 9] = [0, 0, 0, SETTINGS, ACK, 0, 0, 0, 0];
+
+/// Answers each stream in `held` with `:status 200`, which ends it, and
+/// empties `held`.
+async fn answer_held(stream: &TcpStream, held: &mut Vec<u32>) {
+    for id in held.drain(..) {
+        // HEADERS with END_STREAM and END_HEADERS: `:status: 200` (HPACK
+        // index 8).
+        let [a, b, c, d] = id.to_be_bytes();
+        write_all(stream, &[0, 0, 1, HEADERS, 0x5, a, b, c, d, 0x88]).await;
+    }
+}
+
+/// A script's `plan` on one connection.
+async fn scripted(
     stream: TcpStream,
+    plan: Plan,
     opened: mpsc::UnboundedSender<u32>,
     mut raise: watch::Receiver<bool>,
 ) {
@@ -1999,7 +2065,6 @@ async fn raise_to_two(
     if read_exact(&stream, 24).await.len() < 24 {
         return;
     }
-    write_all(&stream, &max_streams(1)).await;
     // Frames are read on a task of their own, so waiting for `raise` never
     // cuts a frame in half.
     let (frames_tx, mut frames) = mpsc::unbounded_channel();
@@ -2018,33 +2083,55 @@ async fn raise_to_two(
             }
         }
     });
+    // The server's own `SETTINGS` go first, so the client's ACK waits for
+    // them.
+    let mut settings_out = false;
+    let mut acks_owed = 0;
     let mut held = Vec::new();
     let mut raised = false;
+    let mut listening = plan.raised.is_some();
     loop {
         tokio::select! {
             frame = frames.recv() => match frame {
                 None => return,
                 Some((SETTINGS, flags, _)) if flags & ACK == 0 => {
-                    write_all(&stream, &[0, 0, 0, SETTINGS, ACK, 0, 0, 0, 0]).await;
+                    if !settings_out && let Some(limit) = plan.first {
+                        write_all(&stream, &max_streams(limit)).await;
+                        settings_out = true;
+                    }
+                    if settings_out {
+                        write_all(&stream, &SETTINGS_ACK).await;
+                    } else {
+                        acks_owed += 1;
+                    }
                 }
                 Some((HEADERS, _, id)) => {
                     held.push(id);
                     let _ = opened.send(id);
-                    if held.len() == 2 {
-                        for id in &held {
-                            // HEADERS with END_STREAM and END_HEADERS:
-                            // `:status: 200` (HPACK index 8).
-                            let [a, b, c, d] = id.to_be_bytes();
-                            write_all(&stream, &[0, 0, 1, HEADERS, 0x5, a, b, c, d, 0x88]).await;
-                        }
+                    let due = match plan.answer {
+                        Answer::AtTwo => held.len() == 2,
+                        Answer::Raised => raised,
+                    };
+                    if due {
+                        answer_held(&stream, &mut held).await;
                     }
                 }
                 Some(_) => {}
             },
-            up = async { raise.wait_for(|up| *up).await.is_ok() }, if !raised => {
-                raised = true;
-                if up {
-                    write_all(&stream, &max_streams(2)).await;
+            up = async { raise.wait_for(|up| *up).await.is_ok() }, if listening => {
+                listening = false;
+                if up && let Some(limit) = plan.raised {
+                    raised = true;
+                    write_all(&stream, &max_streams(limit)).await;
+                    if !settings_out {
+                        settings_out = true;
+                        for _ in 0..std::mem::take(&mut acks_owed) {
+                            write_all(&stream, &SETTINGS_ACK).await;
+                        }
+                    }
+                    if plan.answer == Answer::Raised {
+                        answer_held(&stream, &mut held).await;
+                    }
                 }
             }
         }
