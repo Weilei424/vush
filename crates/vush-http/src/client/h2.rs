@@ -165,6 +165,21 @@ pub(super) struct Opened {
     stream: SendStream<Bytes>,
 }
 
+impl Opened {
+    /// Whether the request opened the connection's first stream, so its hop
+    /// takes the connection's setup. h2 gives a request its stream ID inside
+    /// `send_request`, under its own lock, in the order it takes requests,
+    /// and a client's first stream is 1. So exactly one request is first,
+    /// whichever thread hands its request over first, and whatever it does
+    /// between `send_request` and taking the setup. A request h2 turns down
+    /// gets no ID, so it can't use up stream 1: h2 gives the ID only after
+    /// its checks on the connection, and `prepare` refuses every header that
+    /// would fail the checks after.
+    pub(super) fn is_first(&self) -> bool {
+        u32::from(self.response.stream_id()) == 1
+    }
+}
+
 /// Why h2 turned a request down: the connection can take no more streams.
 /// `prepare` refuses every header h2 would turn down, and every URL is
 /// absolute, so h2 turns a request down only for its connection: after a
