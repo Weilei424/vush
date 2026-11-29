@@ -7,11 +7,15 @@
 //! module docs give the rules. The pool's lock guards every origin. It is
 //! held only to change them, and connections are closed outside it.
 //!
-//! A connect that finishes or is let go, and a hop that stops waiting, drop
-//! their origin if they leave it with nothing. So a pool whose connects all
-//! fail, which stores no connection and never starts its sweep, keeps no
-//! origin for them. The sweep drops the other origins left with nothing. An
-//! origin with nothing is the same to every rule as no origin.
+//! Every change that can leave an origin with nothing drops it, in the same
+//! lock: a connect that finishes or is let go, a hop that stops waiting or
+//! takes the last idle connection, a connection given to the last waiting
+//! hop, and an HTTP/2 connection retired. The sweep drops the origins its
+//! closing leaves with nothing. So no origin with nothing outlives the lock,
+//! even in a pool whose connects all fail, which stores no connection and
+//! never starts its sweep, or in one used across runtimes that end before
+//! their sweeps run. An origin with nothing is the same to every rule as no
+//! origin. An origin with a connect in progress under `http2` isn't empty.
 
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
@@ -228,6 +232,10 @@ impl Pool {
                     origin.waiters.push_back(Waiter { id, giver });
                     Next::Wait(id, taker)
                 };
+                // A hop that takes the last idle connection, perhaps after a
+                // stale HTTP/2 one or expired ones were taken out, can leave
+                // the origin with nothing.
+                state.tidy(key);
                 (next, expired, stale)
             };
             // Dropped outside the lock, where hyper and h2 close them.
@@ -585,17 +593,20 @@ impl Pool {
     }
 
     /// Stops an HTTP/2 connection taking streams, in an order that lets no
-    /// hop find it again: it is marked draining, leaves its origin, and then
-    /// its gate closes, which sends the hops waiting there on. `goaway` says
-    /// whether the server's `GOAWAY` was the cause.
+    /// hop find it again: it is marked draining, leaves its origin, which is
+    /// dropped if that leaves it with nothing, and then its gate closes,
+    /// which sends the hops waiting there on. `goaway` says whether the
+    /// server's `GOAWAY` was the cause.
     pub(super) fn retire(&self, key: &Key, link: &Arc<Link>, goaway: bool) {
         link.drain(goaway);
         let gone = {
             let mut state = self.lock();
-            state
+            let gone = state
                 .origins
                 .get_mut(key)
-                .and_then(|origin| origin.take_h2(link))
+                .and_then(|origin| origin.take_h2(link));
+            state.tidy(key);
+            gone
         };
         // Dropped outside the lock, where h2 may close it.
         drop(gone);
@@ -659,24 +670,30 @@ impl State {
     }
 
     /// Gives `conn` to the longest-waiting hop for `key`, or else stores it
-    /// as idle from now. It gives whether the connection was stored.
+    /// as idle from now. It gives whether the connection was stored. A hop
+    /// given it may have been all the origin held, as the origin doesn't
+    /// hold the hop's own connect, so the origin is then dropped.
     fn place(&mut self, key: Key, mut conn: H1Conn) -> bool {
-        let origin = self.origins.entry(key).or_default();
-        while let Some(waiter) = origin.waiters.pop_front() {
+        let origin = self.origins.entry(key.clone()).or_default();
+        let stored = loop {
+            let Some(waiter) = origin.waiters.pop_front() else {
+                origin.idle.push(Idle {
+                    conn,
+                    since: Instant::now(),
+                });
+                break true;
+            };
             match waiter.giver.give(Offer::Pooled(Lent::H1(conn))) {
-                Ok(()) => return false,
+                Ok(()) => break false,
                 // The hop stopped waiting, so the next one gets it.
                 Err(offer) => match offer.h1() {
                     Some(back) => conn = back,
-                    None => return false,
+                    None => break false,
                 },
             }
-        }
-        origin.idle.push(Idle {
-            conn,
-            since: Instant::now(),
-        });
-        true
+        };
+        self.tidy(&key);
+        stored
     }
 
     /// Whether a connection just stored starts the pool's sweep: one stored
