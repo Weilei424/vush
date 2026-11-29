@@ -1929,6 +1929,10 @@ pub enum RawScript {
     /// one stream. It holds each request until then, and answers each
     /// `:status 200` from then on.
     LateSettings,
+    /// On its first connection, sends `SETTINGS` for zero streams, and never
+    /// raises them. On every later one, sends `SETTINGS` for one stream and
+    /// answers each request `:status 200` at once.
+    ZeroOnFirst,
     /// Sends `SETTINGS` and a `GOAWAY` for last stream 0 at once, before
     /// reading anything, and then holds the connection.
     GoAwayAtOnce,
@@ -1953,6 +1957,8 @@ enum Answer {
     AtTwo,
     /// Each one, once `raise` has sent its `SETTINGS`.
     Raised,
+    /// Each one, as it arrives.
+    AtOnce,
 }
 
 /// A server that speaks HTTP/2 frame by frame, in plaintext with prior
@@ -1998,7 +2004,7 @@ pub async fn spawn_raw_h2(script: RawScript) -> RawH2 {
     let count = accepted.clone();
     tokio::spawn(async move {
         while let Ok((tcp, _)) = listener.accept().await {
-            count.fetch_add(1, Ordering::SeqCst);
+            let first = count.fetch_add(1, Ordering::SeqCst) == 0;
             let plan = match script {
                 RawScript::RaiseToTwo => Plan {
                     first: Some(1),
@@ -2014,6 +2020,11 @@ pub async fn spawn_raw_h2(script: RawScript) -> RawH2 {
                     first: None,
                     raised: Some(1),
                     answer: Answer::Raised,
+                },
+                RawScript::ZeroOnFirst => Plan {
+                    first: Some(if first { 0 } else { 1 }),
+                    raised: None,
+                    answer: Answer::AtOnce,
                 },
                 RawScript::GoAwayAtOnce => {
                     tokio::spawn(goaway_at_once(tcp));
@@ -2111,6 +2122,7 @@ async fn scripted(
                     let due = match plan.answer {
                         Answer::AtTwo => held.len() == 2,
                         Answer::Raised => raised,
+                        Answer::AtOnce => true,
                     };
                     if due {
                         answer_held(&stream, &mut held).await;
