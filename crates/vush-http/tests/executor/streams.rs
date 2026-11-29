@@ -183,9 +183,9 @@ async fn a_dropped_waiting_hop_never_reaches_the_server() {
 }
 
 /// Two hops are polled before any connection exists. The connection both go
-/// on takes one stream until the server's first `SETTINGS`. The first hop
-/// takes it, and the second runs out of time in `connect` without sending
-/// its request.
+/// on takes no stream until the server's first `SETTINGS`, which allow one.
+/// The first hop, which asked first, takes it, and the second runs out of
+/// time in `connect` without sending its request.
 async fn two_hops_at_once_send_one_request(version: HttpVersion) {
     let ca = TestCa::generate();
     let mut server = spawn_h2_streams(Some(1), Some(&ca)).await;
@@ -340,6 +340,75 @@ async fn a_raised_limit_admits_a_queued_hop() {
     assert_eq!(response(&a).status, 200);
     assert_eq!(response(&b).status, 200);
     assert_eq!(a.connection, b.connection);
+}
+
+/// Codex's scenario for a new connection. The server's first `SETTINGS`
+/// allow zero streams, which RFC 9113 §6.5.2 allows. A hop on the new
+/// connection waits at its gate and runs out of time in `connect`, naming no
+/// connection. Once the server raises its limit to one, a control hop takes
+/// the stream, as the connection's first request, and its request is the
+/// only one that ever reaches the server.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hop_that_runs_out_of_time_before_a_zero_limit_rises_never_sends() {
+    let mut server = spawn_raw_h2(RawScript::ZeroThenOne).await;
+    let url = format!("http://{}/", server.addr);
+    let executor = executor(HttpVersion::Http2);
+
+    let expired = send_within(&executor, &get(url.clone()), Duration::from_millis(300)).await;
+    assert_eq!(
+        failure(&expired),
+        (FailureKind::Timeout, FailureStage::Connect)
+    );
+    assert_eq!(expired.connection, None);
+    assert!(expired.timing.setup.is_none());
+
+    server.raise();
+    let control = send(&executor, &get(url)).await;
+    assert_eq!(response(&control).status, 200);
+    assert!(
+        control.timing.setup.is_some(),
+        "the connection's first request"
+    );
+    // h2 opens streams in the order it takes requests, so a request handed
+    // over before the control hop's would have arrived on an earlier stream.
+    assert_eq!(server.opened_now(), [1], "only the control hop's request");
+    assert_eq!(server.accepted(), 1);
+}
+
+/// A server that holds back its first `SETTINGS`. Two hops on the new
+/// connection wait at its gate, in `connect`, and the second runs out of
+/// time there, naming no connection. No request reaches the server before
+/// its `SETTINGS`. Once they arrive, the first hop takes the stream and
+/// succeeds, as the connection's first request.
+#[tokio::test(flavor = "multi_thread")]
+async fn hops_wait_in_connect_for_the_servers_first_settings() {
+    let mut server = spawn_raw_h2(RawScript::LateSettings).await;
+    let url = format!("http://{}/", server.addr);
+    let executor = Arc::new(executor(HttpVersion::Http2));
+
+    let mut first = owned(&executor, get(url.clone()), TIMEOUT);
+    assert!(poll_once(&mut first).await.is_pending());
+    let first = tokio::spawn(first);
+    let second = send_within(&executor, &get(url), Duration::from_millis(300)).await;
+    assert_eq!(
+        failure(&second),
+        (FailureKind::Timeout, FailureStage::Connect)
+    );
+    assert_eq!(second.connection, None);
+    assert!(
+        server.opened_now().is_empty(),
+        "a request went out before the server's SETTINGS"
+    );
+
+    server.raise();
+    let first = first.await.unwrap();
+    assert_eq!(response(&first).status, 200);
+    assert!(
+        first.timing.setup.is_some(),
+        "the connection's first request"
+    );
+    assert_eq!(server.opened_now(), [1]);
+    assert_eq!(server.accepted(), 1);
 }
 
 /// A server whose `SETTINGS` set no limit lets five hops have their streams
