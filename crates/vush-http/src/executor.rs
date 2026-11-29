@@ -182,8 +182,10 @@ pub(crate) enum Transport {
 ///     while the streams Vush has open on it are fewer than the server
 ///     allows, and otherwise waits its turn in Vush's queue, in `connect` and
 ///     naming no connection, so a hop that runs out of time or is dropped
-///     while it waits never sends its request. A new connection takes one
-///     stream until the server's first `SETTINGS` arrive. A lower limit
+///     while it waits never sends its request. A new connection takes no
+///     stream until the server's first `SETTINGS` arrive, so its first
+///     request waits for them, and against a server that never sends them,
+///     its hops time out in `connect`. A lower limit
 ///     takes back a stream given to a waiting hop that hasn't used it yet,
 ///     but a server that lowers its limit can still be sent a request handed
 ///     to h2 just before, after its hop ended.
