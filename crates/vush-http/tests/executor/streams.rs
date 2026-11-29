@@ -22,8 +22,8 @@ use vush_http::Executor;
 
 use crate::common::{
     LOCALHOST, MIB, RawScript, StreamServer, TIMEOUT, TestCa, echo, executor, failure, get, method,
-    poll_once, response, send, send_within, spawn_counted_tls, spawn_h2_streams, spawn_raw_h2,
-    trusting,
+    poll_once, response, send, send_within, spawn_counted_tls, spawn_h2_ids, spawn_h2_streams,
+    spawn_raw_h2, trusting,
 };
 
 /// A hop on a session of its own, as a future that owns what it needs, so a
@@ -438,6 +438,45 @@ async fn a_server_with_no_limit_takes_five_streams_at_once() {
     }
     for hop in hops {
         response(&hop.await.unwrap());
+    }
+}
+
+/// Codex's scenario for setup times. Twelve hops, each with a path of its
+/// own, wait on one new connection, and take their streams together once
+/// the server's `SETTINGS`, with no limit, arrive. On the multi-thread
+/// runtime, their requests reach h2 from different threads. Exactly one hop
+/// takes the connection's setup: the one whose request came on stream 1,
+/// the connection's first. The race is rare, so the test runs the scenario
+/// on ten new connections.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_hop_on_the_first_stream_takes_the_setup() {
+    for round in 1..=10 {
+        let server = spawn_h2_ids().await;
+        let addr = server.addr;
+        let executor = Arc::new(executor(HttpVersion::Http2));
+
+        let paths: Vec<String> = (1..=12).map(|n| format!("/hop-{n}")).collect();
+        let mut hops = Vec::new();
+        for path in &paths {
+            let mut hop = owned(&executor, get(format!("http://{addr}{path}")), TIMEOUT);
+            assert!(poll_once(&mut hop).await.is_pending());
+            hops.push(hop);
+        }
+        let hops: Vec<_> = hops.into_iter().map(tokio::spawn).collect();
+        let mut connections = Vec::new();
+        let mut with_setup = Vec::new();
+        for (path, hop) in paths.iter().zip(hops) {
+            let hop = hop.await.unwrap();
+            response(&hop);
+            connections.push(hop.connection);
+            if hop.timing.setup.is_some() {
+                with_setup.push(path.clone());
+            }
+        }
+        connections.dedup();
+        assert_eq!(connections.len(), 1, "round {round}: one connection");
+        let first = server.path_on(1).expect("a request came on stream 1");
+        assert_eq!(with_setup, [first], "round {round}");
     }
 }
 
