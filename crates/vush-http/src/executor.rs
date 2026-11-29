@@ -224,7 +224,9 @@ pub(crate) enum Transport {
 ///   other's sessions, and its clones share both. Every pool closes an
 ///   HTTP/1.1 connection idle for 90 s, and an HTTP/2 connection that has
 ///   had no open stream and no hop waiting at its gate for 90 s, so a
-///   connection with hops waiting isn't idle. A hop whose body was read to
+///   connection with hops waiting isn't idle. The next hop to its origin,
+///   or the pool's sweep, which runs every 90 s, closes it, so one no hop
+///   asks for can stay open up to about 180 s. A hop whose body was read to
 ///   the end puts its HTTP/1.1 connection back before `send` returns: to the
 ///   hop that has waited longest for one, or else to the idle list. So hops
 ///   in a row on one session share a connection. A connection still writing
