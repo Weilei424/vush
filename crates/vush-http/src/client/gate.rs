@@ -31,6 +31,13 @@
 //!   count falls below it.
 //! - **Closing.** [`Gate::close`] gives every take, waiting or made later,
 //!   [`Closed`]. Slots already held still free.
+//! - **Idle.** The gate is idle while no slot is held and no take waits in
+//!   its queue, whether granted, withdrawn or not yet granted, and
+//!   [`Gate::idle_since`] gives when it last became so. A gate with takes
+//!   waiting is busy even while its server allows no stream, as a new
+//!   connection's allows none until the server's first `SETTINGS`. So the
+//!   pool's idle timeout closes only connections no hop uses or waits on,
+//!   and the hops' own deadlines bound how long they wait.
 //!
 //! It is built on a std mutex, held only to change the count and the queue,
 //! never across an `.await`. Withdrawal and polling both run under it, so a
@@ -63,8 +70,8 @@ struct State {
     next: u64,
     /// Takes not yet done, in the order they were made, so in ID order.
     queue: VecDeque<Entry>,
-    /// When `open` last fell to 0, or when the gate was made. `None` while a
-    /// slot is held.
+    /// When the gate last became idle, with no slot held and no take in the
+    /// queue, or when it was made. `None` while it is busy.
     idle_since: Option<Instant>,
 }
 
@@ -154,8 +161,8 @@ impl Gate {
         self.lock().next
     }
 
-    /// When the count last fell to 0, or when the gate was made, or `None`
-    /// while a slot is held.
+    /// When the gate last became idle, with no slot held and no take
+    /// waiting, or when it was made, or `None` while it is busy.
     pub(crate) fn idle_since(&self) -> Option<Instant> {
         self.lock().idle_since
     }
@@ -180,11 +187,7 @@ impl State {
                 woken.extend(entry.waker.take());
             }
         }
-        self.idle_since = match (self.open, self.idle_since) {
-            (0, None) => Some(Instant::now()),
-            (0, since) => since,
-            _ => None,
-        };
+        self.track_idle();
         woken
     }
 
@@ -200,6 +203,8 @@ impl State {
             entry.granted = false;
             self.open -= 1;
         }
+        // The withdrawn takes wait in the queue, so the gate stays busy.
+        self.track_idle();
     }
 
     /// Frees one counted slot, which goes to the take that has waited
@@ -209,13 +214,29 @@ impl State {
         self.admit()
     }
 
-    /// Takes the entry of the take `id` out of the queue.
-    fn remove(&mut self, id: u64) -> Option<Entry> {
-        let at = self
+    /// Takes the take `id` out of the queue. A grant it held goes to the
+    /// take that has waited longest, whose waker it gives.
+    fn leave(&mut self, id: u64) -> Vec<Waker> {
+        let granted = self
             .queue
             .binary_search_by_key(&id, |entry| entry.id)
-            .ok()?;
-        self.queue.remove(at)
+            .ok()
+            .and_then(|at| self.queue.remove(at))
+            .is_some_and(|entry| entry.granted);
+        let woken = if granted { self.release() } else { Vec::new() };
+        self.track_idle();
+        woken
+    }
+
+    /// Keeps `idle_since` right after the count or the queue changed. The
+    /// gate is busy while a slot is held, or a take waits in the queue,
+    /// granted or not, and idle from the moment neither is so.
+    fn track_idle(&mut self) {
+        self.idle_since = if self.open > 0 || !self.queue.is_empty() {
+            None
+        } else {
+            Some(self.idle_since.unwrap_or_else(Instant::now))
+        };
     }
 }
 
@@ -244,9 +265,7 @@ impl Future for Take {
         let mut state = self.gate.lock();
         if state.closed {
             // A closed gate grants nothing, so a freed slot wakes no one.
-            if state.remove(id).is_some_and(|entry| entry.granted) {
-                state.release();
-            }
+            drop(state.leave(id));
             drop(state);
             self.id = None;
             return Poll::Ready(Err(Closed));
@@ -257,7 +276,10 @@ impl Future for Take {
             .expect("a waiting take is in its gate's queue");
         let entry = &mut state.queue[at];
         if entry.granted {
+            // Its grant becomes the slot, still counted, so the gate stays
+            // busy.
             state.queue.remove(at);
+            state.track_idle();
             drop(state);
             self.id = None;
             return Poll::Ready(Ok(Slot {
@@ -279,11 +301,7 @@ impl Drop for Take {
         };
         let mut state = self.gate.lock();
         // A slot it was granted goes to the next take, as a held slot would.
-        let woken = if state.remove(id).is_some_and(|entry| entry.granted) {
-            state.release()
-        } else {
-            Vec::new()
-        };
+        let woken = state.leave(id);
         drop(state);
         wake(woken);
     }
