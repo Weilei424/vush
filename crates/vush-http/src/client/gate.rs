@@ -545,20 +545,73 @@ mod tests {
         assert_eq!(gate.open(), 0);
     }
 
-    /// A gate whose only grant is withdrawn has no slot open, so it is idle
-    /// from then.
+    /// Codex's case: a new connection's gate, at 0 until the server's first
+    /// `SETTINGS`, with a hop's take queued. No slot is open, but the take
+    /// waits, so the gate isn't idle. It is from the moment the take leaves.
     #[test]
-    fn a_withdrawn_last_grant_leaves_the_gate_idle() {
+    fn a_queued_take_keeps_the_gate_busy() {
+        let gate = Gate::new(0);
+        assert!(gate.idle_since().is_some(), "a new gate is idle");
+        let mut queued = gate.take();
+        assert!(poll_once(&mut queued).is_pending());
+        assert_eq!(gate.open(), 0);
+        assert_eq!(gate.idle_since(), None, "a take waits");
+
+        let before = Instant::now();
+        drop(queued);
+        assert!(gate.idle_since().is_some_and(|since| since >= before));
+    }
+
+    /// A take that waits on a closed gate is busy until its poll gives
+    /// [`Closed`] and takes it out of the queue.
+    #[test]
+    fn a_take_polled_closed_leaves_the_gate_idle() {
+        let gate = Gate::new(0);
+        let mut queued = gate.take();
+        gate.close();
+        assert_eq!(gate.idle_since(), None, "the take is still queued");
+        let before = Instant::now();
+        assert!(matches!(poll_once(&mut queued), Poll::Ready(Err(Closed))));
+        assert!(gate.idle_since().is_some_and(|since| since >= before));
+    }
+
+    /// A take whose grant a lowered limit withdrew has no slot open, but it
+    /// still waits in the queue, so the gate stays busy until it leaves.
+    #[test]
+    fn a_withdrawn_take_keeps_the_gate_busy() {
         let gate = Gate::new(1);
         let mut granted = gate.take();
         assert_eq!(gate.idle_since(), None);
-        let before = Instant::now();
         gate.set_limit(0);
-        assert!(gate.idle_since().is_some_and(|since| since >= before));
+        assert_eq!(gate.open(), 0, "the grant was withdrawn");
+        assert_eq!(gate.idle_since(), None, "the withdrawn take waits");
         assert!(poll_once(&mut granted).is_pending());
-        gate.set_limit(1);
         assert_eq!(gate.idle_since(), None);
-        let _slot = slot(&mut granted);
+
+        gate.set_limit(1);
+        let slot = slot(&mut granted);
+        assert_eq!(gate.idle_since(), None, "its slot is held");
+        let before = Instant::now();
+        drop(slot);
+        assert!(gate.idle_since().is_some_and(|since| since >= before));
+    }
+
+    /// A slot freed to a queued take is granted to it, so the gate stays
+    /// busy while that take holds the grant and then its slot. It is idle
+    /// once that slot frees with no one queued.
+    #[test]
+    fn a_granted_take_keeps_the_gate_busy_until_its_slot_frees() {
+        let gate = Gate::new(1);
+        let held = slot(&mut gate.take());
+        let mut queued = gate.take();
+        assert!(poll_once(&mut queued).is_pending());
+        drop(held);
+        assert_eq!(gate.idle_since(), None, "granted, not yet polled");
+        let consumed = slot(&mut queued);
+        assert_eq!(gate.idle_since(), None, "its slot is held");
+        let before = Instant::now();
+        drop(consumed);
+        assert!(gate.idle_since().is_some_and(|since| since >= before));
     }
 
     #[test]
