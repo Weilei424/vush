@@ -554,6 +554,47 @@ async fn a_server_that_refuses_every_connection_fails_the_hop_once() {
     assert_eq!(server.accepted(), 1);
 }
 
+/// A multi-thread runtime of the test's own.
+fn runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+}
+
+/// Codex's case. On a first runtime, a hop waits at the gate of a new
+/// connection whose server allows no stream, until it runs out of time in
+/// `connect`. That runtime then shuts down, which drops the connection's
+/// task without polling it again. The task retires the connection as it
+/// drops, so a hop on a second runtime doesn't wait at the dead
+/// connection's gate: it connects anew, and the server's second connection
+/// allows a stream.
+#[test]
+fn an_http2_connection_whose_task_dropped_with_its_runtime_is_retired() {
+    // The server runs on a runtime that outlives both.
+    let servers = runtime();
+    let server = servers.block_on(spawn_raw_h2(RawScript::ZeroOnFirst));
+    let url = format!("http://{}/", server.addr);
+    let executor = executor(HttpVersion::Http2);
+
+    let first = runtime();
+    let waited = first.block_on(send_within(
+        &executor,
+        &get(url.clone()),
+        Duration::from_millis(300),
+    ));
+    assert_eq!(
+        failure(&waited),
+        (FailureKind::Timeout, FailureStage::Connect)
+    );
+    drop(first);
+
+    let hop = runtime().block_on(send(&executor, &get(url)));
+    assert_eq!(response(&hop).status, 200);
+    assert!(hop.timing.setup.is_some(), "a new connection");
+    assert_eq!(server.accepted(), 2);
+}
+
 /// A hop dropped in the middle of its upload resets its stream, which stops
 /// the upload, and its stream frees for the next hop on the connection.
 #[tokio::test(flavor = "multi_thread")]
