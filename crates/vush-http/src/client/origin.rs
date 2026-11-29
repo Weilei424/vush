@@ -632,6 +632,16 @@ impl Pool {
         let conn = state.origins.get(&key)?.h2.as_ref()?;
         Some(conn.link.gate.takes())
     }
+
+    /// How many slots the gate of the HTTP/2 connection stored for `uri`'s
+    /// origin has open, with its takes granted but not yet polled, or `None`
+    /// with none stored.
+    fn stored_h2_open(&self, uri: &Uri) -> Option<usize> {
+        let key = super::origin(uri)?;
+        let state = self.lock();
+        let conn = state.origins.get(&key)?.h2.as_ref()?;
+        Some(conn.link.gate.open())
+    }
 }
 
 impl State {
@@ -1105,6 +1115,11 @@ mod tests {
     /// a sweep 91 s on keeps the connection, and the hop still waits. Once
     /// the server sends its `SETTINGS`, the hop takes a stream on that
     /// connection, as its first request.
+    ///
+    /// It also pins the zero start: while the server holds its `SETTINGS`,
+    /// the gate has granted the hop nothing. A connection that assumed a
+    /// stream before them would have granted it one when the connect gave
+    /// the hop its place, and with no `SETTINGS` nothing would withdraw it.
     #[tokio::test(flavor = "multi_thread")]
     async fn the_sweep_keeps_an_http2_connection_whose_hops_wait() {
         let (addr, go, accepted) = spawn_late_h2().await;
@@ -1120,6 +1135,11 @@ mod tests {
         })
         .await
         .expect("the hop waits at the new connection's gate");
+        assert_eq!(
+            pool.stored_h2_open(&uri),
+            Some(0),
+            "the gate granted a stream before the server's SETTINGS"
+        );
 
         pool.sweep(Instant::now() + IDLE_TIMEOUT + Duration::from_secs(1));
         assert_eq!(
