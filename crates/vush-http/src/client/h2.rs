@@ -2,15 +2,16 @@
 //!
 //! - **The connection** is h2's client handshake over the connector's stream,
 //!   wrapped in `TokioIo`, with the settings hyper's client uses except one:
-//!   until the server's first `SETTINGS` arrive, a new connection assumes one
-//!   stream, where hyper assumes 100. Its task runs on the Tokio runtime.
-//!   After each poll of h2's connection, the task gives the gate the server's
-//!   current limit, then polls a sender of its own, with a waker that does
-//!   nothing, to learn of a `GOAWAY` or a connection error. Either retires the
-//!   connection: it takes no more streams and its gate closes, while its open
-//!   streams go on. When the last handle the pool and its hops hold is gone,
-//!   the task drops its sender, so h2 closes the connection once its streams
-//!   end.
+//!   until the server's first `SETTINGS` arrive, a new connection assumes no
+//!   stream, where hyper assumes 100, so its first request waits for them.
+//!   Its task runs on the Tokio runtime. After each poll of h2's connection,
+//!   the task gives the gate the server's current limit: 0 until those
+//!   `SETTINGS`, then the limit they set, or none when they set none. It then
+//!   polls a sender of its own, with a waker that does nothing, to learn of a
+//!   `GOAWAY` or a connection error. Either retires the connection: it takes
+//!   no more streams and its gate closes, while its open streams go on. When
+//!   the last handle the pool and its hops hold is gone, the task drops its
+//!   sender, so h2 closes the connection once its streams end.
 //! - **A request** is handed to h2 as hyper's HTTP/2 client handed it: the URI
 //!   stays absolute, for h2 to turn into the pseudo-headers, the headers go as
 //!   `prepare` made them, `content-length` follows hyper's rule, and an empty
@@ -50,8 +51,10 @@ use super::handoff::{Giver, Taker, handoff};
 use crate::connector::{Conn, ConnInfo};
 use crate::executor::H2_HEADER_LIST_BYTES;
 
-/// The streams a new connection assumes until the server's first `SETTINGS`.
-const INITIAL_MAX_SEND_STREAMS: usize = 1;
+/// The streams a new connection assumes until the server's first `SETTINGS`:
+/// none, so no request is handed to h2 before the server has said how many
+/// streams it allows. A server may allow none at first (RFC 9113 §6.5.2).
+const INITIAL_MAX_SEND_STREAMS: usize = 0;
 /// The receive window of each stream: 2 MiB, as hyper's.
 const STREAM_WINDOW: u32 = 2_097_152;
 /// The receive window of the connection: 5 MiB, as hyper's.
@@ -67,7 +70,10 @@ pub(super) type H2Connection = Connection<TokioIo<Conn>, Bytes>;
 
 /// Runs h2's client handshake on `conn`. It writes the preface to the
 /// stream itself, and the client's `SETTINGS` into the connection's buffer,
-/// which the connection's task sends.
+/// which the connection's task sends. The connection takes no stream until
+/// the server's first `SETTINGS` arrive, which costs its first request up to
+/// about one round trip (not measured). Against a server that never sends
+/// them, its hops wait at its gate until they time out in `connect`.
 pub(super) async fn handshake(conn: Conn) -> Result<(SendRequest<Bytes>, H2Connection), h2::Error> {
     let mut builder = Builder::new();
     // hyper also sets `max_local_error_reset_streams` to 1024, which is h2's
@@ -200,6 +206,7 @@ where
     R: FnMut(&Arc<Link>, bool) + Send + Unpin + 'static,
 {
     let link = Arc::new(Link {
+        // 0 until the task reads the server's first `SETTINGS`.
         gate: Gate::new(connection.max_concurrent_send_streams()),
         draining: AtomicBool::new(false),
         goaway: AtomicBool::new(false),
