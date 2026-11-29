@@ -9,9 +9,11 @@
 //!   `SETTINGS`, then the limit they set, or none when they set none. It then
 //!   polls a sender of its own, with a waker that does nothing, to learn of a
 //!   `GOAWAY` or a connection error. Either retires the connection: it takes
-//!   no more streams and its gate closes, while its open streams go on. When
-//!   the last handle the pool and its hops hold is gone, the task drops its
-//!   sender, so h2 closes the connection once its streams end.
+//!   no more streams and its gate closes, while its open streams go on. So
+//!   does the end of the connection, and the task's drop with its runtime,
+//!   which nothing else would see. When the last handle the pool and its
+//!   hops hold is gone, the task drops its sender, so h2 closes the
+//!   connection once its streams end.
 //! - **A request** is handed to h2 as hyper's HTTP/2 client handed it: the URI
 //!   stays absolute, for h2 to turn into the pseudo-headers, the headers go as
 //!   `prepare` made them, `content-length` follows hyper's rule, and an empty
@@ -195,7 +197,10 @@ impl H2Conn {
 
 /// Spawns the task that runs `connection`, and gives its handle. The task
 /// calls `retire` when h2 turns its probe down, with whether a `GOAWAY` was
-/// the cause, and when the connection ends.
+/// the cause, and when the connection ends. A task dropped before either,
+/// with its runtime, calls it as it drops. A runtime that is shutting down
+/// drops a new task at once, inside the spawn, so `start` is never called
+/// under the pool's lock, which `retire` takes.
 pub(super) fn start<R>(
     sender: SendRequest<Bytes>,
     connection: H2Connection,
@@ -219,6 +224,7 @@ where
         handles_gone,
         link: link.clone(),
         retire,
+        retired: false,
     });
     Arc::new(H2Conn {
         sender,
@@ -229,7 +235,7 @@ where
 }
 
 /// An HTTP/2 connection's task.
-struct Task<R> {
+struct Task<R: FnMut(&Arc<Link>, bool)> {
     connection: H2Connection,
     /// A sender of the task's own, polled after each poll of the connection.
     /// Dropped once the connection is retired, or every handle is gone.
@@ -238,6 +244,8 @@ struct Task<R> {
     handles_gone: Taker<()>,
     link: Arc<Link>,
     retire: R,
+    /// Set once the task has called `retire`.
+    retired: bool,
 }
 
 impl<R> Future for Task<R>
@@ -263,10 +271,12 @@ where
                     probe.poll_ready(&mut Context::from_waker(Waker::noop()))
             {
                 (this.retire)(&this.link, error.is_go_away() && error.is_remote());
+                this.retired = true;
                 this.probe = None;
             }
             if ended {
                 (this.retire)(&this.link, false);
+                this.retired = true;
                 return Poll::Ready(());
             }
             if this.probe.is_some() && Pin::new(&mut this.handles_gone).poll(cx).is_ready() {
@@ -275,6 +285,22 @@ where
                 continue;
             }
             return Poll::Pending;
+        }
+    }
+}
+
+impl<R> Drop for Task<R>
+where
+    R: FnMut(&Arc<Link>, bool),
+{
+    /// A task dropped before it retired its connection, with its runtime, is
+    /// never polled again. Without a retire, the connection would stay in its
+    /// origin, taking streams, and its gate would never close. Retiring it
+    /// sends the hops waiting at its gate on, and no later hop finds it. Its
+    /// fields, h2's connection among them, drop after, outside every lock.
+    fn drop(&mut self) {
+        if !self.retired {
+            (self.retire)(&self.link, false);
         }
     }
 }
