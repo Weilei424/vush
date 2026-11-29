@@ -198,11 +198,12 @@ impl Pool {
     }
 
     /// Takes the origin's HTTP/2 connection for `key`, unless it is draining
-    /// or has had no open stream for [`IDLE_TIMEOUT`]. Otherwise it takes the
-    /// idle HTTP/1.1 connection returned last, after dropping the ones idle
-    /// for [`IDLE_TIMEOUT`] and any that is closed. With none left, it queues
-    /// the hop as a waiter, in the same lock, so no connection returned or
-    /// made in between is missed.
+    /// or has been idle, with no stream open and no hop waiting at its gate,
+    /// for [`IDLE_TIMEOUT`]. Otherwise it takes the idle HTTP/1.1 connection
+    /// returned last, after dropping the ones idle for [`IDLE_TIMEOUT`] and
+    /// any that is closed. With none left, it queues the hop as a waiter, in
+    /// the same lock, so no connection returned or made in between is
+    /// missed.
     fn take_or_wait(&self, key: &Key) -> Next {
         loop {
             let (next, expired, stale) = {
@@ -624,9 +625,9 @@ impl Pool {
 
 impl State {
     /// Takes out every idle HTTP/1.1 connection idle for [`IDLE_TIMEOUT`] by
-    /// `at`, and every HTTP/2 connection that has had no open stream since
-    /// then, for the caller to drop outside the lock, and drops the origins
-    /// left with nothing.
+    /// `at`, and every HTTP/2 connection idle since then, with no stream
+    /// open and no hop waiting at its gate, for the caller to drop outside
+    /// the lock, and drops the origins left with nothing.
     pub(super) fn sweep(&mut self, at: Instant) -> (Vec<Idle>, Vec<Arc<H2Conn>>) {
         let (mut closed, mut stale) = (Vec::new(), Vec::new());
         self.origins.retain(|_, origin| {
@@ -718,7 +719,9 @@ impl Origin {
     }
 
     /// Takes out the HTTP/2 connection if it can't take a stream: it is
-    /// draining, or it has had no open stream for [`IDLE_TIMEOUT`] by `at`.
+    /// draining, or it has been idle, with no stream open and no hop waiting
+    /// at its gate, for [`IDLE_TIMEOUT`] by `at`. A connection whose hops
+    /// wait at its gate isn't idle, even while its server allows no stream.
     fn take_stale_h2(&mut self, at: Instant) -> Option<Arc<H2Conn>> {
         let stale = self
             .h2
@@ -818,7 +821,8 @@ async fn open_h2(pool: &Weak<Shared>, key: &Key, conn: Conn) -> Result<Arc<H2Con
     }))
 }
 
-/// Whether `gate` has had no open stream for [`IDLE_TIMEOUT`] by `at`.
+/// Whether `gate` has been idle, with no stream open and no hop waiting at
+/// it, for [`IDLE_TIMEOUT`] by `at`.
 fn idle_too_long(gate: &Gate, at: Instant) -> bool {
     gate.idle_since()
         .is_some_and(|since| at.saturating_duration_since(since) >= IDLE_TIMEOUT)
