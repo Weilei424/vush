@@ -342,19 +342,44 @@ async fn a_raised_limit_admits_a_queued_hop() {
     assert_eq!(a.connection, b.connection);
 }
 
+/// Waits until `timeout` has passed since `polled`, the end of a hop's
+/// first poll, and 10 ms more, past the timer's 1 ms tick, so the hop's
+/// deadline, at most `timeout` after that poll, has passed and its timer is
+/// due. It waits for a condition, and times nothing.
+async fn past_deadline(polled: Instant, timeout: Duration) {
+    let passed = polled + timeout + Duration::from_millis(10);
+    while Instant::now() < passed {
+        tokio::task::yield_now().await;
+    }
+}
+
 /// Codex's scenario for a new connection. The server's first `SETTINGS`
 /// allow zero streams, which RFC 9113 §6.5.2 allows. A hop on the new
 /// connection waits at its gate and runs out of time in `connect`, naming no
 /// connection. Once the server raises its limit to one, a control hop takes
 /// the stream, as the connection's first request, and its request is the
 /// only one that ever reaches the server.
+///
+/// The hop is driven by hand, so it can run out of time only once the
+/// client has acknowledged the zero limit, and the raise comes after that.
+/// So the server's first `SETTINGS` are always the zero ones, even when the
+/// server is slow to send them.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_hop_that_runs_out_of_time_before_a_zero_limit_rises_never_sends() {
     let mut server = spawn_raw_h2(RawScript::ZeroThenOne).await;
     let url = format!("http://{}/", server.addr);
-    let executor = executor(HttpVersion::Http2);
+    let executor = Arc::new(executor(HttpVersion::Http2));
 
-    let expired = send_within(&executor, &get(url.clone()), Duration::from_millis(300)).await;
+    let timeout = Duration::from_millis(300);
+    let mut expired = owned(&executor, get(url.clone()), timeout);
+    assert!(poll_once(&mut expired).await.is_pending());
+    let polled = Instant::now();
+    tokio::time::timeout(TIMEOUT, server.zero_acked())
+        .await
+        .expect("the client acknowledged the server's zero limit");
+    assert_eq!(server.advertised(), [0], "the server's first SETTINGS");
+    past_deadline(polled, timeout).await;
+    let expired = expired.await;
     assert_eq!(
         failure(&expired),
         (FailureKind::Timeout, FailureStage::Connect)
@@ -373,6 +398,7 @@ async fn a_hop_that_runs_out_of_time_before_a_zero_limit_rises_never_sends() {
     // over before the control hop's would have arrived on an earlier stream.
     assert_eq!(server.opened_now(), [1], "only the control hop's request");
     assert_eq!(server.accepted(), 1);
+    assert_eq!(server.advertised(), [0, 1]);
 }
 
 /// A server that holds back its first `SETTINGS`. Two hops on the new
@@ -380,6 +406,11 @@ async fn a_hop_that_runs_out_of_time_before_a_zero_limit_rises_never_sends() {
 /// time there, naming no connection. No request reaches the server before
 /// its `SETTINGS`. Once they arrive, the first hop takes the stream and
 /// succeeds, as the connection's first request.
+///
+/// The second hop is driven by hand, so it can run out of time only once
+/// the server has read the client's `SETTINGS`: the connection is up, and
+/// the first hop, which runs on a task of its own, could have sent its
+/// request by then had the gate let it.
 #[tokio::test(flavor = "multi_thread")]
 async fn hops_wait_in_connect_for_the_servers_first_settings() {
     let mut server = spawn_raw_h2(RawScript::LateSettings).await;
@@ -389,7 +420,15 @@ async fn hops_wait_in_connect_for_the_servers_first_settings() {
     let mut first = owned(&executor, get(url.clone()), TIMEOUT);
     assert!(poll_once(&mut first).await.is_pending());
     let first = tokio::spawn(first);
-    let second = send_within(&executor, &get(url), Duration::from_millis(300)).await;
+    let timeout = Duration::from_millis(300);
+    let mut second = owned(&executor, get(url), timeout);
+    assert!(poll_once(&mut second).await.is_pending());
+    let polled = Instant::now();
+    tokio::time::timeout(TIMEOUT, server.client_settings())
+        .await
+        .expect("the server read the client's SETTINGS");
+    past_deadline(polled, timeout).await;
+    let second = second.await;
     assert_eq!(
         failure(&second),
         (FailureKind::Timeout, FailureStage::Connect)
@@ -398,6 +437,10 @@ async fn hops_wait_in_connect_for_the_servers_first_settings() {
     assert!(
         server.opened_now().is_empty(),
         "a request went out before the server's SETTINGS"
+    );
+    assert!(
+        server.advertised().is_empty(),
+        "the server held its SETTINGS"
     );
 
     server.raise();
@@ -409,6 +452,7 @@ async fn hops_wait_in_connect_for_the_servers_first_settings() {
     );
     assert_eq!(server.opened_now(), [1]);
     assert_eq!(server.accepted(), 1);
+    assert_eq!(server.advertised(), [1]);
 }
 
 /// A server whose `SETTINGS` set no limit lets five hops have their streams
@@ -608,30 +652,44 @@ fn runtime() -> tokio::runtime::Runtime {
 /// drops, so a hop on a second runtime doesn't wait at the dead
 /// connection's gate: it connects anew, and the server's second connection
 /// allows a stream.
+///
+/// The first hop is driven by hand, so it can run out of time only once the
+/// client has acknowledged the zero limit. The connection's task sent that
+/// ACK, and the connect stored the connection in the poll that started the
+/// task, so the runtime's shutdown drops the connection's task, not the
+/// connect's.
 #[test]
 fn an_http2_connection_whose_task_dropped_with_its_runtime_is_retired() {
     // The server runs on a runtime that outlives both.
     let servers = runtime();
     let server = servers.block_on(spawn_raw_h2(RawScript::ZeroOnFirst));
     let url = format!("http://{}/", server.addr);
-    let executor = executor(HttpVersion::Http2);
+    let executor = Arc::new(executor(HttpVersion::Http2));
 
     let first = runtime();
-    let waited = first.block_on(send_within(
-        &executor,
-        &get(url.clone()),
-        Duration::from_millis(300),
-    ));
+    let waited = first.block_on(async {
+        let timeout = Duration::from_millis(300);
+        let mut hop = owned(&executor, get(url.clone()), timeout);
+        assert!(poll_once(&mut hop).await.is_pending());
+        let polled = Instant::now();
+        tokio::time::timeout(TIMEOUT, server.zero_acked())
+            .await
+            .expect("the client acknowledged the server's zero limit");
+        past_deadline(polled, timeout).await;
+        hop.await
+    });
     assert_eq!(
         failure(&waited),
         (FailureKind::Timeout, FailureStage::Connect)
     );
+    assert_eq!(server.advertised(), [0], "the first connection's SETTINGS");
     drop(first);
 
     let hop = runtime().block_on(send(&executor, &get(url)));
     assert_eq!(response(&hop).status, 200);
     assert!(hop.timing.setup.is_some(), "a new connection");
     assert_eq!(server.accepted(), 2);
+    assert_eq!(server.advertised(), [0, 1]);
 }
 
 /// A hop dropped in the middle of its upload resets its stream, which stops
