@@ -344,7 +344,8 @@
     - An HTTP/2 connection with hops waiting at its gate isn't idle, so the idle sweep never fails a waiting hop before its deadline.
     - Retiring an HTTP/2 connection drops its origin's entry once nothing is left in it, so short-lived runtimes don't leave empty origins behind.
     - The zero-limit test waits for the client to acknowledge the server's `SETTINGS(0)` before the hop can time out, so it always exercises the zero limit.
-    - What stays: a connection whose server never sends `SETTINGS`, or keeps its limit at 0, isn't recycled while hops keep arriving. Each hop times out at its own deadline, and the connection closes 90 s after the last one leaves.
+    - What stays: a connection whose server never sends `SETTINGS`, or keeps its limit at 0, isn't recycled while hops keep arriving. Each hop times out at its own deadline. 90 s after the last one leaves, the connection can be closed: the next hop to its origin or the pool's sweep, which runs every 90 s, closes it, so it can stay open up to about 180 s.
+  - [x] Fix from Codex's fourth P2.7 review (2026-11-29, on `246135c`): the docs say when an idle connection closes. Once idle for 90 s, it is closed by the next hop to its origin or by the pool's sweep, which runs every 90 s, so one no hop asks for can stay open up to about 180 s.
   - [ ] CI green on all four runners after the user pushes, and Phase 2 marked complete (plan Task 7).
 
 ## Phase 3 Execution Checklist — Scenario interpreter
