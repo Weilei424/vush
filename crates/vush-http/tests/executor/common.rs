@@ -1957,10 +1957,11 @@ pub async fn spawn_h2_ids() -> StreamIds {
 
 /// What a raw HTTP/2 server does with each connection. See
 /// [`spawn_raw_h2`]. Each script but `GoAwayAtOnce` reads the client's
-/// preface, and sends its first `SETTINGS` only in reply to the client's,
-/// which h2 writes in the first poll of its connection's task, so they can't
-/// arrive before then. It acknowledges the client's `SETTINGS` once its own
-/// are out, and reports each request's stream ID as its `HEADERS` arrive.
+/// preface, and sends its first `SETTINGS` in reply to the client's, which
+/// h2 writes in the first poll of its connection's task, so they can't
+/// arrive before then. `LateSettings` holds them until `raise` instead. It
+/// acknowledges the client's `SETTINGS` once its own are out, and reports
+/// each request's stream ID as its `HEADERS` arrive.
 #[derive(Clone, Copy, Debug)]
 pub enum RawScript {
     /// Sends `SETTINGS` for one stream. It holds each request, and answers
