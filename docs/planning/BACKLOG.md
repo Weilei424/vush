@@ -340,6 +340,10 @@
     - A new HTTP/2 connection takes no stream until the server's first `SETTINGS` arrive, so a server whose first `SETTINGS` advertise 0 streams never receives a request from a hop that already timed out. The user chose this over keeping the one-stream start. The cost, up to about one round trip on each new connection's first request, isn't measured.
     - An HTTP/2 connection whose task ends with its runtime is retired, so later hops to that origin don't wait at its gate.
     - Setup times go to the hop that opens the connection's first stream, even when hops on other threads open streams at the same moment.
+  - [ ] Fixes from Codex's third P2.7 review (2026-11-29, on `0b25449`):
+    - An HTTP/2 connection with hops waiting at its gate isn't idle, so the idle sweep never fails a waiting hop before its deadline.
+    - Retiring an HTTP/2 connection drops its origin's entry once nothing is left in it, so short-lived runtimes don't leave empty origins behind.
+    - The zero-limit test waits for the client to acknowledge the server's `SETTINGS(0)` before the hop can time out, so it always exercises the zero limit.
   - [ ] CI green on all four runners after the user pushes, and Phase 2 marked complete (plan Task 7).
 
 ## Phase 3 Execution Checklist — Scenario interpreter
