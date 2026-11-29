@@ -1907,6 +1907,52 @@ async fn hold_upload(request: Request<Incoming>, streams: &Streams) -> Reply {
     pending().await
 }
 
+// ---- Stream IDs ----
+
+/// An HTTP/2 server that records the path of the request on each stream.
+/// See [`spawn_h2_ids`].
+pub struct StreamIds {
+    pub addr: SocketAddr,
+    paths: Arc<Mutex<HashMap<u32, String>>>,
+}
+
+impl StreamIds {
+    /// The path of the request that came on stream `id`, if one did.
+    pub fn path_on(&self, id: u32) -> Option<String> {
+        self.paths.lock().unwrap().get(&id).cloned()
+    }
+}
+
+/// Serves HTTP/2 with prior knowledge on h2's own server, since hyper's
+/// doesn't show stream IDs. Its `SETTINGS` set no stream limit. It records
+/// each request's path by its stream ID, and answers `200` at once, with no
+/// body.
+pub async fn spawn_h2_ids() -> StreamIds {
+    let listener = bind().await;
+    let addr = listener.local_addr().unwrap();
+    let paths = Arc::new(Mutex::new(HashMap::new()));
+    let recorded = paths.clone();
+    tokio::spawn(async move {
+        while let Ok((tcp, _)) = listener.accept().await {
+            let recorded = recorded.clone();
+            tokio::spawn(async move {
+                let Ok(mut connection) = h2::server::handshake(tcp).await else {
+                    return;
+                };
+                while let Some(Ok((request, mut respond))) = connection.accept().await {
+                    let path = request.uri().path().to_owned();
+                    recorded
+                        .lock()
+                        .unwrap()
+                        .insert(respond.stream_id().into(), path);
+                    let _ = respond.send_response(Response::new(()), true);
+                }
+            });
+        }
+    });
+    StreamIds { addr, paths }
+}
+
 // ---- Raw HTTP/2 servers ----
 
 /// What a raw HTTP/2 server does with each connection. See
