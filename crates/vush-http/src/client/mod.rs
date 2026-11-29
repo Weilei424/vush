@@ -48,9 +48,10 @@
 //! - **Unsent requests.** A request that never reached its connection, because
 //!   the connection closed, died, or was retired by a `GOAWAY`, goes to
 //!   another connection, or fails the hop as `connection_closed` in
-//!   `connect`, as [`after_unsent`] says. A `GOAWAY` or a connection error
-//!   retires an HTTP/2 connection: it leaves its origin and its gate closes,
-//!   while its open streams go on.
+//!   `connect`, as [`after_unsent`] says. A `GOAWAY`, a connection error, or
+//!   the connection's task dropping with its runtime retires an HTTP/2
+//!   connection: it leaves its origin and its gate closes, while its open
+//!   streams go on.
 //! - **Returning.** When an HTTP/1.1 body yields its end, its connection goes
 //!   to the longest-waiting hop, or else to the idle list. One still writing
 //!   its request, because the server answered early, goes back from a task
