@@ -909,8 +909,9 @@ mod tests {
     use vush_core::plan::HttpVersion;
     use vush_core::protocol::{Failure, FailureKind, FailureStage};
 
+    use super::Next;
     use crate::client::handoff::{Giver, handoff};
-    use crate::client::tests::{pool, spawn_counted, try_hop};
+    use crate::client::tests::{hop, pool, spawn_counted, try_hop};
     use crate::client::{Hop, Pool, new_pool};
     use crate::connector::{Connector, Resolver};
     use crate::executor::IDLE_TIMEOUT;
@@ -1240,5 +1241,81 @@ mod tests {
             );
             assert_eq!(lookups.load(Ordering::SeqCst), 2, "{version:?}");
         }
+    }
+
+    /// Codex's scenario. One pool serves eight origins over HTTP/2, each
+    /// from a short-lived runtime of its own, which is dropped before any
+    /// sweep runs. Each drop drops the connection's task, which retires the
+    /// connection, and that leaves its origin with nothing, so the pool
+    /// keeps no origin.
+    #[test]
+    fn retired_http2_connections_leave_no_origin_behind() {
+        // The servers run on a runtime that outlives the others.
+        let servers = runtime();
+        let pool = pool(HttpVersion::Http2);
+        for _ in 0..8 {
+            let (addr, _) = servers.block_on(spawn_counted(HttpVersion::Http2));
+            let short = runtime();
+            short.block_on(async {
+                assert!(hop(&pool, addr).await.setup.is_some());
+            });
+            drop(short);
+        }
+        assert_eq!(pool.origins(), 0);
+    }
+
+    /// Under `http1`, a hop waits on a connect of its own, whose lookup
+    /// waits, and the origin doesn't hold that connect. The connection a
+    /// second hop returns goes to it, which leaves the origin with nothing,
+    /// so the origin is dropped then. The first hop then goes on that
+    /// connection.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_connection_given_to_the_last_waiter_leaves_no_origin_behind() {
+        let (addr, _) = spawn_counted(HttpVersion::Http1).await;
+        let (connector, go, lookups) = held(HttpVersion::Http1, addr);
+        let pool = new_pool(connector, HttpVersion::Http1);
+        let mut waiting = Box::pin(try_hop(&pool, HELD, None));
+        assert!(poll_once(&mut waiting).await.is_pending());
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while lookups.load(Ordering::SeqCst) == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the first hop's connect looked the host up");
+
+        let (outcome, handed) = try_hop(&pool, HELD, None).await;
+        assert_eq!(outcome, Ok(()));
+        let returned = handed.expect("the request was handed to a connection");
+        assert!(returned.setup.is_some(), "from the second hop's connect");
+        assert_eq!(pool.origins(), 0, "the waiter took the returned connection");
+
+        let (outcome, handed) = tokio::time::timeout(Duration::from_secs(5), waiting)
+            .await
+            .expect("the first hop got the returned connection");
+        assert_eq!(outcome, Ok(()));
+        let handed = handed.expect("the request was handed to a connection");
+        assert_eq!(handed.info.id, returned.info.id);
+        drop(go);
+    }
+
+    /// A checkout that takes an origin's last idle HTTP/1.1 connection
+    /// leaves the origin with nothing, so the origin is dropped then. The
+    /// connection's return makes it again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn taking_the_last_idle_connection_leaves_no_origin_behind() {
+        let (addr, _) = spawn_counted(HttpVersion::Http1).await;
+        let pool = pool(HttpVersion::Http1);
+        hop(&pool, addr).await;
+        assert_eq!(pool.origins(), 1, "the connection is idle");
+
+        let uri: Uri = format!("http://{addr}/").parse().unwrap();
+        let key = crate::client::origin(&uri).unwrap();
+        let Next::Idle(conn) = pool.take_or_wait(&key) else {
+            panic!("the checkout didn't take the idle connection");
+        };
+        assert_eq!(pool.origins(), 0);
+        pool.put(key, conn);
+        assert_eq!(pool.origins(), 1);
     }
 }
