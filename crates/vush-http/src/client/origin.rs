@@ -891,23 +891,25 @@ impl Drop for ConnectWait<'_> {
 #[cfg(test)]
 mod tests {
     use std::future::Future;
-    use std::net::SocketAddr;
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     use std::task::Poll;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use bytes::Bytes;
-    use http::{Request, Uri};
+    use http::{Request, Response, Uri};
     use rustls::RootCertStore;
+    use tokio::net::TcpListener;
     use tokio::runtime::{Builder, Runtime};
     use vush_core::plan::HttpVersion;
     use vush_core::protocol::{Failure, FailureKind, FailureStage};
 
     use crate::client::handoff::{Giver, handoff};
-    use crate::client::tests::{spawn_counted, try_hop};
+    use crate::client::tests::{pool, spawn_counted, try_hop};
     use crate::client::{Hop, Pool, new_pool};
     use crate::connector::{Connector, Resolver};
+    use crate::executor::IDLE_TIMEOUT;
     use crate::stage::StageMarker;
     use crate::tls::{Verification, client_config};
 
@@ -1041,6 +1043,86 @@ mod tests {
         assert!(handed.setup.is_some(), "the connection's first request");
         assert_eq!(lookups.load(Ordering::SeqCst), 1, "no new connect");
         assert_eq!(requests.load(Ordering::SeqCst), 1);
+    }
+
+    /// A plaintext HTTP/2 server with prior knowledge on 127.0.0.1 that
+    /// accepts one connection and starts h2's server on it only once the
+    /// test gives to the giver, so its first `SETTINGS` go out only then.
+    /// Until then, the client's preface and `SETTINGS` wait unread. It then
+    /// answers every request `200`. It gives the count of connections
+    /// accepted.
+    async fn spawn_late_h2() -> (SocketAddr, Giver<()>, Arc<AtomicUsize>) {
+        let listener = TcpListener::bind((IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (go, wait) = handoff::<()>();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let counted = accepted.clone();
+        tokio::spawn(async move {
+            let Ok((tcp, _)) = listener.accept().await else {
+                return;
+            };
+            counted.fetch_add(1, Ordering::SeqCst);
+            if wait.await.is_none() {
+                return;
+            }
+            let Ok(mut connection) = ::h2::server::handshake(tcp).await else {
+                return;
+            };
+            while let Some(Ok((_, mut respond))) = connection.accept().await {
+                let _ = respond.send_response(Response::new(()), true);
+            }
+        });
+        (addr, go, accepted)
+    }
+
+    /// Codex's scenario. A new HTTP/2 connection's gate is at 0 until the
+    /// server's first `SETTINGS`, which this server holds back, and a hop
+    /// with no deadline waits there. No stream is open, but a hop waits, so
+    /// a sweep 91 s on keeps the connection, and the hop still waits. Once
+    /// the server sends its `SETTINGS`, the hop takes a stream on that
+    /// connection, as its first request.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_sweep_keeps_an_http2_connection_whose_hops_wait() {
+        let (addr, go, accepted) = spawn_late_h2().await;
+        let pool = pool(HttpVersion::Http2);
+        let url = format!("http://{addr}/");
+        let uri: Uri = url.parse().unwrap();
+        let mut hop = Box::pin(try_hop(&pool, &url, None));
+        assert!(poll_once(&mut hop).await.is_pending());
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while pool.stored_h2_takes(&uri) != Some(1) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the hop waits at the new connection's gate");
+
+        pool.sweep(Instant::now() + IDLE_TIMEOUT + Duration::from_secs(1));
+        assert_eq!(
+            pool.stored_h2_takes(&uri),
+            Some(1),
+            "the sweep kept the connection"
+        );
+        assert!(
+            poll_once(&mut hop).await.is_pending(),
+            "the hop still waits"
+        );
+
+        assert!(go.give(()).is_ok(), "the server waits");
+        let (outcome, handed) = tokio::time::timeout(Duration::from_secs(5), hop)
+            .await
+            .expect("the hop got a stream");
+        assert_eq!(outcome, Ok(()));
+        let handed = handed.expect("the request was handed to a connection");
+        assert!(handed.setup.is_some(), "the connection's first request");
+        assert_eq!(
+            pool.stored_h2_takes(&uri),
+            Some(1),
+            "on the connection the sweep kept"
+        );
+        assert_eq!(accepted.load(Ordering::SeqCst), 1);
     }
 
     /// Sends a `GET` to `url` through `pool` and gives its failure, if any.
