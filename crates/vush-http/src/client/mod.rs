@@ -129,7 +129,7 @@ impl Hop<'_> {
 pub(crate) struct Handed {
     pub info: Arc<ConnInfo>,
     /// The connection's setup, if this hop was the first to hand it a
-    /// request.
+    /// request: under HTTP/2, the hop whose request opened its first stream.
     pub setup: Option<ConnectionSetup>,
 }
 
@@ -343,9 +343,18 @@ impl Pool {
                 return after_unsent(fresh, conn.link.drained()).map_or(Ok(None), Err);
             }
         };
+        // Only the hop whose request opened the connection's first stream
+        // takes the setup. Taken by whichever hop came first to this line,
+        // it could go to a later stream when hops hand h2 their requests
+        // from several threads.
+        let setup = if opened.is_first() {
+            conn.info.take_setup()
+        } else {
+            None
+        };
         *hop.handed = Some(Handed {
             info: conn.info.clone(),
-            setup: conn.info.take_setup(),
+            setup,
         });
         hop.marker.set(FailureStage::Headers);
         drop(conn);
