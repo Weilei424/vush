@@ -8,7 +8,7 @@
 //! over TLS ALPN picks the version of each connection.
 //!
 //! - **Checkout under `http1` and `auto`.** A hop takes the origin's HTTP/2
-//!   connection, unless it is draining or has had no open stream for
+//!   connection, unless it is draining or has been idle for
 //!   [`IDLE_TIMEOUT`]. Otherwise it takes the idle HTTP/1.1 connection
 //!   returned last, skipping any that is closed or idle for
 //!   [`IDLE_TIMEOUT`] or more, and waits until hyper is ready for a request.
@@ -21,13 +21,13 @@
 //!   and every hop waiting then takes a place at its gate. A later one,
 //!   made while the origin has one, closes without serving a stream.
 //! - **Checkout under `http2`.** A hop takes the origin's connection, unless
-//!   it is draining or has had no open stream for [`IDLE_TIMEOUT`]. With
-//!   none, it waits on the origin's connect in progress, or starts one on a
-//!   task of its own. The connect serves every hop waiting on it, even when
-//!   the hop that started it is dropped, and each gets the connect's own
-//!   failure. A hop that stops waiting leaves it, and a connect no hop waits
-//!   on still finishes and stores its connection. The hops take their
-//!   places at the connection's gate in the order they asked.
+//!   it is draining or has been idle for [`IDLE_TIMEOUT`]. With none, it
+//!   waits on the origin's connect in progress, or starts one on a task of
+//!   its own. The connect serves every hop waiting on it, even when the hop
+//!   that started it is dropped, and each gets the connect's own failure. A
+//!   hop that stops waiting leaves it, and a connect no hop waits on still
+//!   finishes and stores its connection. The hops take their places at the
+//!   connection's gate in the order they asked.
 //! - **Fresh connections.** A connection is fresh for a hop when it came
 //!   from the connect the hop started, or, under `http2`, waited on. A
 //!   connect whose task ends before it gives its result, dropped with its
@@ -58,6 +58,11 @@
 //!   once hyper is ready. A body dropped before its end drops its
 //!   connection, which hyper then closes. An HTTP/2 stream's slot frees at
 //!   the end of its body.
+//!
+//! An HTTP/2 connection is idle while no stream is open on it and no hop
+//! waits at its gate. A connection with hops waiting isn't idle, even while
+//! its server allows no stream, as a new connection's allows none until the
+//! server's first `SETTINGS`: the hops' own deadlines bound their wait.
 //!
 //! A task started with the first connection the pool stores on a runtime
 //! sweeps the pool every [`IDLE_TIMEOUT`]. If the task drops with its
@@ -387,8 +392,9 @@ impl Pool {
     }
 
     /// Closes every idle HTTP/1.1 connection idle for [`IDLE_TIMEOUT`] by
-    /// `at`, and every HTTP/2 connection that has had no open stream since
-    /// then, and drops the origins left with nothing.
+    /// `at`, and every HTTP/2 connection idle since then, with no stream
+    /// open and no hop waiting at its gate, and drops the origins left with
+    /// nothing.
     pub(crate) fn sweep(&self, at: Instant) {
         let (closed, stale) = self.lock().sweep(at);
         // Dropped outside the lock, where hyper and h2 close them.
