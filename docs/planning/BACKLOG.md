@@ -354,6 +354,7 @@
   - [x] Fixes from Codex's eighth P2.7 review (2026-11-30, on `3df43ec`):
     - The stall limit caps itself at about 30 years before it starts a wait, as tokio's `sleep` caps a delay, so a limit past that ends at 30 years as it did before the stall limit took a clock. Only library callers can set one: a plan's durations stop at 30 days.
     - The config reference says a request past the stream limit waits for a stream to come free, when a request ends or the server raises its limit.
+  - [x] Fix from Codex's ninth P2.7 review (2026-11-30, on `b755f1c`): under `http1` and `auto`, a hop keeps one waiter ID for every checkout of its `send`, and each connection names the hop whose connect made it. Before, a hop sent on to another connection waited again under a new ID, so a connect it had started gave it its connection as reused. If that connection also turned the request down, the hop connected again instead of failing as `connection_closed` in `connect`. Now a connection from a connect the hop started is fresh for it however the hop takes it: as the connect ends while the hop waits again, or later from the pool. A hop still waiting when an earlier connect of its own fails reports that failure. Tests take a hop through a reused connection to each case, over HTTP/1.1 and HTTP/2.
   - [ ] CI green on all four runners after the user pushes, and Phase 2 marked complete (plan Task 7).
 
 ## Phase 3 Execution Checklist — Scenario interpreter
