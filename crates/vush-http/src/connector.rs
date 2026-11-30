@@ -389,6 +389,7 @@ impl Conn {
 /// check takes the clock it reads, so tests move the time themselves. It
 /// reads the clock only while a write waits.
 struct StallLimit {
+    /// The limit, capped at [`LONGEST_STALL`].
     limit: Duration,
     /// The wait in progress, from the first `Pending` since a call was
     /// `Ready`. Its timer wakes the waiting call at the limit.
@@ -397,10 +398,14 @@ struct StallLimit {
     stalled: bool,
 }
 
+/// The longest stall limit: about 30 years, the cap tokio's `sleep` puts
+/// on a delay, so a longer limit waits as it would there.
+const LONGEST_STALL: Duration = Duration::from_secs(86400 * 365 * 30);
+
 impl StallLimit {
     fn new(limit: Duration) -> Self {
         Self {
-            limit,
+            limit: limit.min(LONGEST_STALL),
             wait: None,
             stalled: false,
         }
@@ -439,14 +444,9 @@ impl StallLimit {
         }
         let now = now();
         let limit = self.limit;
-        let wait = self.wait.get_or_insert_with(|| {
-            // A limit too long to add to `now` gets tokio's cap of about 30
-            // years, as `sleep` gives it.
-            Box::pin(
-                now.checked_add(limit)
-                    .map_or_else(|| tokio::time::sleep(limit), tokio::time::sleep_until),
-            )
-        });
+        let wait = self
+            .wait
+            .get_or_insert_with(|| Box::pin(tokio::time::sleep_until(now + limit)));
         // Polling the timer also has it wake this call at the limit.
         if wait.deadline() <= now || wait.as_mut().poll(cx).is_ready() {
             self.wait = None;
@@ -1208,17 +1208,20 @@ mod tests {
         assert!(stall.over(|| next + limit));
     }
 
-    /// A limit too long to add to the clock waits without panicking, as
-    /// tokio's `sleep` would.
+    /// A limit past about 30 years ends at 30 years, as tokio's `sleep`
+    /// caps a delay, even one too long to add to the clock.
     #[tokio::test]
-    async fn an_endless_stall_limit_waits_without_panicking() {
-        let mut stall = StallLimit::new(Duration::MAX);
+    async fn a_stall_limit_past_30_years_ends_at_30_years() {
         let mut cx = Context::from_waker(Waker::noop());
+        let second = Duration::from_secs(1);
         let t0 = tokio::time::Instant::now();
-
-        let waits = stall.pass(&mut cx, Poll::<io::Result<usize>>::Pending, || t0);
-        assert!(waits.is_pending());
-        assert!(!stall.over(|| t0 + Duration::from_secs(3600)));
+        for limit in [LONGEST_STALL + second * 86400 * 365, Duration::MAX] {
+            let mut stall = StallLimit::new(limit);
+            let waits = stall.pass(&mut cx, Poll::<io::Result<usize>>::Pending, || t0);
+            assert!(waits.is_pending(), "{limit:?}");
+            assert!(!stall.over(|| t0 + LONGEST_STALL - second), "{limit:?}");
+            assert!(stall.over(|| t0 + LONGEST_STALL + second), "{limit:?}");
+        }
     }
 
     #[tokio::test]
