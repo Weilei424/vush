@@ -65,10 +65,12 @@
 //! server's first `SETTINGS`: the hops' own deadlines bound their wait.
 //!
 //! A task started with the first connection the pool stores on a runtime
-//! sweeps the pool every [`IDLE_TIMEOUT`]. If the task drops with its
-//! runtime, the next connection stored on a runtime starts another. Like
-//! every task the pool starts, it holds the pool weakly, so dropping the
-//! pool drops its connections, which hyper and h2 then close.
+//! sweeps the pool every [`IDLE_TIMEOUT`]. Like every task the pool starts,
+//! it holds the pool weakly, so dropping the pool drops its connections,
+//! which hyper and h2 then close. If the task drops with its runtime, the
+//! next connection stored on a runtime starts another. Until then nothing
+//! sweeps, so a connection idle on another runtime closes only at the next
+//! checkout of its origin. Vush's CLI runs one runtime.
 //!
 //! A pool's lock is never held across an `.await`, or while calling into
 //! hyper or h2: connections are checked, cloned and dropped outside it.
