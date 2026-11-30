@@ -2304,6 +2304,16 @@ impl Refusing {
         *self.accepted.borrow()
     }
 
+    /// Waits until the server has accepted `count` TCP connections.
+    pub async fn arrived(&self, count: usize) {
+        // The listener's task holds the sender.
+        let _ = self
+            .accepted
+            .clone()
+            .wait_for(|accepted| *accepted >= count)
+            .await;
+    }
+
     /// Lets the server start TLS handshakes.
     pub fn open(&self) {
         self.open.send_replace(true);
