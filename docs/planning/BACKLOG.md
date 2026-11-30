@@ -335,7 +335,7 @@
     - A hop whose deadline passes while it waits, and that is granted a stream or a connection before it is polled again, sends nothing. The pool checks the deadline just before it hands the request over, and the hop times out in `connect`.
     - A stream place granted but not yet taken is withdrawn when the server lowers its limit, so Vush never hands h2 a request beyond a limit it already knows.
     - A hop that stops waiting for an `http2` connect leaves no registration behind, so a slow connect holds nothing for hops that left, and its result makes no gate places for them.
-    - The idle sweep restarts when its task ends with its runtime, so a pool that outlives its first runtime still closes idle connections.
+    - When the idle sweep's task ends with its runtime, the next connection the pool stores on a runtime starts a new sweep, so a pool that outlives its first runtime doesn't stop sweeping for good.
   - [x] Fixes from Codex's second P2.7 review (2026-11-29, on `c6080a8`):
     - A new HTTP/2 connection takes no stream until the server's first `SETTINGS` arrive, so a server whose first `SETTINGS` advertise 0 streams never receives a request from a hop that already timed out. The user chose this over keeping the one-stream start. The cost, up to about one round trip on each new connection's first request, isn't measured.
     - An HTTP/2 connection whose task ends with its runtime is retired, so later hops to that origin don't wait at its gate.
@@ -344,8 +344,9 @@
     - An HTTP/2 connection with hops waiting at its gate isn't idle, so the idle sweep never fails a waiting hop before its deadline.
     - Retiring an HTTP/2 connection drops its origin's entry once nothing is left in it, so short-lived runtimes don't leave empty origins behind.
     - The zero-limit test waits for the client to acknowledge the server's `SETTINGS(0)` before the hop can time out, so it always exercises the zero limit.
-    - What stays: a connection whose server never sends `SETTINGS`, or keeps its limit at 0, isn't recycled while hops keep arriving. Each hop times out at its own deadline. 90 s after the last one leaves, the connection can be closed: the next hop to its origin or the pool's sweep, which runs every 90 s, closes it, so it can stay open up to about 180 s.
+    - What stays: a connection whose server never sends `SETTINGS`, or keeps its limit at 0, isn't recycled while hops keep arriving. Each hop times out at its own deadline. 90 s after the last one leaves, the connection can be closed: the next hop to its origin or the pool's sweep, which runs every 90 s, closes it, so it can stay open up to about 180 s, or longer in a pool used on several runtimes once the sweep's runtime ends.
   - [x] Fix from Codex's fourth P2.7 review (2026-11-29, on `246135c`): the docs say when an idle connection closes. Once idle for 90 s, it is closed by the next hop to its origin or by the pool's sweep, which runs every 90 s, so one no hop asks for can stay open up to about 180 s.
+  - [x] Fix from Codex's fifth P2.7 review (2026-11-29, on `cf0daa0`): the docs say the 180 s bound holds while the pool's sweep runs. The sweep runs on one runtime and ends with it, and the next connection the pool stores on a runtime starts another. So a library caller that uses one pool on several runtimes can see an untouched connection stay open longer once the sweep's runtime ends, until the pool next stores a connection or a hop asks for that origin. Vush's CLI runs one runtime. No code changed.
   - [ ] CI green on all four runners after the user pushes, and Phase 2 marked complete (plan Task 7).
 
 ## Phase 3 Execution Checklist — Scenario interpreter
