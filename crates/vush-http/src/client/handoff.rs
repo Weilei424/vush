@@ -1,7 +1,7 @@
 //! A one-shot handoff from one side to a hop that waits for it.
 //!
 //! The pool gives a waiting hop its connection through one: another hop
-//! returning one, or the connect the hop started. It is built on a std
+//! returning one, or a connect the hop started. It is built on a std
 //! mutex and the hop's waker. The mutex is held only to move the value or
 //! the waker, never across an `.await`, and a value is dropped only after
 //! it is released.
