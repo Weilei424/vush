@@ -45,7 +45,8 @@ pub(super) type Key = (Scheme, Authority);
 #[derive(Default)]
 pub(super) struct State {
     origins: HashMap<Key, Origin>,
-    /// The ID of the next hop to wait.
+    /// The ID of the next hop to wait. Under `http1` and `auto`, a hop keeps
+    /// its ID for every wait of its `send` (see [`Pool::checkout`]).
     next_waiter: u64,
     /// Whether the sweep's task is running: set when it starts, and cleared
     /// when it ends or drops with its runtime. A connection stored on a newer
@@ -60,7 +61,7 @@ struct Origin {
     /// Idle connections, in the order they were returned: the last was
     /// returned last, and the first has been idle longest.
     idle: Vec<Idle>,
-    /// Hops waiting for a connection under `http1` or `auto`, each on a
+    /// Hops waiting for a connection under `http1` or `auto`, each with a
     /// connect of its own, the longest-waiting first.
     waiters: VecDeque<Waiter>,
     /// The HTTP/2 connection that takes new streams.
@@ -84,10 +85,12 @@ struct Waiter<T = Offer> {
     giver: Giver<T>,
 }
 
-/// An HTTP/1.1 connection: hyper's sender for it, and the connector's info.
+/// An HTTP/1.1 connection: hyper's sender for it, the connector's info, and
+/// the waiter ID of the hop whose connect made it.
 pub(super) struct H1Conn {
     pub(super) sender: h1::Sender,
     pub(super) info: Arc<ConnInfo>,
+    starter: u64,
 }
 
 /// A connection a hop under `http1` or `auto` can send on.
@@ -108,30 +111,24 @@ impl Lent {
             Self::H2(..) => None,
         }
     }
-}
 
-/// What a waiting hop is given.
-enum Offer {
-    /// The result of the connect the hop started, so its connection is fresh
-    /// for the hop.
-    Fresh(Result<Lent, Failure>),
-    /// A connection from the pool: an HTTP/1.1 one returned by another hop,
-    /// or opened by a connect whose hop took another, or a place at the gate
-    /// of an HTTP/2 connection another hop's connect made.
-    Pooled(Lent),
-}
-
-impl Offer {
-    /// The HTTP/1.1 connection offered, if any, for the pool to place
-    /// elsewhere: a failed connect has none, and a place at an HTTP/2 gate
-    /// passes on by itself.
-    fn h1(self) -> Option<H1Conn> {
-        match self {
-            Self::Fresh(result) => result.ok().and_then(Lent::h1),
-            Self::Pooled(lent) => lent.h1(),
-        }
+    /// Whether the connection is fresh for the hop whose waiter ID is
+    /// `waiter`: it came from a connect that hop started. A hop that never
+    /// waited has no ID, and started no connect.
+    fn fresh_for(&self, waiter: Option<u64>) -> bool {
+        let starter = match self {
+            Self::H1(conn) => Some(conn.starter),
+            Self::H2(conn, _) => conn.starter,
+        };
+        waiter.is_some() && starter == waiter
     }
 }
+
+/// What a waiting hop is given: a connection, from a connect or from another
+/// hop, or a place at the gate of an HTTP/2 one, or the failure of a connect
+/// the hop started. Whether the connection is fresh for the hop is
+/// [`Lent::fresh_for`]'s to say, however the hop came by it.
+type Offer = Result<Lent, Failure>;
 
 /// What a connect under `http1` or `auto` made, as ALPN chose.
 enum Made {
@@ -168,36 +165,55 @@ enum NextH2 {
 
 impl Pool {
     /// A connection for a hop to `key` under `http1` or `auto`, and whether
-    /// it is fresh for the hop: from the connect the hop started. The hop
+    /// it is fresh for the hop: from a connect the hop started. The hop
     /// takes the origin's HTTP/2 connection, or else its idle HTTP/1.1
     /// connection returned last. With neither, it starts a connect of its
     /// own, and takes whichever comes first: that connect's connection, an
     /// HTTP/1.1 one another hop returns, or a place at the gate of an HTTP/2
     /// one another hop's connect makes.
-    pub(super) async fn checkout(&self, key: &Key, uri: &Uri) -> Result<(Lent, bool), Failure> {
+    ///
+    /// `waiter` is the hop's waiter ID, given the first time the hop waits
+    /// and kept for every later checkout of its `send`. So the connects the
+    /// hop started on earlier checkouts stay its own. One that ends while
+    /// the hop waits again gives the hop its connection or its failure. One
+    /// that ends while the hop is trying another connection gives its
+    /// connection to the pool, and if the hop takes it there, it is still
+    /// fresh for the hop.
+    pub(super) async fn checkout(
+        &self,
+        key: &Key,
+        uri: &Uri,
+        waiter: &mut Option<u64>,
+    ) -> Result<(Lent, bool), Failure> {
         loop {
-            let (id, taker) = match self.take_or_wait(key) {
+            let lent = match self.take_or_wait(key, waiter) {
                 Next::H2(conn) => {
                     let take = conn.link.gate.take();
-                    return Ok((Lent::H2(conn, take), false));
+                    Lent::H2(conn, take)
                 }
-                Next::Idle(conn) => return Ok((Lent::H1(conn), false)),
-                Next::Wait(id, taker) => (id, taker),
+                Next::Idle(conn) => Lent::H1(conn),
+                Next::Wait(id, taker) => {
+                    self.connect(key.clone(), uri.clone(), id);
+                    let wait = Wait {
+                        pool: self,
+                        key,
+                        id,
+                        taker,
+                    };
+                    match wait.await {
+                        Some(offer) => offer?,
+                        // A connect the hop started ended its task before it
+                        // gave its result (see `ConnectGuard`), so the hop
+                        // connects anew.
+                        None => {
+                            yield_before_retry().await;
+                            continue;
+                        }
+                    }
+                }
             };
-            self.connect(key.clone(), uri.clone(), id);
-            let wait = Wait {
-                pool: self,
-                key,
-                id,
-                taker,
-            };
-            match wait.await {
-                Some(Offer::Fresh(result)) => return result.map(|lent| (lent, true)),
-                Some(Offer::Pooled(lent)) => return Ok((lent, false)),
-                // The connect's task ended before it gave its result (see
-                // `ConnectGuard`), so the hop connects anew.
-                None => yield_before_retry().await,
-            }
+            let fresh = lent.fresh_for(*waiter);
+            return Ok((lent, fresh));
         }
     }
 
@@ -207,8 +223,9 @@ impl Pool {
     /// returned last, after dropping the ones idle for [`IDLE_TIMEOUT`] and
     /// any that is closed. With none left, it queues the hop as a waiter, in
     /// the same lock, so no connection returned or made in between is
-    /// missed.
-    fn take_or_wait(&self, key: &Key) -> Next {
+    /// missed. The hop waits as `waiter`, which it is given here the first
+    /// time it waits.
+    fn take_or_wait(&self, key: &Key, waiter: &mut Option<u64>) -> Next {
         loop {
             let (next, expired, stale) = {
                 let mut state = self.lock();
@@ -226,8 +243,11 @@ impl Pool {
                 } else if let Some(idle) = origin.idle.pop() {
                     Next::Idle(idle.conn)
                 } else {
-                    let id = *next_waiter;
-                    *next_waiter += 1;
+                    let id = *waiter.get_or_insert_with(|| {
+                        let id = *next_waiter;
+                        *next_waiter += 1;
+                        id
+                    });
                     let (giver, taker) = handoff();
                     origin.waiters.push_back(Waiter { id, giver });
                     Next::Wait(id, taker)
@@ -260,8 +280,10 @@ impl Pool {
         let guard = self.guard(&key, Owed::Starter(starter));
         tokio::spawn(async move {
             let result = match connecting.await {
-                Ok(conn) if conn.is_h2() => open_h2(&pool, &key, conn).await.map(Made::H2),
-                Ok(conn) => open_h1(conn).await.map(Made::H1),
+                Ok(conn) if conn.is_h2() => open_h2(&pool, &key, conn, Some(starter))
+                    .await
+                    .map(Made::H2),
+                Ok(conn) => open_h1(conn, starter).await.map(Made::H1),
                 Err(error) => Err(connector_failure(error)),
             };
             // The result is given in this same poll.
@@ -291,7 +313,11 @@ impl Pool {
                 .and_then(|origin| origin.take_waiter(starter));
             state.tidy(&key);
             match giver {
-                Some(giver) => giver.give(Offer::Fresh(result)).err().and_then(Offer::h1),
+                Some(giver) => giver
+                    .give(result)
+                    .err()
+                    .and_then(Result::ok)
+                    .and_then(Lent::h1),
                 None => result.ok().and_then(Lent::h1),
             }
         };
@@ -329,7 +355,7 @@ impl Pool {
                 Some(first) => {
                     let offers = origin
                         .take_waiter(starter)
-                        .map(|giver| (giver, Offer::Pooled(place(&first))))
+                        .map(|giver| (giver, Ok(place(&first))))
                         .into_iter()
                         .collect();
                     (offers, Some(conn), false)
@@ -337,7 +363,7 @@ impl Pool {
                 None if conn.link.is_draining() => {
                     let offers = origin
                         .take_waiter(starter)
-                        .map(|giver| (giver, Offer::Fresh(Ok(place(&conn)))))
+                        .map(|giver| (giver, Ok(place(&conn))))
                         .into_iter()
                         .collect();
                     (offers, None, false)
@@ -347,15 +373,7 @@ impl Pool {
                     let offers = origin
                         .waiters
                         .drain(..)
-                        .map(|waiter| {
-                            let lent = place(&conn);
-                            let offer = if waiter.id == starter {
-                                Offer::Fresh(Ok(lent))
-                            } else {
-                                Offer::Pooled(lent)
-                            };
-                            (waiter.giver, offer)
-                        })
+                        .map(|waiter| (waiter.giver, Ok(place(&conn))))
                         .collect();
                     (offers, None, true)
                 }
@@ -533,7 +551,7 @@ impl Pool {
         let guard = self.guard(&key, Owed::Waiters);
         tokio::spawn(async move {
             let result = match connecting.await {
-                Ok(conn) => open_h2(&pool, &key, conn).await,
+                Ok(conn) => open_h2(&pool, &key, conn, None).await,
                 Err(error) => Err(connector_failure(error)),
             };
             // The result is given in this same poll.
@@ -693,10 +711,10 @@ impl State {
                 });
                 break true;
             };
-            match waiter.giver.give(Offer::Pooled(Lent::H1(conn))) {
+            match waiter.giver.give(Ok(Lent::H1(conn))) {
                 Ok(()) => break false,
                 // The hop stopped waiting, so the next one gets it.
-                Err(offer) => match offer.h1() {
+                Err(offer) => match offer.ok().and_then(Lent::h1) {
                     Some(back) => conn = back,
                     None => break false,
                 },
@@ -823,29 +841,47 @@ async fn yield_before_retry() {
     tokio::task::yield_now().await;
 }
 
-/// Runs hyper's HTTP/1.1 handshake on `conn`. A failure is in `connect`.
-async fn open_h1(conn: Conn) -> Result<H1Conn, Failure> {
+/// Runs hyper's HTTP/1.1 handshake on `conn`, made by a connect the waiter
+/// `starter` started. A failure is in `connect`.
+async fn open_h1(conn: Conn, starter: u64) -> Result<H1Conn, Failure> {
     let info = conn.info();
     h1::handshake(conn)
         .await
-        .map(|sender| H1Conn { sender, info })
+        .map(|sender| H1Conn {
+            sender,
+            info,
+            starter,
+        })
         .map_err(|error| classify(&error, FailureStage::Connect))
 }
 
 /// Runs h2's handshake on `conn` and starts the connection's task, which
 /// retires it from `key`'s origin in `pool` when it drains or ends. With
-/// the pool gone, no hop waits at its gate. A failure is in `connect`.
-async fn open_h2(pool: &Weak<Shared>, key: &Key, conn: Conn) -> Result<Arc<H2Conn>, Failure> {
+/// the pool gone, no hop waits at its gate. `starter` is the waiter ID of
+/// the hop whose connect made it, under `http1` and `auto`. A failure is in
+/// `connect`.
+async fn open_h2(
+    pool: &Weak<Shared>,
+    key: &Key,
+    conn: Conn,
+    starter: Option<u64>,
+) -> Result<Arc<H2Conn>, Failure> {
     let info = conn.info();
     let (sender, connection) = h2::handshake(conn)
         .await
         .map_err(|error| classify(&error, FailureStage::Connect))?;
     let (pool, key) = (pool.clone(), key.clone());
-    Ok(h2::start(sender, connection, info, move |link, goaway| {
-        if let Some(pool) = Pool::upgrade(&pool) {
-            pool.retire(&key, link, goaway);
-        }
-    }))
+    Ok(h2::start(
+        sender,
+        connection,
+        info,
+        starter,
+        move |link, goaway| {
+            if let Some(pool) = Pool::upgrade(&pool) {
+                pool.retire(&key, link, goaway);
+            }
+        },
+    ))
 }
 
 /// Whether `gate` has been idle, with no stream open and no hop waiting at
@@ -885,7 +921,7 @@ impl Drop for Wait<'_> {
     fn drop(&mut self) {
         let given = self.taker.close();
         self.pool.forget(self.key, self.id);
-        if let Some(conn) = given.and_then(Offer::h1) {
+        if let Some(conn) = given.and_then(Result::ok).and_then(Lent::h1) {
             self.pool.put(self.key.clone(), conn);
         }
     }
@@ -978,10 +1014,15 @@ mod tests {
         Connector::with_resolver(tls, version, Duration::from_secs(30), resolver)
     }
 
-    /// A connector for `version` whose lookups give `addr`, the first only
-    /// once the test gives to the giver, with the count of lookups. Its
-    /// limit is far off.
-    fn held(version: HttpVersion, addr: SocketAddr) -> (Connector, Giver<()>, Arc<AtomicUsize>) {
+    /// A connector for `version` whose first lookup gives `addr` once the
+    /// test gives to the giver, and whose later ones give `later` at once,
+    /// or never end if it is `None`, with the count of lookups. Its limit is
+    /// far off.
+    fn held(
+        version: HttpVersion,
+        addr: SocketAddr,
+        later: Option<SocketAddr>,
+    ) -> (Connector, Giver<()>, Arc<AtomicUsize>) {
         let (go, wait) = handoff::<()>();
         let wait = Mutex::new(Some(wait));
         let calls = Arc::new(AtomicUsize::new(0));
@@ -990,10 +1031,14 @@ mod tests {
             counted.fetch_add(1, Ordering::SeqCst);
             let wait = wait.lock().unwrap().take();
             Box::pin(async move {
-                if let Some(wait) = wait {
-                    wait.await;
+                match (wait, later) {
+                    (Some(wait), _) => {
+                        wait.await;
+                        Ok(vec![addr])
+                    }
+                    (None, Some(later)) => Ok(vec![later]),
+                    (None, None) => std::future::pending().await,
                 }
-                Ok(vec![addr])
             })
         });
         let tls = client_config(Verification::Roots(RootCertStore::empty()), version);
@@ -1018,7 +1063,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn hops_that_stop_waiting_on_an_http2_connect_leave_no_registration() {
         let (addr, requests) = spawn_counted(HttpVersion::Http2).await;
-        let (connector, go, lookups) = held(HttpVersion::Http2, addr);
+        let (connector, go, lookups) = held(HttpVersion::Http2, addr, Some(addr));
         let pool = new_pool(connector, HttpVersion::Http2);
         let uri: Uri = HELD.parse().unwrap();
         for _ in 0..3 {
@@ -1049,7 +1094,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_connect_no_hop_waits_on_still_stores_its_connection() {
         let (addr, requests) = spawn_counted(HttpVersion::Http2).await;
-        let (connector, go, lookups) = held(HttpVersion::Http2, addr);
+        let (connector, go, lookups) = held(HttpVersion::Http2, addr, Some(addr));
         let pool = new_pool(connector, HttpVersion::Http2);
         let uri: Uri = HELD.parse().unwrap();
         let mut hop = Box::pin(try_hop(&pool, HELD, None));
@@ -1309,7 +1354,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_connection_given_to_the_last_waiter_leaves_no_origin_behind() {
         let (addr, _) = spawn_counted(HttpVersion::Http1).await;
-        let (connector, go, lookups) = held(HttpVersion::Http1, addr);
+        let (connector, go, lookups) = held(HttpVersion::Http1, addr, Some(addr));
         let pool = new_pool(connector, HttpVersion::Http1);
         let mut waiting = Box::pin(try_hop(&pool, HELD, None));
         assert!(poll_once(&mut waiting).await.is_pending());
@@ -1348,11 +1393,155 @@ mod tests {
 
         let uri: Uri = format!("http://{addr}/").parse().unwrap();
         let key = crate::client::origin(&uri).unwrap();
-        let Next::Idle(conn) = pool.take_or_wait(&key) else {
+        let Next::Idle(conn) = pool.take_or_wait(&key, &mut None) else {
             panic!("the checkout didn't take the idle connection");
         };
         assert_eq!(pool.origins(), 0);
         pool.put(key, conn);
         assert_eq!(pool.origins(), 1);
+    }
+
+    /// Codex's case, set up: under `version`, a hop to [`HELD`] waits on a
+    /// connect of its own, whose lookup waits for the giver, and takes a
+    /// connection another hop returns instead, which is reused for it, as
+    /// it would be when that connection turned the request down unsent and
+    /// sent the hop on. The connector's later lookups never end, and the
+    /// returned connection is to `addr`. Gives the pool, the origin, the
+    /// hop's waiter ID, the giver, and the count of lookups.
+    async fn sent_on(
+        version: HttpVersion,
+        addr: SocketAddr,
+    ) -> (Pool, super::Key, Option<u64>, Giver<()>, Arc<AtomicUsize>) {
+        let (connector, go, lookups) = held(version, addr, None);
+        let pool = new_pool(connector, version);
+        let uri: Uri = HELD.parse().unwrap();
+        let key = crate::client::origin(&uri).unwrap();
+        let mut waiter = None;
+
+        let mut first = Box::pin(pool.checkout(&key, &uri, &mut waiter));
+        assert!(poll_once(&mut first).await.is_pending(), "{version:?}");
+        looked_up(&lookups, 1).await;
+        let plain = Connector::new(
+            client_config(Verification::Roots(RootCertStore::empty()), version),
+            version,
+            Duration::from_secs(30),
+        );
+        let returned = plain
+            .connect_to(format!("http://{addr}/").parse().unwrap())
+            .await
+            .unwrap();
+        // Made by a connect no hop of this pool started.
+        let returned = super::open_h1(returned, u64::MAX).await.unwrap();
+        pool.put(key.clone(), returned);
+        let (_, fresh) = first.await.unwrap();
+        assert!(!fresh, "{version:?}: the returned connection is reused");
+        assert!(waiter.is_some(), "{version:?}: the hop waited");
+        (pool, key, waiter, go, lookups)
+    }
+
+    /// Waits until `lookups` reaches `count`.
+    async fn looked_up(lookups: &AtomicUsize, count: usize) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while lookups.load(Ordering::SeqCst) < count {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the connect looked the host up");
+    }
+
+    /// Codex's case over HTTP/1.1, under `http1` and plaintext `auto`. A hop
+    /// sent on from a reused connection (see [`sent_on`]) still owns the
+    /// connect it started first, and takes that connect's connection as
+    /// fresh, so if it too turned the request down, the hop would fail in
+    /// `connect`, not connect again. That holds when the connect ends while
+    /// the hop waits again, on a second connect whose lookup never ends, and
+    /// when it ends before the hop checks out again, so that the hop takes
+    /// its connection from the idle list.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_hop_sent_on_still_owns_its_http1_connect() {
+        for version in [HttpVersion::Http1, HttpVersion::Auto] {
+            for waits in [true, false] {
+                let (addr, _) = spawn_counted(HttpVersion::Http1).await;
+                let (pool, key, mut waiter, go, lookups) = sent_on(version, addr).await;
+                let uri: Uri = HELD.parse().unwrap();
+                let fresh = if waits {
+                    let mut again = Box::pin(pool.checkout(&key, &uri, &mut waiter));
+                    assert!(poll_once(&mut again).await.is_pending(), "{version:?}");
+                    looked_up(&lookups, 2).await;
+                    assert!(go.give(()).is_ok(), "{version:?}: the first lookup waits");
+                    let checked = tokio::time::timeout(Duration::from_secs(5), again).await;
+                    checked
+                        .expect("the first connect reached the hop")
+                        .unwrap()
+                        .1
+                } else {
+                    assert!(go.give(()).is_ok(), "{version:?}: the first lookup waits");
+                    tokio::time::timeout(Duration::from_secs(5), async {
+                        while pool.origins() == 0 {
+                            tokio::task::yield_now().await;
+                        }
+                    })
+                    .await
+                    .expect("the first connect's connection went idle");
+                    let (_, fresh) = pool.checkout(&key, &uri, &mut waiter).await.unwrap();
+                    assert_eq!(
+                        lookups.load(Ordering::SeqCst),
+                        1,
+                        "{version:?}: no new connect"
+                    );
+                    fresh
+                };
+                assert!(fresh, "{version:?}, waits {waits}: the hop started it");
+            }
+        }
+    }
+
+    /// Codex's case over HTTP/2, under `auto`. A hop sent on from a reused
+    /// connection (see [`sent_on`]) still owns the connect it started first,
+    /// here one that makes an HTTP/2 connection, with prior knowledge so no
+    /// TLS is needed. The hop takes a place at its gate as fresh, whether
+    /// the connection reaches the pool while the hop waits again, on a
+    /// second connect whose lookup never ends, or before it checks out
+    /// again, so that the hop finds it as its origin's connection.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_hop_sent_on_still_owns_its_http2_connect() {
+        for waits in [true, false] {
+            let (addr, _) = spawn_counted(HttpVersion::Http1).await;
+            let (h2_addr, _) = spawn_counted(HttpVersion::Http2).await;
+            let (pool, key, mut waiter, _go, lookups) = sent_on(HttpVersion::Auto, addr).await;
+            let uri: Uri = HELD.parse().unwrap();
+            let id = waiter.unwrap();
+            let prior = Connector::new(
+                client_config(
+                    Verification::Roots(RootCertStore::empty()),
+                    HttpVersion::Http2,
+                ),
+                HttpVersion::Http2,
+                Duration::from_secs(30),
+            );
+            let conn = prior
+                .connect_to(format!("http://{h2_addr}/").parse().unwrap())
+                .await
+                .unwrap();
+            // Spoken to with prior knowledge, as under `http2`.
+            let weak = Arc::downgrade(&pool.shared);
+            let made = super::open_h2(&weak, &key, conn, Some(id)).await.unwrap();
+            let fresh = if waits {
+                let mut again = Box::pin(pool.checkout(&key, &uri, &mut waiter));
+                assert!(poll_once(&mut again).await.is_pending());
+                looked_up(&lookups, 2).await;
+                // As the hop's first connect gives it when it ends.
+                pool.deliver(key.clone(), id, Ok(super::Made::H2(made)));
+                let checked = tokio::time::timeout(Duration::from_secs(5), again).await;
+                checked.expect("the connection reached the hop").unwrap().1
+            } else {
+                pool.deliver(key.clone(), id, Ok(super::Made::H2(made)));
+                let (_, fresh) = pool.checkout(&key, &uri, &mut waiter).await.unwrap();
+                assert_eq!(lookups.load(Ordering::SeqCst), 1, "no new connect");
+                fresh
+            };
+            assert!(fresh, "waits {waits}: the hop started it");
+        }
     }
 }
