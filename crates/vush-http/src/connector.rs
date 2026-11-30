@@ -363,7 +363,7 @@ impl Conn {
     fn stalled(&mut self) -> bool {
         self.stall
             .as_mut()
-            .is_some_and(|stall| stall.over(tokio::time::Instant::now()))
+            .is_some_and(|stall| stall.over(tokio::time::Instant::now))
     }
 
     /// Passes a write-side result through the stall limit, if the connection
@@ -380,13 +380,14 @@ impl Conn {
         if polled.is_pending() {
             self.info.waiting.store(true, Ordering::Release);
         }
-        stall.pass(cx, polled, tokio::time::Instant::now())
+        stall.pass(cx, polled, tokio::time::Instant::now)
     }
 }
 
 /// An HTTP/1.1 connection's write-stall limit: a write-side call that waits
 /// longer than `limit`, with nothing written, fails the connection. Each
-/// check takes the time it runs at, so tests move the clock themselves.
+/// check takes the clock it reads, so tests move the time themselves. It
+/// reads the clock only while a write waits.
 struct StallLimit {
     limit: Duration,
     /// The wait in progress, from the first `Pending` since a call was
@@ -405,16 +406,16 @@ impl StallLimit {
         }
     }
 
-    /// Whether a write-side call made at `now` fails before it starts: the
-    /// connection has stalled, or the wait in progress has run past the
-    /// limit, which marks it stalled. The wait counts from the write's first
+    /// Whether a write-side call fails before it starts: the connection has
+    /// stalled, or the wait in progress has run past the limit by `now`,
+    /// which marks it stalled. The wait counts from the write's first
     /// `Pending`, not from its last poll, so a call that is polled late fails
     /// even when the socket would take bytes again.
-    fn over(&mut self, now: tokio::time::Instant) -> bool {
+    fn over(&mut self, now: impl FnOnce() -> tokio::time::Instant) -> bool {
         if self
             .wait
             .as_ref()
-            .is_some_and(|wait| wait.deadline() <= now)
+            .is_some_and(|wait| wait.deadline() <= now())
         {
             self.wait = None;
             self.stalled = true;
@@ -422,24 +423,30 @@ impl StallLimit {
         self.stalled
     }
 
-    /// Passes a write-side result, polled at `now`, through the limit.
-    /// `Ready` ends the wait, so a write that moves starts the limit afresh
-    /// at its next `Pending`. A `Pending` starts the wait, or checks it, and
-    /// fails once it is over.
+    /// Passes a write-side result through the limit. `Ready` ends the wait,
+    /// so a write that moves starts the limit afresh at its next `Pending`.
+    /// A `Pending` starts the wait at `now`, or checks it, and fails once it
+    /// is over.
     fn pass<T>(
         &mut self,
         cx: &mut Context<'_>,
         polled: Poll<io::Result<T>>,
-        now: tokio::time::Instant,
+        now: impl FnOnce() -> tokio::time::Instant,
     ) -> Poll<io::Result<T>> {
         if polled.is_ready() {
             self.wait = None;
             return polled;
         }
+        let now = now();
         let limit = self.limit;
-        let wait = self
-            .wait
-            .get_or_insert_with(|| Box::pin(tokio::time::sleep_until(now + limit)));
+        let wait = self.wait.get_or_insert_with(|| {
+            // A limit too long to add to `now` gets tokio's cap of about 30
+            // years, as `sleep` gives it.
+            Box::pin(
+                now.checked_add(limit)
+                    .map_or_else(|| tokio::time::sleep(limit), tokio::time::sleep_until),
+            )
+        });
         // Polling the timer also has it wake this call at the limit.
         if wait.deadline() <= now || wait.as_mut().poll(cx).is_ready() {
             self.wait = None;
@@ -1163,10 +1170,10 @@ mod tests {
         assert!(!info.write_waiting());
     }
 
-    /// A write that moves starts the stall limit afresh: a wait counts from
-    /// its own first `Pending`, not from an earlier one's. The test moves the
-    /// clock itself. The limit is far longer than the test runs, so the
-    /// wait's timer never fires.
+    /// A write that moves ends the stall limit's wait, and the next write
+    /// that waits counts from its own first `Pending`. The test moves the
+    /// clock itself. The limit is far longer than the test runs, so no
+    /// wait's timer fires.
     #[tokio::test]
     async fn a_write_that_moves_starts_the_stall_limit_afresh() {
         let limit = Duration::from_secs(60);
@@ -1176,26 +1183,42 @@ mod tests {
         let t0 = tokio::time::Instant::now();
 
         // A write waits, and moves three quarters of the limit later.
-        assert!(stall.pass(&mut cx, waits(), t0).is_pending());
+        assert!(stall.pass(&mut cx, waits(), || t0).is_pending());
         let moved = t0 + limit * 3 / 4;
-        assert!(!stall.over(moved));
-        let wrote = stall.pass(&mut cx, Poll::Ready(Ok(1)), moved);
+        assert!(!stall.over(|| moved));
+        let wrote = stall.pass(&mut cx, Poll::Ready(Ok(1)), || moved);
         assert!(matches!(wrote, Poll::Ready(Ok(1))));
 
-        // The next write waits from then. Past the first wait's limit, it
-        // still waits.
-        assert!(stall.pass(&mut cx, waits(), moved).is_pending());
-        let after_first = t0 + limit * 3 / 2;
-        assert!(!stall.over(after_first), "the first wait's limit counts");
-        assert!(stall.pass(&mut cx, waits(), after_first).is_pending());
+        // With no write waiting, no limit runs, however long that lasts.
+        let next = moved + limit * 2;
+        assert!(!stall.over(|| next), "no wait runs once a write moved");
+
+        // The next write waits from its own first `Pending`.
+        assert!(stall.pass(&mut cx, waits(), || next).is_pending());
+        let almost = next + limit * 3 / 4;
+        assert!(!stall.over(|| almost), "the wait counts from `next`");
+        assert!(stall.pass(&mut cx, waits(), || almost).is_pending());
 
         // It fails at its own limit, and every later call fails.
-        let failed = stall.pass(&mut cx, waits(), moved + limit);
+        let failed = stall.pass(&mut cx, waits(), || next + limit);
         assert!(
             matches!(&failed, Poll::Ready(Err(error)) if error.kind() == io::ErrorKind::TimedOut),
             "{failed:?}"
         );
-        assert!(stall.over(moved + limit));
+        assert!(stall.over(|| next + limit));
+    }
+
+    /// A limit too long to add to the clock waits without panicking, as
+    /// tokio's `sleep` would.
+    #[tokio::test]
+    async fn an_endless_stall_limit_waits_without_panicking() {
+        let mut stall = StallLimit::new(Duration::MAX);
+        let mut cx = Context::from_waker(Waker::noop());
+        let t0 = tokio::time::Instant::now();
+
+        let waits = stall.pass(&mut cx, Poll::<io::Result<usize>>::Pending, || t0);
+        assert!(waits.is_pending());
+        assert!(!stall.over(|| t0 + Duration::from_secs(3600)));
     }
 
     #[tokio::test]
