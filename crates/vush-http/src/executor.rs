@@ -198,7 +198,7 @@ pub(crate) enum Transport {
 ///     before it takes the request, or that sent `GOAWAY`, sends the hop to
 ///     another connection, while a draining one finishes its open streams.
 ///     The hop fails as `connection_closed` in `connect` instead when the
-///     connection was fresh for it, because it came from the connect the
+///     connection was fresh for it, because it came from a connect the
 ///     hop started or waited on, so a server that always breaks, or that
 ///     answers every new connection with `GOAWAY`, can't keep it
 ///     reconnecting. A connection that sent `GOAWAY` after it had opened a
