@@ -33,6 +33,7 @@ use rcgen::{
 };
 use rustls::RootCertStore;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::sync::{Barrier, mpsc, oneshot, watch};
 use tokio_rustls::TlsAcceptor;
@@ -2280,6 +2281,116 @@ fn goaway_at_once(stream: TcpStream) -> BoxFuture {
         let _held = stream;
         pending::<()>().await;
     })
+}
+
+/// `SETTINGS` that allow no stream.
+#[rustfmt::skip]
+const NO_STREAMS: &[u8] = &[0, 0, 6, SETTINGS, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0];
+
+/// A `GOAWAY` for last stream 0, with `NO_ERROR`.
+#[rustfmt::skip]
+const GOAWAY_ZERO: &[u8] = &[0, 0, 8, 0x7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+
+/// A server that refuses every HTTP/2 connection. See [`spawn_refusing_h2`].
+pub struct Refusing {
+    pub addr: SocketAddr,
+    accepted: watch::Receiver<usize>,
+    open: watch::Sender<bool>,
+}
+
+impl Refusing {
+    /// The TCP connections the server has accepted so far.
+    pub fn accepted(&self) -> usize {
+        *self.accepted.borrow()
+    }
+
+    /// Lets the server start TLS handshakes.
+    pub fn open(&self) {
+        self.open.send_replace(true);
+    }
+}
+
+/// Refuses every HTTP/2 connection, so no request ever reaches it. Over TLS
+/// offering only `h2` with a leaf from `ca`, it sends `SETTINGS` that allow
+/// no stream, waits for the client to acknowledge them, which h2 does once
+/// the connection's task runs, and then sends a `GOAWAY` for last stream 0
+/// and holds the connection. It starts no TLS handshake until
+/// [`Refusing::open`], so no connect ends before then. After that, each
+/// connection but the first is held, before its TLS handshake, until the
+/// next one arrives.
+pub async fn spawn_refusing_h2(ca: &TestCa) -> Refusing {
+    let acceptor = tls_acceptor(ca.leaf_for_ip(LOCALHOST), &[b"h2"]);
+    let listener = bind().await;
+    let addr = listener.local_addr().unwrap();
+    let (count, accepted) = watch::channel(0_usize);
+    let (open, opened) = watch::channel(false);
+    tokio::spawn(async move {
+        while let Ok((tcp, _)) = listener.accept().await {
+            let mut nth = 0;
+            count.send_modify(|count| {
+                nth = *count;
+                *count += 1;
+            });
+            let (acceptor, mut later, mut opened) =
+                (acceptor.clone(), count.subscribe(), opened.clone());
+            tokio::spawn(async move {
+                // `Refusing` holds the sender.
+                if opened.wait_for(|open| *open).await.is_err() {
+                    return;
+                }
+                if nth > 0 {
+                    // The sender lives as long as the listener's task.
+                    let _ = later.wait_for(|count| *count > nth + 1).await;
+                }
+                if let Ok(tls) = acceptor.accept(tcp).await {
+                    refuse(tls).await;
+                }
+            });
+        }
+    });
+    Refusing {
+        addr,
+        accepted,
+        open,
+    }
+}
+
+/// One connection of [`spawn_refusing_h2`]'s.
+async fn refuse<S: AsyncRead + AsyncWrite + Unpin>(mut stream: S) {
+    if stream.write_all(NO_STREAMS).await.is_err() || stream.flush().await.is_err() {
+        return;
+    }
+    if !settings_acked(&mut stream).await {
+        return;
+    }
+    if stream.write_all(GOAWAY_ZERO).await.is_ok() {
+        let _ = stream.flush().await;
+    }
+    let _held = stream;
+    pending::<()>().await;
+}
+
+/// Reads the client's preface and its frames until the `ACK` of the
+/// server's `SETTINGS`. Gives false if the client is gone first.
+async fn settings_acked<S: AsyncRead + Unpin>(stream: &mut S) -> bool {
+    let mut preface = [0; 24];
+    if stream.read_exact(&mut preface).await.is_err() {
+        return false;
+    }
+    loop {
+        let mut head = [0; 9];
+        if stream.read_exact(&mut head).await.is_err() {
+            return false;
+        }
+        let len = usize::from(head[0]) << 16 | usize::from(head[1]) << 8 | usize::from(head[2]);
+        let mut payload = vec![0; len];
+        if stream.read_exact(&mut payload).await.is_err() {
+            return false;
+        }
+        if head[3] == SETTINGS && head[4] & ACK != 0 {
+            return true;
+        }
+    }
 }
 
 // ---- Part uploads ----
