@@ -358,6 +358,10 @@
   - [x] Fixes from Codex's tenth P2.7 review (2026-11-30, on `bdb3c60`):
     - The ninth review's stable ID also named each wait, so an earlier connect whose task dropped with its runtime let go the hop's later wait, and the hop connected again. Now a hop has an owner ID, its first wait's, which the connections its connects make carry and which decides whether a connection is fresh for it. Each wait has an ID of its own, as before the ninth review, which its connect gives its result to or lets go. So an earlier connect's connection goes to the pool, to the longest-waiting hop or the idle list, or under HTTP/2 to the origin, still fresh for its hop alone, and its failure is dropped. A test drops a first connect's runtime while the hop waits again, and the second wait stays.
     - A test sends two hops at once, over TLS, to a server that refuses every HTTP/2 connection with `GOAWAY` before any stream, and starts no TLS handshake until both hops wait. Each fails once as `connection_closed` in `connect`, and the server accepts one connection under `http2` and three under `auto`. The server holds the moved hop's first connection until that hop connects again, so the test always takes the path the ninth review fixed: it fails every run on `b755f1c`.
+  - [x] Fixes from Codex's eleventh P2.7 review (2026-11-30, on `f8b3381`), to tests only:
+    - The two-hop `GOAWAY` test opens the server's TLS gate only once the hops' first connections have arrived, two under `auto` and one under `http2`. So a late first connect can't let a hop's replacement take its place, which made the test pass on `b755f1c`.
+    - It runs on one thread, so a connect hands its connection to the waiting hops before h2's task for that connection can read the `GOAWAY`.
+    - The let-go test's resolver claims a lookup's gate before it counts the lookup, so a lookup the test sees counted has its own gate.
   - [ ] CI green on all four runners after the user pushes, and Phase 2 marked complete (plan Task 7).
 
 ## Phase 3 Execution Checklist — Scenario interpreter
