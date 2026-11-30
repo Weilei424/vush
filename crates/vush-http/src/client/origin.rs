@@ -1026,8 +1026,10 @@ mod tests {
         let calls = Arc::new(AtomicUsize::new(0));
         let counted = calls.clone();
         let resolver: Resolver = Arc::new(move |_, _| {
-            counted.fetch_add(1, Ordering::SeqCst);
+            // Claimed before it is counted, so a lookup the test sees
+            // counted has its giver, or none.
             let wait = wait.lock().unwrap().take();
+            counted.fetch_add(1, Ordering::SeqCst);
             Box::pin(async move {
                 match (wait, later) {
                     (Some(wait), _) => {
@@ -1456,8 +1458,10 @@ mod tests {
         let calls = Arc::new(AtomicUsize::new(0));
         let counted = calls.clone();
         let resolver: Resolver = Arc::new(move |_, _| {
-            counted.fetch_add(1, Ordering::SeqCst);
+            // Claimed before it is counted, so a lookup the test sees
+            // counted has its gate, or none.
             let wait = waits.lock().unwrap().pop();
+            counted.fetch_add(1, Ordering::SeqCst);
             Box::pin(async move {
                 match wait {
                     Some(wait) => {
