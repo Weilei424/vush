@@ -23,7 +23,7 @@ use vush_http::Executor;
 use crate::common::{
     LOCALHOST, MIB, RawScript, StreamServer, TIMEOUT, TestCa, echo, executor, failure, get, method,
     poll_once, response, send, send_within, spawn_counted_tls, spawn_h2_ids, spawn_h2_streams,
-    spawn_raw_h2, trusting,
+    spawn_raw_h2, spawn_refusing_h2, trusting,
 };
 
 /// A hop on a session of its own, as a future that owns what it needs, so a
@@ -635,6 +635,52 @@ async fn a_server_that_refuses_every_connection_fails_the_hop_once() {
     );
     assert!(hop.timing.total < timeout, "{:?}", hop.timing.total);
     assert_eq!(server.accepted(), 1);
+}
+
+/// Codex's case. Two hops at once, over TLS, to a server that refuses every
+/// HTTP/2 connection (see [`spawn_refusing_h2`]), so no request ever
+/// reaches it. The server starts no TLS handshake until both hops wait.
+/// Each hop fails once, as `connection_closed` in `connect`, before its
+/// deadline.
+/// - Under `http2`, both wait on one connect, which is fresh for both, so
+///   the server accepts one connection.
+/// - Under `auto`, each hop starts a connect. The server serves the first
+///   connection it accepts, and the pool stores it, and both hops wait at
+///   its gate. It is fresh for the hop whose connect made it, which fails
+///   when the `GOAWAY` comes, and the other hop moves and starts a second
+///   connect. Only once the server accepts that does it serve the other
+///   hop's first connection, so that connection ends while the hop waits
+///   again. It is fresh for the hop, which fails. The server accepts three
+///   connections, the last of which it holds.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_hops_to_a_server_that_refuses_every_connection_fail_once_each() {
+    for version in [HttpVersion::Http2, HttpVersion::Auto] {
+        let ca = TestCa::generate();
+        let server = spawn_refusing_h2(&ca).await;
+        let executor = Arc::new(trusting(&ca, version));
+        let url = format!("https://{}/", server.addr);
+        let timeout = Duration::from_secs(2);
+        let mut a = owned(&executor, get(url.clone()), timeout);
+        let mut b = owned(&executor, get(url), timeout);
+        assert!(poll_once(&mut a).await.is_pending(), "{version:?}");
+        assert!(poll_once(&mut b).await.is_pending(), "{version:?}");
+        server.open();
+        let (a, b) = (tokio::spawn(a), tokio::spawn(b));
+        for hop in [a.await.unwrap(), b.await.unwrap()] {
+            assert_eq!(
+                failure(&hop),
+                (FailureKind::ConnectionClosed, FailureStage::Connect),
+                "{version:?}"
+            );
+            assert!(
+                hop.timing.total < timeout,
+                "{version:?}: {:?}",
+                hop.timing.total
+            );
+        }
+        let accepted = if version == HttpVersion::Auto { 3 } else { 1 };
+        assert_eq!(server.accepted(), accepted, "{version:?}");
+    }
 }
 
 /// A multi-thread runtime of the test's own.
