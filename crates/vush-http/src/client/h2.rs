@@ -154,6 +154,9 @@ pub(super) struct H2Conn {
     sender: SendRequest<Bytes>,
     pub(super) link: Arc<Link>,
     pub(super) info: Arc<ConnInfo>,
+    /// Under `http1` and `auto`, the waiter ID of the hop whose connect made
+    /// the connection, for which it is fresh. `None` under `http2`.
+    pub(super) starter: Option<u64>,
     /// Dropped with the last handle, which tells the task to let h2 close the
     /// connection once its streams end.
     _alive: Giver<()>,
@@ -210,17 +213,19 @@ impl H2Conn {
     }
 }
 
-/// Spawns the task that runs `connection`, and gives its handle. The task
-/// calls `retire` when h2 turns its probe down, with whether a `GOAWAY` was
-/// the cause, and when the connection ends. A task dropped before either,
-/// with its runtime, calls it as it drops. A runtime that is shutting down
-/// drops a new task at once, inside the spawn, and `retire` takes the pool's
-/// lock, so `start` must never be called under that lock. `open_h2` calls it
-/// from a connect's task, holding no lock.
+/// Spawns the task that runs `connection`, and gives its handle, which
+/// holds `starter` (see [`H2Conn::starter`]). The task calls `retire` when
+/// h2 turns its probe down, with whether a `GOAWAY` was the cause, and when
+/// the connection ends. A task dropped before either, with its runtime,
+/// calls it as it drops. A runtime that is shutting down drops a new task at
+/// once, inside the spawn, and `retire` takes the pool's lock, so `start`
+/// must never be called under that lock. `open_h2` calls it from a
+/// connect's task, holding no lock.
 pub(super) fn start<R>(
     sender: SendRequest<Bytes>,
     connection: H2Connection,
     info: Arc<ConnInfo>,
+    starter: Option<u64>,
     retire: R,
 ) -> Arc<H2Conn>
 where
@@ -246,6 +251,7 @@ where
         sender,
         link,
         info,
+        starter,
         _alive: alive,
     })
 }
