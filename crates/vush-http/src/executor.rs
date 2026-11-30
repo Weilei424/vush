@@ -226,12 +226,15 @@ pub(crate) enum Transport {
 ///   had no open stream and no hop waiting at its gate for 90 s, so a
 ///   connection with hops waiting isn't idle. The next hop to its origin,
 ///   or the pool's sweep, which runs every 90 s, closes it, so one no hop
-///   asks for can stay open up to about 180 s. A hop whose body was read to
-///   the end puts its HTTP/1.1 connection back before `send` returns: to the
-///   hop that has waited longest for one, or else to the idle list. So hops
-///   in a row on one session share a connection. A connection still writing
-///   a request the server answered early goes back only once that write is
-///   done.
+///   asks for can stay open up to about 180 s. The sweep runs on one
+///   runtime and ends with it, and the next connection the pool stores on a
+///   runtime starts another. So in a pool used on several runtimes, one no
+///   hop asks for can stay open longer once the sweep's runtime ends. A hop
+///   whose body was read to the end puts its HTTP/1.1 connection back
+///   before `send` returns: to the hop that has waited longest for one, or
+///   else to the idle list. So hops in a row on one session share a
+///   connection. A connection still writing a request the server answered
+///   early goes back only once that write is done.
 /// - `cookies`, with the limits' `max_cookies`, sets whether each session
 ///   has a cookie jar and its size: none under `cookies: false` or
 ///   `max_cookies: 0`. A session reads every `Set-Cookie` of a response
