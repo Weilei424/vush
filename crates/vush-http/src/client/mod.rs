@@ -31,14 +31,15 @@
 //! - **Fresh connections.** A connection is fresh for a hop when it came
 //!   from a connect the hop started, or, under `http2`, waited on. Under
 //!   `http1` and `auto`, a connection names the hop whose connect made it,
-//!   by the waiter ID the hop keeps for its whole `send`, so a hop sent on
-//!   to another connection still owns the connects it started. One that
-//!   ends while the hop waits again gives the hop its connection or its
-//!   failure. One that ends while the hop tries another connection gives
-//!   its connection to the pool, where it stays fresh for that hop alone,
-//!   even once other hops have sent requests on it. A connect whose task
-//!   ends before it gives its result, dropped with its runtime or by a
-//!   panic, lets its hops go, and they connect anew.
+//!   by an owner ID the hop keeps for its whole `send`, so a hop sent on to
+//!   another connection still owns the connects it started. It is fresh
+//!   for that hop alone, however the hop takes it, even once other hops
+//!   have sent requests on it. Each wait has an ID of its own: its connect
+//!   gives the hop its result only while that wait lasts, and a connect
+//!   from an earlier wait gives its connection to the pool and drops its
+//!   failure. A connect whose task ends before it gives its result, dropped
+//!   with its runtime or by a panic, lets its wait's hop go, or under
+//!   `http2` every hop waiting on it, and they connect anew.
 //! - **Sending over HTTP/1.1.** The hop hands hyper a copy of its request,
 //!   with hyper's `try_send_request`, and its [`Handed`] names the
 //!   connection from then on.
@@ -229,10 +230,10 @@ impl Pool {
         request: Request<Bytes>,
         mut hop: Hop<'_>,
     ) -> Result<Response<ResponseBody>, Failure> {
-        // The hop's waiter ID, kept for all its checkouts.
-        let mut waiter = None;
+        // The hop's owner ID, kept for all its checkouts.
+        let mut owner = None;
         loop {
-            let (lent, fresh) = self.checkout(&key, request.uri(), &mut waiter).await?;
+            let (lent, fresh) = self.checkout(&key, request.uri(), &mut owner).await?;
             let head = match lent {
                 Lent::H1(conn) => self.try_h1(&key, conn, fresh, &request, &mut hop).await?,
                 Lent::H2(conn, take) => {
