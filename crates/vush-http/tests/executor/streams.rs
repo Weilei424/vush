@@ -639,20 +639,25 @@ async fn a_server_that_refuses_every_connection_fails_the_hop_once() {
 
 /// Codex's case. Two hops at once, over TLS, to a server that refuses every
 /// HTTP/2 connection (see [`spawn_refusing_h2`]), so no request ever
-/// reaches it. The server starts no TLS handshake until both hops wait.
-/// Each hop fails once, as `connection_closed` in `connect`, before its
-/// deadline.
+/// reaches it. The server starts no TLS handshake until both hops wait and
+/// their first connections have arrived. Each hop fails once, as
+/// `connection_closed` in `connect`, before its deadline.
 /// - Under `http2`, both wait on one connect, which is fresh for both, so
 ///   the server accepts one connection.
 /// - Under `auto`, each hop starts a connect. The server serves the first
-///   connection it accepts, and the pool stores it, and both hops wait at
+///   connection it accepted, and the pool stores it, and both hops wait at
 ///   its gate. It is fresh for the hop whose connect made it, which fails
 ///   when the `GOAWAY` comes, and the other hop moves and starts a second
 ///   connect. Only once the server accepts that does it serve the other
 ///   hop's first connection, so that connection ends while the hop waits
 ///   again. It is fresh for the hop, which fails. The server accepts three
 ///   connections, the last of which it holds.
-#[tokio::test(flavor = "multi_thread")]
+///
+/// The test runs on one thread. A connect stores its connection, and gives
+/// the waiting hops their places at its gate, in the poll that ends its
+/// handshake, before h2's task for the connection first runs and can read
+/// the server's `GOAWAY`.
+#[tokio::test]
 async fn two_hops_to_a_server_that_refuses_every_connection_fail_once_each() {
     for version in [HttpVersion::Http2, HttpVersion::Auto] {
         let ca = TestCa::generate();
@@ -664,6 +669,10 @@ async fn two_hops_to_a_server_that_refuses_every_connection_fail_once_each() {
         let mut b = owned(&executor, get(url), timeout);
         assert!(poll_once(&mut a).await.is_pending(), "{version:?}");
         assert!(poll_once(&mut b).await.is_pending(), "{version:?}");
+        let first = if version == HttpVersion::Auto { 2 } else { 1 };
+        tokio::time::timeout(TIMEOUT, server.arrived(first))
+            .await
+            .unwrap_or_else(|_| panic!("{version:?}: the first connections arrived"));
         server.open();
         let (a, b) = (tokio::spawn(a), tokio::spawn(b));
         for hop in [a.await.unwrap(), b.await.unwrap()] {
