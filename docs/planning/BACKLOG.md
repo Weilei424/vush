@@ -351,6 +351,9 @@
   - [x] Fixes from Codex's seventh P2.7 review (2026-11-30, on `3ad7a65`):
     - CI failed on Linux arm64 in `a_slow_write_that_keeps_moving_doesnt_fail`, a P2.6 connector test that needed a reader 50 ms apart to keep a write within its 200 ms stall limit. The stall limit is now its own type whose checks take the clock they read, and a test drives it through a wait, a write that moves and a second wait, on a clock it moves itself, to show the second wait counts from its own start.
     - The config reference said a request opens a new connection whenever no idle one is free. It now says the requests to a server share its HTTP/2 connection, and that past the server's stream limit the next request waits, and can fail as `timeout` in `connect` with nothing sent.
+  - [x] Fixes from Codex's eighth P2.7 review (2026-11-30, on `3df43ec`):
+    - The stall limit caps itself at about 30 years before it starts a wait, as tokio's `sleep` caps a delay, so a limit past that ends at 30 years as it did before the stall limit took a clock. Only library callers can set one: a plan's durations stop at 30 days.
+    - The config reference says a request past the stream limit waits for a stream to come free, when a request ends or the server raises its limit.
   - [ ] CI green on all four runners after the user pushes, and Phase 2 marked complete (plan Task 7).
 
 ## Phase 3 Execution Checklist — Scenario interpreter
