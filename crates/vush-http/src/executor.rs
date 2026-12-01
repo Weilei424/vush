@@ -1304,8 +1304,9 @@ mod tests {
 
     /// The waiting hop is woken when the shared connect fails, but it isn't
     /// polled until after a later connect for the same origin has failed
-    /// too. It still reports the connect it waited on.
-    #[tokio::test(flavor = "multi_thread")]
+    /// too. It still reports the connect it waited on. The test runs on one
+    /// thread, so the waiting hop joins the connect before it can time out.
+    #[tokio::test]
     async fn a_later_failure_doesnt_replace_the_one_a_hop_waited_on() {
         let executor = flaky_http2(Duration::from_millis(100));
         let request = get("http://flaky.vush.test/".to_owned(), &[]);
@@ -1350,8 +1351,9 @@ mod tests {
 
     /// The connect runs on a task of its own, so dropping the hop that
     /// started it leaves it running. The hop waiting on it gets its failure,
-    /// and a later hop's own connect fails as `dns`.
-    #[tokio::test(flavor = "multi_thread")]
+    /// and a later hop's own connect fails as `dns`. The test runs on one
+    /// thread, so the waiting hop joins the connect before it can time out.
+    #[tokio::test]
     async fn a_dropped_hops_connect_still_gives_its_waiter_its_failure() {
         let executor = flaky_http2(Duration::from_millis(100));
         let request = get("http://flaky.vush.test/".to_owned(), &[]);
