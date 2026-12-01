@@ -240,8 +240,9 @@ async fn two_hops_at_once_on_a_new_auto_connection_send_one_request() {
 /// connect, and ALPN makes both HTTP/2. The first becomes the origin's
 /// connection, and both hops go on it. The second closes without serving a
 /// stream. The server answers only two handshakes, so a hop sent to a third
-/// connection would never be answered.
-#[tokio::test(flavor = "multi_thread")]
+/// connection would never be answered. The test runs on one thread, so no
+/// connect runs before both hops have started theirs.
+#[tokio::test]
 async fn auto_keeps_one_http2_connection_per_origin() {
     let ca = TestCa::generate();
     let accepted = Arc::new(AtomicUsize::new(0));
@@ -487,11 +488,12 @@ async fn a_server_with_no_limit_takes_five_streams_at_once() {
 
 /// Codex's scenario for setup times. Twelve hops, each with a path of its
 /// own, wait on one new connection, and take their streams together once
-/// the server's `SETTINGS`, with no limit, arrive. On the multi-thread
-/// runtime, their requests reach h2 from different threads. Exactly one hop
-/// takes the connection's setup: the one whose request came on stream 1,
-/// the connection's first. The race is rare, so the test runs the scenario
-/// on ten new connections.
+/// the server's `SETTINGS`, with no limit, arrive. The server sends them
+/// only once all twelve have been polled and spawned, so none can take a
+/// stream in its first poll. On the multi-thread runtime, their requests
+/// reach h2 from different threads. Exactly one hop takes the connection's
+/// setup: the one whose request came on stream 1, the connection's first.
+/// The race is rare, so the test runs the scenario on ten new connections.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_hop_on_the_first_stream_takes_the_setup() {
     for round in 1..=10 {
@@ -507,6 +509,7 @@ async fn the_hop_on_the_first_stream_takes_the_setup() {
             hops.push(hop);
         }
         let hops: Vec<_> = hops.into_iter().map(tokio::spawn).collect();
+        server.open();
         let mut connections = Vec::new();
         let mut with_setup = Vec::new();
         for (path, hop) in paths.iter().zip(hops) {
@@ -527,12 +530,18 @@ async fn the_hop_on_the_first_stream_takes_the_setup() {
 /// Polls a hop to `/hold-first` and one to `path` once each, before any
 /// connection exists, so both wait on the connect that makes it. Gives both
 /// spawned, once the first one's request has arrived and the second waits at
-/// the gate.
+/// the gate. Its callers run on one thread, so the connect can't run, and
+/// end, between the two polls.
 async fn two_on_one_connect(
     server: &mut StreamServer,
     executor: &Arc<Executor>,
     path: &str,
 ) -> (JoinHandle<HttpHop>, JoinHandle<HttpHop>) {
+    assert_eq!(
+        tokio::runtime::Handle::current().runtime_flavor(),
+        tokio::runtime::RuntimeFlavor::CurrentThread,
+        "two_on_one_connect needs a one-thread runtime"
+    );
     let addr = server.addr;
     let mut a = owned(executor, get(format!("https://{addr}/hold-first")), TIMEOUT);
     let mut b = owned(executor, get(format!("https://{addr}{path}")), TIMEOUT);
@@ -546,7 +555,7 @@ async fn two_on_one_connect(
 /// A `GOAWAY` drains the connection, and the hop waiting at its gate moves
 /// to a new one, though it waited on the connect that made the draining
 /// connection. The draining connection still serves its open stream.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn a_goaway_moves_even_hops_whose_connect_made_the_connection() {
     let ca = TestCa::generate();
     let mut server = spawn_h2_streams(Some(1), Some(&ca)).await;
@@ -568,7 +577,7 @@ async fn a_goaway_moves_even_hops_whose_connect_made_the_connection() {
 /// A connection that dies, with no `GOAWAY`, before it took the waiting
 /// hop's request fails that hop in `connect` when the connection was fresh
 /// for it, so a server that always breaks can't make it reconnect.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn a_fresh_connection_that_dies_fails_its_queued_hop_in_connect() {
     let ca = TestCa::generate();
     let mut server = spawn_h2_streams(Some(1), Some(&ca)).await;
