@@ -1,5 +1,8 @@
 //! Redirects followed by core's `run_attempt` through the real executor.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use vush_core::plan::HttpVersion;
 use vush_core::protocol::http::{HttpExecutor, HttpRequest};
 use vush_core::protocol::{FailureKind, FailureStage, Outcome};
@@ -119,6 +122,33 @@ async fn a_bad_location_ends_with_invalid_redirect() {
             stage: FailureStage::Prepare
         }
     );
+}
+
+/// `http::Uri` holds at most 65,534 bytes, so this `Location` resolves to a
+/// URL the next hop can't send.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_location_too_long_to_send_ends_on_the_first_hop() {
+    let received = Arc::new(AtomicUsize::new(0));
+    let counted = received.clone();
+    let location = format!("/{}", "a".repeat(70_000));
+    let addr = spawn_h1(move |_request| {
+        counted.fetch_add(1, Ordering::SeqCst);
+        let location = location.clone();
+        async move { reply(302, &[("location", &location)], "") }
+    })
+    .await;
+    let executor = executor(HttpVersion::Auto);
+    let result = attempt(&executor, get(format!("http://{addr}/a")), 5).await;
+    assert_eq!(result.record.hops().len(), 1);
+    assert_eq!(
+        result.record.outcome(),
+        Outcome::Failed {
+            kind: FailureKind::InvalidRedirect,
+            stage: FailureStage::Prepare
+        }
+    );
+    assert!(result.response.is_none());
+    assert_eq!(received.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test(flavor = "multi_thread")]
