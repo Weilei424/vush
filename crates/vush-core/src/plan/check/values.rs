@@ -242,10 +242,11 @@ fn is_scheme(text: &str) -> bool {
 
 /// Checks a URL, the `url` of a request or the `base_url` when `is_base`.
 /// Only the literal text before the first `${` is read, and the whole value
-/// when it has no reference. `at` is the URL's own place.
+/// when it has no reference. An empty value has no parts and is literal too,
+/// so it fails the scheme check. `at` is the URL's own place.
 pub(super) fn url(template: &Template, is_base: bool, at: &At<'_>, errors: &mut Vec<PlanError>) {
     let prefix = literal_prefix(template);
-    let whole_literal = matches!(template.parts(), [TemplatePart::Text(_)]);
+    let whole_literal = matches!(template.parts(), [] | [TemplatePart::Text(_)]);
     let other_scheme = prefix.split_once(':').is_some_and(|(scheme, _)| {
         is_scheme(scheme)
             && !scheme.eq_ignore_ascii_case("http")
