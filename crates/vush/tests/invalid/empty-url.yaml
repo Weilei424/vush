@@ -1,0 +1,8 @@
+# an empty url
+schema_version: 1
+name: broken
+scenarios:
+  - name: ping
+    load: { model: closed_vus, vus: 1, iterations: 1 }
+    steps:
+      - request: { method: GET, url: "" }
