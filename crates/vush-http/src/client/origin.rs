@@ -1715,12 +1715,13 @@ mod tests {
     /// writing, and the connection goes back to the pool only once hyper is
     /// ready. The server then reads the whole body. hyper finishes the
     /// write in a flush that nothing polls it again after, so the connection
-    /// would not go back until something woke its task. The next hop, whose
-    /// own connect never ends, takes it once the write is done.
+    /// would not go back until something woke its task. The next hop, which
+    /// waits from before the server reads on, on a connect of its own whose
+    /// lookup never ends, takes it once the write is done.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_connection_goes_back_once_an_early_answered_upload_ends() {
         let server = spawn_early_answerer().await;
-        let (connector, go, _) = held(HttpVersion::Http1, server.addr, None);
+        let (connector, go, lookups) = held(HttpVersion::Http1, server.addr, None);
         assert!(go.give(()).is_ok(), "the first lookup waits");
         let pool = new_pool(connector, HttpVersion::Http1);
 
@@ -1749,16 +1750,21 @@ mod tests {
             "the upload still waits when the answer ends"
         );
 
+        // The next hop waits, behind the write, on a connect of its own
+        // whose lookup never ends.
+        let mut next = Box::pin(try_hop(&pool, HELD, None));
+        assert!(poll_once(&mut next).await.is_pending());
+        looked_up(&lookups, 2).await;
+
         assert!(server.resume.give(()).is_ok(), "the server waits");
         let read = tokio::time::timeout(Duration::from_secs(10), server.read)
             .await
             .expect("the server read the whole upload");
         assert_eq!(read, Some(UPLOAD as u64));
 
-        let (outcome, next) =
-            tokio::time::timeout(Duration::from_secs(5), try_hop(&pool, HELD, None))
-                .await
-                .expect("the next hop got the connection back");
+        let (outcome, next) = tokio::time::timeout(Duration::from_secs(5), next)
+            .await
+            .expect("the next hop got the connection back");
         assert_eq!(outcome, Ok(()));
         assert_eq!(next.expect("handed").info.id, first.info.id);
     }
