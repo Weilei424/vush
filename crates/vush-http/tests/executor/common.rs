@@ -1915,6 +1915,7 @@ async fn hold_upload(request: Request<Incoming>, streams: &Streams) -> Reply {
 pub struct StreamIds {
     pub addr: SocketAddr,
     paths: Arc<Mutex<HashMap<u32, String>>>,
+    open: watch::Sender<bool>,
 }
 
 impl StreamIds {
@@ -1922,21 +1923,33 @@ impl StreamIds {
     pub fn path_on(&self, id: u32) -> Option<String> {
         self.paths.lock().unwrap().get(&id).cloned()
     }
+
+    /// Lets the server start its handshakes.
+    pub fn open(&self) {
+        self.open.send_replace(true);
+    }
 }
 
 /// Serves HTTP/2 with prior knowledge on h2's own server, since hyper's
-/// doesn't show stream IDs. Its `SETTINGS` set no stream limit. It records
-/// each request's path by its stream ID, and answers `200` at once, with no
-/// body.
+/// doesn't show stream IDs. It starts no handshake, and so sends no
+/// `SETTINGS`, until [`StreamIds::open`]: a client's connect ends without
+/// them, but its connection takes no stream before they arrive. Its
+/// `SETTINGS` set no stream limit. It records each request's path by its
+/// stream ID, and answers `200` at once, with no body.
 pub async fn spawn_h2_ids() -> StreamIds {
     let listener = bind().await;
     let addr = listener.local_addr().unwrap();
     let paths = Arc::new(Mutex::new(HashMap::new()));
     let recorded = paths.clone();
+    let (open, opened) = watch::channel(false);
     tokio::spawn(async move {
         while let Ok((tcp, _)) = listener.accept().await {
-            let recorded = recorded.clone();
+            let (recorded, mut opened) = (recorded.clone(), opened.clone());
             tokio::spawn(async move {
+                // `StreamIds` holds the sender.
+                if opened.wait_for(|open| *open).await.is_err() {
+                    return;
+                }
                 let Ok(mut connection) = h2::server::handshake(tcp).await else {
                     return;
                 };
@@ -1951,7 +1964,7 @@ pub async fn spawn_h2_ids() -> StreamIds {
             });
         }
     });
-    StreamIds { addr, paths }
+    StreamIds { addr, paths, open }
 }
 
 // ---- Raw HTTP/2 servers ----
