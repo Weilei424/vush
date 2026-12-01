@@ -185,8 +185,16 @@ async fn a_dropped_waiting_hop_never_reaches_the_server() {
 /// Two hops are polled before any connection exists. The connection both go
 /// on takes no stream until the server's first `SETTINGS`, which allow one.
 /// The first hop, which asked first, takes it, and the second runs out of
-/// time in `connect` without sending its request.
+/// time in `connect` without sending its request. Its callers run on one
+/// thread, so no connect runs, and ends, between the two polls: under
+/// `http2` the server accepts one connection, and under `auto` two, one for
+/// each hop's connect.
 async fn two_hops_at_once_send_one_request(version: HttpVersion) {
+    assert_eq!(
+        tokio::runtime::Handle::current().runtime_flavor(),
+        tokio::runtime::RuntimeFlavor::CurrentThread,
+        "two_hops_at_once_send_one_request needs a one-thread runtime"
+    );
     let ca = TestCa::generate();
     let mut server = spawn_h2_streams(Some(1), Some(&ca)).await;
     let addr = server.addr;
@@ -219,11 +227,22 @@ async fn two_hops_at_once_send_one_request(version: HttpVersion) {
     assert_eq!(c.connection, a.connection);
     assert_eq!(server.received(), ["/hold-first", "/control"]);
     assert_eq!(server.most_open(), 1);
+
+    // Under `auto`, the connect that lost may still be on its way.
+    let connects = if version == HttpVersion::Auto { 2 } else { 1 };
+    tokio::time::timeout(TIMEOUT, async {
+        while server.accepted() < connects {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{version:?}: every connect reached the server"));
+    assert_eq!(server.accepted(), connects, "{version:?}");
 }
 
 /// Under `http2`, both hops wait on the one connect that makes the
 /// connection.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn two_hops_at_once_on_a_new_connection_send_one_request() {
     two_hops_at_once_send_one_request(HttpVersion::Http2).await;
 }
@@ -231,7 +250,7 @@ async fn two_hops_at_once_on_a_new_connection_send_one_request() {
 /// Under `auto`, each hop starts a connect of its own. The first that ALPN
 /// makes HTTP/2 becomes the origin's connection, and both hops take their
 /// places at its gate in the order they asked.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn two_hops_at_once_on_a_new_auto_connection_send_one_request() {
     two_hops_at_once_send_one_request(HttpVersion::Auto).await;
 }
