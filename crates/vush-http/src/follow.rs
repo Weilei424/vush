@@ -5,7 +5,7 @@ use url::Url;
 use vush_core::protocol::http::{HttpRequest, HttpResponse, RequestUrl};
 use vush_core::protocol::{Failure, FailureKind, FailureStage};
 
-use crate::prepare::request_url;
+use crate::prepare::{request_url, wire_uri};
 use crate::text;
 
 /// Headers dropped when a redirect changes the origin, in lowercase.
@@ -58,6 +58,12 @@ pub(crate) fn follow(
         return Err(invalid(text::REDIRECT_NO_HOST));
     }
     target.set_fragment(None);
+    // The next hop sends the target as an `http::Uri`. One it can't hold, such
+    // as one past its length limit, fails here, so the attempt ends on this
+    // hop instead of recording a next one that fails in `prepare`.
+    if wire_uri(&target).is_none() {
+        return Err(invalid(text::REDIRECT_UNPARSABLE));
+    }
 
     let method = request.method.as_str();
     let (method, drop_body) = match response.status {
@@ -239,6 +245,21 @@ mod tests {
             assert_eq!(failure.kind, FailureKind::InvalidRedirect, "{message}");
             assert_eq!(failure.stage, FailureStage::Prepare, "{message}");
             assert_eq!(failure.message, message);
+        }
+    }
+
+    #[test]
+    fn a_target_too_long_to_send_is_an_invalid_redirect() {
+        let request = base("GET");
+        let origin = "https://api.test/";
+        // `http::Uri` holds at most 65,534 bytes.
+        let fits = format!("{origin}{}", "a".repeat(65_534 - origin.len()));
+        assert_eq!(url_of(&next(&request, &located(302, &fits))), fits);
+        for location in [format!("{fits}a"), format!("/{}", "a".repeat(70_000))] {
+            let failure = follow(&request, &located(302, &location)).unwrap_err();
+            assert_eq!(failure.kind, FailureKind::InvalidRedirect);
+            assert_eq!(failure.stage, FailureStage::Prepare);
+            assert_eq!(failure.message, "the redirect's Location can't be parsed");
         }
     }
 
