@@ -62,6 +62,13 @@ fn parse(text: &str) -> Result<Url, Failure> {
     Url::parse(text).map_err(|_| invalid(text::URL_UNPARSABLE))
 }
 
+/// `url` as the `http::Uri` that goes on the wire, or `None` when that type
+/// can't hold it, as when it is longer than its 65,534-byte limit. `prepare`
+/// and `follow` both check a URL through it.
+pub(crate) fn wire_uri(url: &Url) -> Option<Uri> {
+    url.as_str().parse().ok()
+}
+
 /// The URL that is sent: joined or parsed, checked, without its fragment, and
 /// with the query pairs appended.
 pub(crate) fn request_url(request: &HttpRequest) -> Result<Url, Failure> {
@@ -172,10 +179,7 @@ pub(crate) fn prepare(request: &HttpRequest) -> Result<Prepared, Failure> {
             .map_err(|_| too_many())?;
     }
 
-    let uri = url
-        .as_str()
-        .parse()
-        .map_err(|_| invalid(text::URL_UNPARSABLE))?;
+    let uri = wire_uri(&url).ok_or_else(|| invalid(text::URL_UNPARSABLE))?;
     Ok(Prepared {
         method,
         uri,
