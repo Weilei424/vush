@@ -1,0 +1,5 @@
+error: the URL must start with http:// or https://
+  --> empty-base-url.yaml:4:11
+   = at base_url
+
+empty-base-url.yaml: not valid, 1 problem
