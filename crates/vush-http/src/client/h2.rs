@@ -36,8 +36,8 @@
 
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll, Waker, ready};
 
 use bytes::Bytes;
@@ -122,8 +122,12 @@ pub(super) struct Link {
     draining: AtomicBool,
     /// Set once the server sent `GOAWAY`.
     goaway: AtomicBool,
-    /// Set once h2 took a request on the connection.
-    opened: AtomicBool,
+    /// Whether h2 has taken a request on the connection. A hop holds it while
+    /// it hands h2 its request (see [`Link::record_open`]). It is the one lock
+    /// the pool holds while calling into h2: it is taken with no other lock
+    /// held, only h2's own lock is taken under it, and nothing the task, the
+    /// gate or the pool's lock covers ever takes it.
+    opened: Mutex<bool>,
 }
 
 impl Link {
@@ -142,9 +146,29 @@ impl Link {
     }
 
     /// Whether the connection turned requests down because of a `GOAWAY`,
-    /// after it had opened at least one stream (see `after_unsent`).
+    /// after it had opened at least one stream (see `after_unsent`). It
+    /// waits for an open in progress.
     pub(super) fn drained(&self) -> bool {
-        self.goaway.load(Ordering::SeqCst) && self.opened.load(Ordering::SeqCst)
+        self.goaway.load(Ordering::SeqCst) && *self.opened()
+    }
+
+    /// Runs `open`, which hands h2 a request, holding the record of whether
+    /// the connection has opened a stream, and records an open h2 took. h2
+    /// may send the request, and the server answer with `GOAWAY`, before
+    /// `open` returns, so a [`Link::drained`] made meanwhile waits to learn
+    /// the connection had opened a stream. An open h2 turns down records
+    /// nothing, so a server that answers every new connection with `GOAWAY`
+    /// still fails a hop on its fresh connection.
+    fn record_open<T, E>(&self, open: impl FnOnce() -> Result<T, E>) -> Result<T, E> {
+        let mut opened = self.opened();
+        let result = open();
+        *opened |= result.is_ok();
+        result
+    }
+
+    /// The record of whether the connection has opened a stream.
+    fn opened(&self) -> MutexGuard<'_, bool> {
+        self.opened.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -197,15 +221,12 @@ impl H2Conn {
     /// empty body ends the stream with the head.
     pub(super) fn open(&self, request: &Request<Bytes>) -> Result<Opened, Refused> {
         let end_of_stream = request.body().is_empty();
+        let head = h2_request(request);
         match self
-            .sender
-            .clone()
-            .send_request(h2_request(request), end_of_stream)
+            .link
+            .record_open(|| self.sender.clone().send_request(head, end_of_stream))
         {
-            Ok((response, stream)) => {
-                self.link.opened.store(true, Ordering::SeqCst);
-                Ok(Opened { response, stream })
-            }
+            Ok((response, stream)) => Ok(Opened { response, stream }),
             Err(error) => Err(Refused {
                 goaway: error.is_go_away() && error.is_remote(),
             }),
@@ -236,7 +257,7 @@ where
         gate: Gate::new(connection.max_concurrent_send_streams()),
         draining: AtomicBool::new(false),
         goaway: AtomicBool::new(false),
-        opened: AtomicBool::new(false),
+        opened: Mutex::new(false),
     });
     let (alive, handles_gone) = handoff();
     tokio::spawn(Task {
@@ -567,5 +588,65 @@ mod tests {
         for addr in [a, b] {
             assert!(hop(&pool, addr).await.setup.is_some(), "a new connection");
         }
+    }
+
+    /// A link for a connection with no task, whose gate allows no stream.
+    fn link() -> Arc<Link> {
+        Arc::new(Link {
+            gate: Gate::new(0),
+            draining: AtomicBool::new(false),
+            goaway: AtomicBool::new(false),
+            opened: Mutex::new(false),
+        })
+    }
+
+    /// Codex's case. A hop's open has handed h2 its request, which h2 may
+    /// already have sent, when the connection's task reads the server's
+    /// `GOAWAY` and retires the connection. A hop sent on from the gate then
+    /// asks whether the connection had opened a stream. The open holds the
+    /// record until it ends, so the check waits for it, and learns the
+    /// connection had, so the hop moves rather than failing.
+    #[test]
+    fn a_drained_check_waits_for_an_open_in_progress() {
+        let link = link();
+        let (inside, entered) = std::sync::mpsc::channel();
+        let (go, released) = std::sync::mpsc::channel::<()>();
+        let opener = {
+            let link = link.clone();
+            std::thread::spawn(move || {
+                link.record_open(|| {
+                    inside.send(()).unwrap();
+                    released.recv().unwrap();
+                    Ok::<(), ()>(())
+                })
+            })
+        };
+        entered.recv().unwrap();
+        // The task retires the connection meanwhile.
+        link.drain(true);
+        assert!(
+            link.opened.try_lock().is_err(),
+            "a check now waits for the open"
+        );
+        // The checker may run only once the open has ended, so the check
+        // above is what shows a check waits: this one shows what it sees.
+        let checker = {
+            let link = link.clone();
+            std::thread::spawn(move || link.drained())
+        };
+        go.send(()).unwrap();
+        opener.join().unwrap().unwrap();
+        assert!(checker.join().unwrap(), "the check saw the open");
+    }
+
+    /// An open h2 turns down, as it does once the server's `GOAWAY` came,
+    /// records nothing, so the connection never counts as having opened a
+    /// stream, and a hop for which it is fresh fails rather than moving.
+    #[test]
+    fn an_open_h2_turns_down_records_nothing() {
+        let link = link();
+        link.drain(true);
+        assert_eq!(link.record_open(|| Err::<(), ()>(())), Err(()));
+        assert!(!link.drained());
     }
 }
