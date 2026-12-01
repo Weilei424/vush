@@ -1035,10 +1035,14 @@ mod tests {
     }
 
     /// Writes 64 KiB chunks until a write fails. It never ends if none does.
+    /// An empty write fails the test, so a socket that takes nothing can't
+    /// keep it writing without a pause.
     async fn write_until_error(conn: &mut Conn) -> io::Error {
         loop {
-            if let Err(error) = write_chunk(conn).await {
-                return error;
+            match write_chunk(conn).await {
+                Ok(0) => panic!("the socket took nothing"),
+                Ok(_) => {}
+                Err(error) => return error,
             }
         }
     }
@@ -1119,16 +1123,11 @@ mod tests {
 
         // Fill the socket until a write waits, then drop that write. The
         // wait keeps running inside the connection.
-        let chunk = [0; 64 * 1024];
-        loop {
-            let pending = std::future::poll_fn(|cx| {
-                Poll::Ready(Pin::new(&mut conn).poll_write(cx, &chunk).is_pending())
-            })
-            .await;
-            if pending {
-                break;
-            }
-        }
+        std::future::poll_fn(|cx| {
+            fill(&mut conn, cx);
+            Poll::Ready(())
+        })
+        .await;
 
         // Nothing polls the connection while the limit passes.
         tokio::time::sleep(2 * STALL).await;
@@ -1142,6 +1141,21 @@ mod tests {
 
         let write = write_chunk(&mut conn).await;
         assert_eq!(write.unwrap_err().kind(), io::ErrorKind::TimedOut);
+    }
+
+    /// Writes 64 KiB chunks to `conn`, polled with `cx`, until a write
+    /// waits. A failed or empty write fails the test, so a broken socket
+    /// can't keep it writing.
+    fn fill(conn: &mut Conn, cx: &mut Context<'_>) {
+        let chunk = [0; 64 * 1024];
+        loop {
+            match Pin::new(&mut *conn).poll_write(cx, &chunk) {
+                Poll::Pending => return,
+                Poll::Ready(Ok(0)) => panic!("the socket took nothing"),
+                Poll::Ready(Ok(_)) => {}
+                Poll::Ready(Err(error)) => panic!("the write failed: {error}"),
+            }
+        }
     }
 
     /// Counts its wakes.
@@ -1169,12 +1183,7 @@ mod tests {
         let url = format!("http://{}/", tcp_server().await);
         let mut conn = connect(&plain(), &url).await.unwrap();
         let info = conn.info();
-        let chunk = [0; 64 * 1024];
-        let mut quiet = Context::from_waker(Waker::noop());
-        while Pin::new(&mut conn)
-            .poll_write(&mut quiet, &chunk)
-            .is_ready()
-        {}
+        fill(&mut conn, &mut Context::from_waker(Waker::noop()));
         assert!(info.write_waiting());
 
         let wakes = Arc::new(Wakes::default());
@@ -1204,12 +1213,14 @@ mod tests {
 
         let chunk = [0; 64 * 1024];
         loop {
-            let pending = std::future::poll_fn(|cx| {
-                Poll::Ready(Pin::new(&mut conn).poll_write(cx, &chunk).is_pending())
-            })
-            .await;
-            if pending {
-                break;
+            let polled =
+                std::future::poll_fn(|cx| Poll::Ready(Pin::new(&mut conn).poll_write(cx, &chunk)))
+                    .await;
+            match polled {
+                Poll::Pending => break,
+                Poll::Ready(Ok(0)) => panic!("the socket took nothing"),
+                Poll::Ready(Ok(_)) => {}
+                Poll::Ready(Err(error)) => panic!("the write failed: {error}"),
             }
             assert!(!info.write_waiting(), "a write that went through");
         }
