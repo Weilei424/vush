@@ -36,8 +36,8 @@
 
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::task::{Context, Poll, Waker, ready};
 
 use bytes::Bytes;
@@ -122,12 +122,10 @@ pub(super) struct Link {
     draining: AtomicBool,
     /// Set once the server sent `GOAWAY`.
     goaway: AtomicBool,
-    /// Whether h2 has taken a request on the connection. A hop holds it while
-    /// it hands h2 its request (see [`Link::record_open`]). It is the one lock
-    /// the pool holds while calling into h2: it is taken with no other lock
-    /// held, only h2's own lock is taken under it, and nothing the task, the
-    /// gate or the pool's lock covers ever takes it.
-    opened: Mutex<bool>,
+    /// Set once h2 took a request on the connection.
+    opened: AtomicBool,
+    /// How many hops are handing h2 a request now (see [`Link::record_open`]).
+    opening: AtomicUsize,
 }
 
 impl Link {
@@ -147,28 +145,51 @@ impl Link {
 
     /// Whether the connection turned requests down because of a `GOAWAY`,
     /// after it had opened at least one stream (see `after_unsent`). It
-    /// waits for an open in progress.
-    pub(super) fn drained(&self) -> bool {
-        self.goaway.load(Ordering::SeqCst) && *self.opened()
+    /// first yields until no hop is handing h2 a request: h2 may have sent
+    /// one that its hop has yet to record. A hand-over never waits, so this
+    /// wait is short, and the hop's deadline bounds it. It must be called
+    /// only once the gate has closed, as both its callers in `try_h2` do:
+    /// then only hops already granted a slot can still be opening, and no
+    /// new open can start, so the wait ends.
+    pub(super) async fn drained(&self) -> bool {
+        while self.opening.load(Ordering::SeqCst) > 0 {
+            tokio::task::yield_now().await;
+        }
+        self.goaway.load(Ordering::SeqCst) && self.opened.load(Ordering::SeqCst)
     }
 
-    /// Runs `open`, which hands h2 a request, holding the record of whether
-    /// the connection has opened a stream, and records an open h2 took. h2
+    /// Runs `open`, which hands h2 a request, counted as an open in
+    /// progress, and records an open h2 took before it stops counting it. h2
     /// may send the request, and the server answer with `GOAWAY`, before
-    /// `open` returns, so a [`Link::drained`] made meanwhile waits to learn
-    /// the connection had opened a stream. An open h2 turns down records
+    /// `open` returns, so [`Link::drained`] waits for it. Opens take no lock
+    /// and never wait for each other, so a hop hands h2 its request in the
+    /// poll that checked its deadline. An open h2 turns down records
     /// nothing, so a server that answers every new connection with `GOAWAY`
     /// still fails a hop on its fresh connection.
     fn record_open<T, E>(&self, open: impl FnOnce() -> Result<T, E>) -> Result<T, E> {
-        let mut opened = self.opened();
+        let _counted = Opening::new(&self.opening);
         let result = open();
-        *opened |= result.is_ok();
+        if result.is_ok() {
+            self.opened.store(true, Ordering::SeqCst);
+        }
         result
     }
+}
 
-    /// The record of whether the connection has opened a stream.
-    fn opened(&self) -> MutexGuard<'_, bool> {
-        self.opened.lock().unwrap_or_else(PoisonError::into_inner)
+/// An open in progress, counted in its link's `opening` until it drops, even
+/// by a panic in h2.
+struct Opening<'a>(&'a AtomicUsize);
+
+impl<'a> Opening<'a> {
+    fn new(count: &'a AtomicUsize) -> Self {
+        count.fetch_add(1, Ordering::SeqCst);
+        Self(count)
+    }
+}
+
+impl Drop for Opening<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -257,7 +278,8 @@ where
         gate: Gate::new(connection.max_concurrent_send_streams()),
         draining: AtomicBool::new(false),
         goaway: AtomicBool::new(false),
-        opened: Mutex::new(false),
+        opened: AtomicBool::new(false),
+        opening: AtomicUsize::new(0),
     });
     let (alive, handles_gone) = handoff();
     tokio::spawn(Task {
@@ -596,57 +618,84 @@ mod tests {
             gate: Gate::new(0),
             draining: AtomicBool::new(false),
             goaway: AtomicBool::new(false),
-            opened: Mutex::new(false),
+            opened: AtomicBool::new(false),
+            opening: AtomicUsize::new(0),
         })
+    }
+
+    /// Starts an open on `link`, on a thread of its own, that h2 takes, and
+    /// holds it inside `open` until the giver is dropped. Gives the giver
+    /// and the thread, once the open is inside.
+    fn open_in_progress(
+        link: &Arc<Link>,
+    ) -> (
+        std::sync::mpsc::Sender<()>,
+        std::thread::JoinHandle<Result<(), ()>>,
+    ) {
+        let (inside, entered) = std::sync::mpsc::channel();
+        let (go, released) = std::sync::mpsc::channel::<()>();
+        let link = link.clone();
+        let opener = std::thread::spawn(move || {
+            link.record_open(|| {
+                inside.send(()).unwrap();
+                // Ends when the test drops `go`.
+                let _ = released.recv();
+                Ok(())
+            })
+        });
+        entered.recv().unwrap();
+        (go, opener)
     }
 
     /// Codex's case. A hop's open has handed h2 its request, which h2 may
     /// already have sent, when the connection's task reads the server's
     /// `GOAWAY` and retires the connection. A hop sent on from the gate then
-    /// asks whether the connection had opened a stream. The open holds the
-    /// record until it ends, so the check waits for it, and learns the
+    /// asks whether the connection had opened a stream. The check waits
+    /// while the open is in progress, and once it ends learns the
     /// connection had, so the hop moves rather than failing.
-    #[test]
-    fn a_drained_check_waits_for_an_open_in_progress() {
+    #[tokio::test]
+    async fn a_drained_check_waits_for_an_open_in_progress() {
         let link = link();
-        let (inside, entered) = std::sync::mpsc::channel();
-        let (go, released) = std::sync::mpsc::channel::<()>();
-        let opener = {
-            let link = link.clone();
-            std::thread::spawn(move || {
-                link.record_open(|| {
-                    inside.send(()).unwrap();
-                    released.recv().unwrap();
-                    Ok::<(), ()>(())
-                })
-            })
-        };
-        entered.recv().unwrap();
+        let (go, opener) = open_in_progress(&link);
         // The task retires the connection meanwhile.
         link.drain(true);
-        assert!(
-            link.opened.try_lock().is_err(),
-            "a check now waits for the open"
-        );
-        // The checker may run only once the open has ended, so the check
-        // above is what shows a check waits: this one shows what it sees.
-        let checker = {
-            let link = link.clone();
-            std::thread::spawn(move || link.drained())
-        };
-        go.send(()).unwrap();
+        let mut check = std::pin::pin!(link.drained());
+        let polled = std::future::poll_fn(|cx| Poll::Ready(check.as_mut().poll(cx))).await;
+        assert!(polled.is_pending(), "the check waits for the open");
+        drop(go);
         opener.join().unwrap().unwrap();
-        assert!(checker.join().unwrap(), "the check saw the open");
+        assert!(check.await, "the check saw the open");
+    }
+
+    /// Codex's case. Opens never wait for each other: a second open on a
+    /// connection ends while the first is still in progress, so a hop hands
+    /// h2 its request in the poll that checked its deadline, whatever
+    /// another hop's open is doing.
+    #[test]
+    fn an_open_never_waits_for_another() {
+        let link = link();
+        let (go, opener) = open_in_progress(&link);
+        let (done, second) = std::sync::mpsc::channel();
+        let other = link.clone();
+        std::thread::spawn(move || done.send(other.record_open(|| Ok::<(), ()>(()))).unwrap());
+        // A guard against a hang, not a timing: the second open waits on
+        // nothing.
+        let second = second
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the second open ended while the first was in progress");
+        assert_eq!(second, Ok(()));
+        drop(go);
+        opener.join().unwrap().unwrap();
     }
 
     /// An open h2 turns down, as it does once the server's `GOAWAY` came,
     /// records nothing, so the connection never counts as having opened a
     /// stream, and a hop for which it is fresh fails rather than moving.
-    #[test]
-    fn an_open_h2_turns_down_records_nothing() {
+    #[tokio::test]
+    async fn an_open_h2_turns_down_records_nothing() {
         let link = link();
         link.drain(true);
         assert_eq!(link.record_open(|| Err::<(), ()>(())), Err(()));
-        assert!(!link.drained());
+        assert!(!link.drained().await);
     }
 }
