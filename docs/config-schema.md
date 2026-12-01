@@ -143,7 +143,7 @@ Each user, and each hook run, has its own cookie jar. A jar is never shared, and
 What is stored:
 
 - A `Set-Cookie` header is read when the response head arrives. That includes a `3xx` the attempt follows, and a response whose body then fails. The response keeps its `Set-Cookie` headers.
-- A cookie is stored for the host in the request's URL. Without `Domain`, only that host gets it back. With `Domain`, the domain and every host under it do, so `Domain=vush.test` from `a.vush.test` also reaches `vush.test` and `b.vush.test`. `Domain` must match the host, a `Domain` with a trailing `.` or one that isn't ASCII makes the cookie ignored, and a one-label domain such as `com` is refused unless it is the host itself. There is no public-suffix list.
+- A cookie is stored for the host in the request's URL. Without `Domain`, only that host gets it back. With `Domain`, the domain and every host under it do, so `Domain=vush.test` from `a.vush.test` also reaches `vush.test` and `b.vush.test`. `Domain` must match the host, a `Domain` with a trailing `.` (`Domain=.` too) or one that isn't ASCII makes the cookie ignored, an empty `Domain=` counts as no `Domain`, and a one-label domain such as `com` is refused unless it is the host itself. There is no public-suffix list.
 - For an IP host, `Domain` must equal the host, and the cookie is for that host only. For an IPv6 host, `Domain` must be written with brackets, as in `Domain=[::1]`. A domain cookie is never sent to an IP host.
 - A cookie without `Path` gets the default path: the request path up to its last `/`, without that `/`, and `/` when the request path has only one `/`.
 - `Secure` cookies are stored and sent only over `https`. A `Secure` cookie set over `http` is ignored. A cookie without `Secure` set over `http` can replace or delete a `Secure` one with the same name, domain and path.
@@ -414,6 +414,7 @@ This section says what a request becomes on the wire. It holds for every step.
 
 - A URL is parsed the way browsers parse it. The scheme and host are lowercased, a space in the path becomes `%20`, and a non-ASCII host becomes punycode.
 - The scheme must be `http` or `https`, the host can't be empty, and the URL can't hold a user name or password.
+- A URL is at most 65,534 bytes as sent, with its query. A longer one fails as `invalid_request`, and nothing is sent.
 - A fragment (`#...`) is removed, because it is never sent.
 - A `base_url` can't hold a query or a fragment.
 - A `path` is joined to `base_url` by removing any trailing `/` from the base, any leading `/` from the path, and putting one `/` between them. An empty `path` gives the base itself, and a `path` can carry its own `?query`.
@@ -448,7 +449,7 @@ On a followed redirect, the next request's method and body depend on the status:
 | `301`, `302` | `POST` becomes `GET`, any other method is kept | dropped for `POST`, kept otherwise |
 | `307`, `308` | kept | kept |
 
-When the body is dropped, the `Content-Type` header is dropped too. The `Location` is resolved against the URL that was sent, and it must follow the URL rules above. Two `Location` headers, one that can't be parsed, or one that fails those rules fails the attempt with `invalid_redirect`. The next request keeps the original headers, except those dropped for another origin (see `redirects` in [`http`](#http)).
+When the body is dropped, the `Content-Type` header is dropped too. The `Location` is resolved against the URL that was sent, and it must follow the URL rules above. Two `Location` headers, one that can't be parsed, or one that fails those rules, its length included, fails the attempt with `invalid_redirect`, and the next request isn't sent. The next request keeps the original headers, except those dropped for another origin (see `redirects` in [`http`](#http)).
 
 ### Values from variables
 
@@ -502,7 +503,7 @@ A test file holds one YAML or JSON document. These rules apply however the file 
 | Values | At most 250,000, counting copies made by YAML anchors and aliases |
 | Text | At most 64 MiB of keys and strings, counting copies made by YAML anchors and aliases |
 
-The request rules above (header names and values, the URL scheme, credentials in a URL, a query in `base_url`, and `CONNECT`) and the number of header names a request sets (at most 256, counted ignoring case; every name in a file is literal, so this check is complete) are checked here only where the text is literal. They are checked again when the request is sent, for values that come from variables.
+The request rules above (header names and values, the URL scheme, credentials in a URL, a query in `base_url`, and `CONNECT`) and the number of header names a request sets (at most 256, counted ignoring case; every name in a file is literal, so this check is complete) are checked here only where the text is literal. An empty `url` or `base_url` is literal, so it fails here. They are checked again when the request is sent, for values that come from variables.
 
 Most errors give a key path, a line and a column. Syntax errors give a line and a column, and errors about the whole file, such as its size, give neither. Some rules are checked only after the file has no other errors, so fixing one round of errors can reveal more. An error never quotes a value from the file, so a token in a test file can't reach a log through an error message. Key names can appear, escaped and cut to 64 characters, so don't put secrets in key names.
 
