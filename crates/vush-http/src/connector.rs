@@ -521,9 +521,19 @@ impl Write for Conn {
             Stream::Tls(io) => Pin::new(&mut **io).poll_flush(cx),
         };
         let polled = this.limited(cx, polled);
-        // hyper has written everything it held.
-        if matches!(polled, Poll::Ready(Ok(()))) {
-            this.info.waiting.store(false, Ordering::Release);
+        // hyper has written everything it held. A flush that ends a wait
+        // wakes the connection's task once more: hyper asks for its next
+        // request, and so tells its sender it is ready, only from a later
+        // poll. After a server answered early, that flush can be the last
+        // thing on the connection, with nothing else to wake the task, and
+        // the connection would never go back to its pool. hyper flushes
+        // only once its queue is empty, and a request body is one frame
+        // (see `CountingBody`), so this flush ends the request's write. A
+        // body sent in several frames would need this, and `Lease`'s
+        // check of `write_waiting`, looked at again.
+        if matches!(polled, Poll::Ready(Ok(()))) && this.info.waiting.swap(false, Ordering::AcqRel)
+        {
+            cx.waker().wake_by_ref();
         }
         polled
     }
@@ -1132,6 +1142,56 @@ mod tests {
 
         let write = write_chunk(&mut conn).await;
         assert_eq!(write.unwrap_err().kind(), io::ErrorKind::TimedOut);
+    }
+
+    /// Counts its wakes.
+    #[derive(Default)]
+    struct Wakes(AtomicUsize);
+
+    impl std::task::Wake for Wakes {
+        fn wake(self: Arc<Self>) {
+            self.wake_by_ref();
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    /// A flush that ends a write that waited wakes its task once, since
+    /// hyper may not poll the connection again by itself (see
+    /// `Conn::poll_flush`). A later flush, with no write waiting, wakes
+    /// nothing. The writes poll with a waker that does nothing, so only the
+    /// flushes can wake the counted one: a socket's flush registers none.
+    #[tokio::test]
+    async fn a_flush_that_ends_a_waiting_write_wakes_its_task_once() {
+        // Its server never reads, and the limit is far off.
+        let url = format!("http://{}/", tcp_server().await);
+        let mut conn = connect(&plain(), &url).await.unwrap();
+        let info = conn.info();
+        let chunk = [0; 64 * 1024];
+        let mut quiet = Context::from_waker(Waker::noop());
+        while Pin::new(&mut conn)
+            .poll_write(&mut quiet, &chunk)
+            .is_ready()
+        {}
+        assert!(info.write_waiting());
+
+        let wakes = Arc::new(Wakes::default());
+        let waker = Waker::from(wakes.clone());
+        let mut counted = Context::from_waker(&waker);
+        let flushed = Pin::new(&mut conn).poll_flush(&mut counted);
+        assert!(matches!(flushed, Poll::Ready(Ok(()))));
+        assert!(!info.write_waiting());
+        assert_eq!(wakes.0.load(Ordering::SeqCst), 1, "the flush woke its task");
+
+        let flushed = Pin::new(&mut conn).poll_flush(&mut counted);
+        assert!(matches!(flushed, Poll::Ready(Ok(()))));
+        assert_eq!(
+            wakes.0.load(Ordering::SeqCst),
+            1,
+            "a later flush wakes nothing"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
