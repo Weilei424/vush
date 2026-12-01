@@ -11,7 +11,11 @@ use hyper::body::{Body, Frame, SizeHint};
 
 /// An encoded request body in one frame. When hyper pulls the frame, its
 /// length is added to `sent`, so a hop that fails before the body went out
-/// reports 0.
+/// reports 0. The connector's flush wakes a connection's task when a
+/// waiting write ends, and an HTTP/1.1 connection goes back to its pool
+/// once that write ends, both on the grounds that one frame is the whole
+/// body: a body in several frames would need them looked at again (see
+/// `Conn::poll_flush`).
 pub(crate) struct CountingBody {
     data: Option<Bytes>,
     sent: Arc<AtomicU64>,
