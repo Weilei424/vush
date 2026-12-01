@@ -321,6 +321,18 @@ mod tests {
     }
 
     #[test]
+    fn a_domain_of_only_dots_is_never_stored() {
+        let mut j = jar(64);
+        put(&mut j, "http://a.vush.test/", "a=1; Domain=.");
+        put(&mut j, "http://a.vush.test/", "b=1; Domain=..");
+        assert_eq!(sent(&mut j, "http://a.vush.test/"), "");
+        assert!(j.cookies.is_empty());
+        put(&mut j, "http://a.vush.test/", "c=1; Domain=");
+        assert_eq!(sent(&mut j, "http://a.vush.test/"), "c=1");
+        assert_eq!(sent(&mut j, "http://b.vush.test/"), "");
+    }
+
+    #[test]
     fn one_label_domains() {
         let mut j = jar(64);
         put(&mut j, "http://a.test/", "a=1; Domain=test");
