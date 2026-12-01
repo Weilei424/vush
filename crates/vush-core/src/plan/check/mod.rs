@@ -1778,6 +1778,20 @@ mod tests {
         }
     }
 
+    /// An empty template has no parts at all, and is still a literal.
+    #[test]
+    fn empty_urls_are_not_http_or_https() {
+        assert!(tpl("").parts().is_empty());
+        assert_eq!(
+            errors(&with_url("")),
+            [at(&format!("{REQ}.url"), PlanErrorKind::UnsupportedScheme)]
+        );
+        assert_eq!(
+            errors(&with_base_url("")),
+            [at("base_url", PlanErrorKind::UnsupportedScheme)]
+        );
+    }
+
     #[test]
     fn urls_cannot_carry_credentials() {
         for bad in ["https://u:p@h/x", "https://u@h"] {
