@@ -5,17 +5,18 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use vush_core::plan::{HttpSettings, HttpVersion, MAX_REQUEST_HEADERS, ResourceLimits};
+use vush_core::plan::{HttpSettings, HttpVersion, JsonNumber, MAX_REQUEST_HEADERS, ResourceLimits};
 use vush_core::protocol::http::{HttpBody, HttpRequest};
-use vush_core::protocol::{Failure, FailureKind, FailureStage};
+use vush_core::protocol::{Failure, FailureKind, FailureStage, JsonValue};
 use vush_http::Executor;
 
 use crate::common::{
     CountingListener, HEAD_BUFFER_BYTES, LOCALHOST, MIB, NO_DIR, TestCa, close_after_head, echo,
     executor, failure, garbage_status, get, h2_reset_after_one_frame, head_of_1_mb, head_of_len,
     head_of_the_buffer, hold, http10_to_close, hundred_and_one_headers, hundred_headers, limited,
-    malformed_chunk, pairs, poll_once, refused_port, reply, send, send_within, silent_after_head,
-    spawn_auto, spawn_raw, spawn_tls, stalled_body, trusting, two_mib_promised_then_stall,
+    malformed_chunk, method, pairs, poll_once, refused_port, reply, send, send_within,
+    silent_after_head, spawn_auto, spawn_raw, spawn_tls, stalled_body, trusting,
+    two_mib_promised_then_stall,
 };
 
 #[tokio::test(flavor = "multi_thread")]
@@ -303,6 +304,36 @@ async fn invalid_requests_send_nothing() {
             failure(&hop),
             (FailureKind::InvalidRequest, FailureStage::Prepare),
             "{request:?}"
+        );
+        assert_eq!(hop.sizes.sent, 0);
+        assert_eq!(hop.connection, None);
+    }
+    assert_eq!(listener.accepted().await, 0);
+}
+
+/// JSON has no NaN or infinity, so a body holding one fails before any
+/// connection, wherever in the body it sits.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_json_body_with_a_non_finite_number_sends_nothing() {
+    let listener = CountingListener::bind().await;
+    let executor = executor(HttpVersion::Auto);
+    for n in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let mut request = get(format!("http://{}/", listener.addr));
+        request.method = method("POST");
+        request.body = Some(HttpBody::Json(JsonValue::Object(vec![(
+            "n".to_owned(),
+            JsonValue::Array(vec![JsonValue::Number(JsonNumber::Float(n))]),
+        )])));
+        let hop = send(&executor, &request).await;
+        assert_eq!(
+            failure(&hop),
+            (FailureKind::InvalidRequest, FailureStage::Prepare),
+            "{n}"
+        );
+        let message = hop.outcome.as_ref().err().map(|failure| failure.message);
+        assert_eq!(
+            message,
+            Some("the JSON body holds a number that isn't finite")
         );
         assert_eq!(hop.sizes.sent, 0);
         assert_eq!(hop.connection, None);
