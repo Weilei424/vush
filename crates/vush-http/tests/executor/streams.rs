@@ -184,11 +184,14 @@ async fn a_dropped_waiting_hop_never_reaches_the_server() {
 
 /// Two hops are polled before any connection exists. The connection both go
 /// on takes no stream until the server's first `SETTINGS`, which allow one.
-/// The first hop, which asked first, takes it, and the second runs out of
-/// time in `connect` without sending its request. Its callers run on one
-/// thread, so no connect runs, and ends, between the two polls: under
-/// `http2` the server accepts one connection, and under `auto` two, one for
-/// each hop's connect.
+/// The first hop, which asked first, takes it, and its request reaches the
+/// server while the second still waits, so the second runs out of time at
+/// the connection's gate, behind it, in `connect`, without sending its
+/// request. Its 2 s deadline leaves the connection time to come up first,
+/// and the test fails if it doesn't. Its callers run on one thread, so no
+/// connect runs, and ends, between the two polls: under `http2` the server
+/// accepts one connection, and under `auto` two, one for each hop's
+/// connect.
 async fn two_hops_at_once_send_one_request(version: HttpVersion) {
     assert_eq!(
         tokio::runtime::Handle::current().runtime_flavor(),
@@ -208,17 +211,21 @@ async fn two_hops_at_once_send_one_request(version: HttpVersion) {
     let mut b = owned(
         &executor,
         get(format!("https://{addr}/expired")),
-        Duration::from_millis(300),
+        Duration::from_secs(2),
     );
     assert!(poll_once(&mut a).await.is_pending());
     assert!(poll_once(&mut b).await.is_pending());
     let a = tokio::spawn(a);
+    tokio::select! {
+        biased;
+        b = &mut b => panic!("{version:?}: b ended first: {:?}", failure(&b)),
+        path = server.arrival() => assert_eq!(path, "/hold-first", "{version:?}"),
+    }
     let b = b.await;
     assert_eq!(failure(&b), (FailureKind::Timeout, FailureStage::Connect));
     assert_eq!(b.connection, None);
     assert!(b.timing.setup.is_none());
 
-    assert_eq!(server.arrival().await, "/hold-first");
     server.release("/hold-first");
     let a = a.await.unwrap();
     response(&a);
