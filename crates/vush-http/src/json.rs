@@ -3,18 +3,26 @@
 use vush_core::plan::JsonNumber;
 use vush_core::protocol::JsonValue;
 
+/// A `Float` that is NaN or an infinity, which JSON has no way to write.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct NonFinite;
+
 /// Appends `value` to `out` as compact JSON.
 ///
 /// Members keep their order. Strings escape `"`, `\` and every character
 /// below U+0020, and write everything else as UTF-8. `Int` and `UInt` are
 /// written exactly, and `Float` uses Rust's shortest round-trip `Display`.
-pub(crate) fn encode(value: &JsonValue, out: &mut Vec<u8>) {
+///
+/// A `Float` that is NaN or an infinity, at any depth, fails with
+/// [`NonFinite`], and `out` is left part written.
+pub(crate) fn encode(value: &JsonValue, out: &mut Vec<u8>) -> Result<(), NonFinite> {
     match value {
         JsonValue::Null => out.extend_from_slice(b"null"),
         JsonValue::Bool(true) => out.extend_from_slice(b"true"),
         JsonValue::Bool(false) => out.extend_from_slice(b"false"),
         JsonValue::Number(JsonNumber::Int(n)) => out.extend_from_slice(n.to_string().as_bytes()),
         JsonValue::Number(JsonNumber::UInt(n)) => out.extend_from_slice(n.to_string().as_bytes()),
+        JsonValue::Number(JsonNumber::Float(n)) if !n.is_finite() => return Err(NonFinite),
         JsonValue::Number(JsonNumber::Float(n)) => out.extend_from_slice(n.to_string().as_bytes()),
         JsonValue::String(text) => string(text, out),
         JsonValue::Array(items) => {
@@ -23,7 +31,7 @@ pub(crate) fn encode(value: &JsonValue, out: &mut Vec<u8>) {
                 if i > 0 {
                     out.push(b',');
                 }
-                encode(item, out);
+                encode(item, out)?;
             }
             out.push(b']');
         }
@@ -35,11 +43,12 @@ pub(crate) fn encode(value: &JsonValue, out: &mut Vec<u8>) {
                 }
                 string(key, out);
                 out.push(b':');
-                encode(item, out);
+                encode(item, out)?;
             }
             out.push(b'}');
         }
     }
+    Ok(())
 }
 
 fn string(text: &str, out: &mut Vec<u8>) {
@@ -83,10 +92,36 @@ mod tests {
             ),
         ]);
         let mut out = Vec::new();
-        encode(&value, &mut out);
+        encode(&value, &mut out).unwrap();
         assert_eq!(
             String::from_utf8(out).unwrap(),
             r#"{"s":"\"\\/\b\f\n\r\t\u0001\u001fé","i":-9223372036854775808,"u":18446744073709551615,"f":1.5,"z":-0,"a":[null,true,{}]}"#
         );
+    }
+
+    #[test]
+    fn non_finite_numbers_fail_at_any_depth() {
+        let float = |n: f64| JsonValue::Number(JsonNumber::Float(n));
+        for n in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let nested = [
+                float(n),
+                JsonValue::Array(vec![JsonValue::Null, float(n)]),
+                JsonValue::Object(vec![("a".into(), float(1.0)), ("b".into(), float(n))]),
+                JsonValue::Object(vec![(
+                    "a".into(),
+                    JsonValue::Array(vec![JsonValue::Object(vec![("b".into(), float(n))])]),
+                )]),
+            ];
+            for value in nested {
+                assert_eq!(
+                    encode(&value, &mut Vec::new()),
+                    Err(NonFinite),
+                    "{n} {value:?}"
+                );
+            }
+        }
+        let mut out = Vec::new();
+        encode(&float(f64::MAX), &mut out).unwrap();
+        assert_eq!(out, f64::MAX.to_string().as_bytes());
     }
 }
