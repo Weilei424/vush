@@ -148,7 +148,7 @@ pub(crate) fn prepare(request: &HttpRequest) -> Result<Prepared, Failure> {
         None => (Vec::new(), None),
         Some(HttpBody::Json(value)) => {
             let mut out = Vec::new();
-            crate::json::encode(value, &mut out);
+            crate::json::encode(value, &mut out).map_err(|_| invalid(text::JSON_NOT_FINITE))?;
             (out, Some("application/json"))
         }
         Some(HttpBody::Text(text)) => (text.as_bytes().to_vec(), Some("text/plain; charset=utf-8")),
@@ -691,7 +691,7 @@ mod tests {
             JsonValue::Number(JsonNumber::UInt(u64::MAX)),
         )]);
         let mut want = Vec::new();
-        crate::json::encode(&value, &mut want);
+        crate::json::encode(&value, &mut want).unwrap();
         let mut r = absolute("https://h/");
         r.body = Some(HttpBody::Json(value));
         assert_eq!(prepare(&r).unwrap().body.as_ref(), want.as_slice());
@@ -699,5 +699,20 @@ mod tests {
         r.body = Some(HttpBody::Text("héllo".into()));
         assert_eq!(prepare(&r).unwrap().body.as_ref(), "héllo".as_bytes());
         assert!(prepare(&absolute("https://h/")).unwrap().body.is_empty());
+    }
+
+    #[test]
+    fn a_json_body_with_a_non_finite_number_is_invalid() {
+        for n in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut r = absolute("https://h/");
+            r.body = Some(HttpBody::Json(JsonValue::Array(vec![JsonValue::Object(
+                vec![("k".into(), JsonValue::Number(JsonNumber::Float(n)))],
+            )])));
+            assert_eq!(
+                prepare(&r).err().unwrap(),
+                invalid("the JSON body holds a number that isn't finite"),
+                "{n}"
+            );
+        }
     }
 }
