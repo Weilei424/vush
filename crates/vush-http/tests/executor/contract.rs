@@ -523,7 +523,11 @@ async fn dropping_an_http2_hop_resets_only_its_stream() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
+/// A hop that waits on the `http2` connect another hop started, and is
+/// dropped, leaves the connect alone: the first hop gets its connection and
+/// its setup, and a later hop reuses it. The test runs on one thread, so the
+/// second hop is waiting on the connect before it can run.
+#[tokio::test]
 async fn dropping_a_waiting_http2_hop_leaves_the_shared_connect_alone() {
     let ca = TestCa::generate();
     let addr = spawn_tls(echo, &[b"h2"], Some(1), ca.leaf_for_ip(LOCALHOST)).await;
