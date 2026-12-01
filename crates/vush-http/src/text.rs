@@ -16,6 +16,7 @@ pub(crate) const HEADER_NAME_INVALID: &str = "a header name is invalid";
 pub(crate) const HEADER_FORBIDDEN: &str = "this header can't be set by a request";
 pub(crate) const HEADER_VALUE_CONTROL: &str = "a header value holds a control character";
 pub(crate) const TOO_MANY_HEADERS: &str = "the request has too many headers";
+pub(crate) const JSON_NOT_FINITE: &str = "the JSON body holds a number that isn't finite";
 pub(crate) const FOREIGN_SESSION: &str = "the session belongs to another executor";
 
 // `invalid_redirect`, from `follow`.
@@ -56,6 +57,7 @@ pub(crate) const ALL: &[&str] = &[
     HEADER_FORBIDDEN,
     HEADER_VALUE_CONTROL,
     TOO_MANY_HEADERS,
+    JSON_NOT_FINITE,
     FOREIGN_SESSION,
     REDIRECT_MANY_LOCATIONS,
     REDIRECT_UNPARSABLE,
@@ -92,6 +94,6 @@ mod tests {
             assert!(seen.insert(*text), "duplicate: {text}");
         }
         // Update the count when a text is added to or removed from `ALL`.
-        assert_eq!(ALL.len(), 28);
+        assert_eq!(ALL.len(), 29);
     }
 }
