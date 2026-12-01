@@ -1631,4 +1631,135 @@ mod tests {
             assert!(fresh, "waits {waits}: the hop started it");
         }
     }
+
+    /// What [`spawn_early_answerer`]'s server read and served.
+    struct EarlyAnswerer {
+        addr: SocketAddr,
+        /// Lets the server read the rest of the first request's body.
+        resume: Giver<()>,
+        /// The first request's body bytes the server read, once it read
+        /// them all.
+        read: crate::client::handoff::Taker<u64>,
+    }
+
+    /// Serves one plaintext HTTP/1.1 connection. It reads the first
+    /// request's head and answers `200` with an empty body at once, before
+    /// reading the body, then reads nothing more until `resume`. Then it
+    /// reads the rest of the declared body, and serves each later request
+    /// on the connection the same way, reading its body first. Its receive
+    /// buffer is small, so a large upload stalls while it doesn't read.
+    async fn spawn_early_answerer() -> EarlyAnswerer {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.set_recv_buffer_size(64 * 1024).unwrap();
+        socket.bind((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
+        let listener = socket.listen(16).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (resume, resumed) = handoff::<()>();
+        let (read_tx, read) = handoff::<u64>();
+        tokio::spawn(async move {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            const ANSWER: &[u8] = b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n";
+            let mut buf = vec![0; 64 * 1024];
+            let mut seen = Vec::new();
+            // Taken by the first request.
+            let (mut resumed, mut read_tx) = (Some(resumed), Some(read_tx));
+            loop {
+                // The head, and any body bytes after it.
+                let end = loop {
+                    if let Some(end) = seen.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break end + 4;
+                    }
+                    match stream.read(&mut buf).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(got) => seen.extend_from_slice(&buf[..got]),
+                    }
+                };
+                let head = String::from_utf8_lossy(&seen[..end]).to_lowercase();
+                let declared: u64 = head
+                    .lines()
+                    .find_map(|line| line.strip_prefix("content-length:"))
+                    .map_or(0, |value| value.trim().parse().unwrap());
+                let mut body = (seen.len() - end) as u64;
+                seen.clear();
+                if let Some(resumed) = resumed.take()
+                    && (stream.write_all(ANSWER).await.is_err() || resumed.await.is_none())
+                {
+                    return;
+                }
+                while body < declared {
+                    match stream.read(&mut buf).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(got) => body += got as u64,
+                    }
+                }
+                if let Some(read_tx) = read_tx.take() {
+                    if read_tx.give(body).is_err() {
+                        return;
+                    }
+                    continue;
+                }
+                if stream.write_all(ANSWER).await.is_err() {
+                    return;
+                }
+            }
+        });
+        EarlyAnswerer { addr, resume, read }
+    }
+
+    /// Codex's case. A server answers a 32 MiB upload at once, before it
+    /// reads the body, so the hop ends while its connection is still
+    /// writing, and the connection goes back to the pool only once hyper is
+    /// ready. The server then reads the whole body. hyper finishes the
+    /// write in a flush that nothing polls it again after, so the connection
+    /// would not go back until something woke its task. The next hop, whose
+    /// own connect never ends, takes it once the write is done.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_connection_goes_back_once_an_early_answered_upload_ends() {
+        let server = spawn_early_answerer().await;
+        let (connector, go, _) = held(HttpVersion::Http1, server.addr, None);
+        assert!(go.give(()).is_ok(), "the first lookup waits");
+        let pool = new_pool(connector, HttpVersion::Http1);
+
+        const UPLOAD: usize = 32 << 20;
+        let marker = Arc::new(StageMarker::new());
+        marker.set(FailureStage::Connect);
+        let sent = Arc::default();
+        let mut handed = None;
+        let request = Request::post(HELD)
+            .body(Bytes::from(vec![0; UPLOAD]))
+            .unwrap();
+        let hop = Hop {
+            marker: &marker,
+            sent: &sent,
+            handed: &mut handed,
+            deadline: None,
+        };
+        let response = pool.send(request, hop).await.expect("the early answer");
+        let mut body = response.into_body();
+        while let Some(frame) = http_body_util::BodyExt::frame(&mut body).await {
+            frame.expect("the body arrives whole");
+        }
+        let first = handed.expect("the request was handed to a connection");
+        assert!(
+            first.info.write_waiting(),
+            "the upload still waits when the answer ends"
+        );
+
+        assert!(server.resume.give(()).is_ok(), "the server waits");
+        let read = tokio::time::timeout(Duration::from_secs(10), server.read)
+            .await
+            .expect("the server read the whole upload");
+        assert_eq!(read, Some(UPLOAD as u64));
+
+        let (outcome, next) =
+            tokio::time::timeout(Duration::from_secs(5), try_hop(&pool, HELD, None))
+                .await
+                .expect("the next hop got the connection back");
+        assert_eq!(outcome, Ok(()));
+        assert_eq!(next.expect("handed").info.id, first.info.id);
+    }
 }
