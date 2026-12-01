@@ -362,6 +362,7 @@
     - The two-hop `GOAWAY` test opens the server's TLS gate only once the hops' first connections have arrived, two under `auto` and one under `http2`. So a late first connect can't let a hop's replacement take its place, which made the test pass on `b755f1c`.
     - It runs on one thread, so a connect hands its connection to the waiting hops before h2's task for that connection can read the `GOAWAY`.
     - The let-go test's resolver claims a lookup's gate before it counts the lookup, so a lookup the test sees counted has its own gate.
+  - [x] Fix from Codex's twelfth P2.7 review (2026-11-30, on `a164393`), to a test only: CI failed on Linux x86-64 in `the_hop_on_the_first_stream_takes_the_setup`, which assumed its twelve hops all stay pending on their first poll. Under `http2` with prior knowledge a connect ends without the server, and the server sent its `SETTINGS` and answered at once, so a later hop could take a stream, and get its answer, in its first poll. The server now starts its handshake, and so sends its `SETTINGS`, only once the test has polled and spawned all twelve. A sweep of every test that asserts a hop is pending after its first poll found five more that need two hops registered before any connect runs, which the multi-thread runtime doesn't promise. One of them failed once in 300 runs. Those five now run on one thread.
   - [ ] CI green on all four runners after the user pushes, and Phase 2 marked complete (plan Task 7).
 
 ## Phase 3 Execution Checklist — Scenario interpreter
