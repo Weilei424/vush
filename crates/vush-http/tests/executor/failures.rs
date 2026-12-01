@@ -108,8 +108,9 @@ async fn a_hop_waiting_for_a_shared_http2_connect_times_out_in_connect() {
 ///
 /// The hops are ordered by hand: the first holds the shared connect, and each
 /// of the others is registered as a waiter before anything runs on, so each
-/// started before the failure.
-#[tokio::test(flavor = "multi_thread")]
+/// started before the failure. The test runs on one thread, so the connect
+/// can't run between the polls.
+#[tokio::test]
 async fn a_failed_shared_http2_connect_fails_every_waiter_as_tls() {
     let leaf = TestCa::generate().leaf_for_ip(LOCALHOST);
     let addr = spawn_tls(echo, &[b"h2"], None, leaf).await;
@@ -142,8 +143,9 @@ async fn a_failed_shared_http2_connect_fails_every_waiter_as_tls() {
 
 /// The connect that hops share under `http2` runs on a task of its own, so
 /// dropping the hop that started it leaves it running, and the hop waiting
-/// on it gets its connection.
-#[tokio::test(flavor = "multi_thread")]
+/// on it gets its connection. The test runs on one thread, so the second hop
+/// is waiting on the connect before it can run.
+#[tokio::test]
 async fn a_dropped_hops_shared_connect_still_serves_its_waiter() {
     let ca = TestCa::generate();
     let addr = spawn_tls(echo, &[b"h2"], None, ca.leaf_for_ip(LOCALHOST)).await;
