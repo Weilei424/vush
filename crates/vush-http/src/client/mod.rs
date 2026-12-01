@@ -343,7 +343,7 @@ impl Pool {
     ) -> Result<Option<Response<ResponseBody>>, Failure> {
         let Ok(slot) = take.await else {
             // The connection was retired while the hop waited.
-            return after_unsent(fresh, conn.link.drained().await).map_or(Ok(None), Err);
+            return conn.link.unsent(fresh).await.map_or(Ok(None), Err);
         };
         // In the same poll as the slot, with no `.await` in between, so the
         // hop can't end before h2 takes the request, or take it once its
@@ -358,7 +358,7 @@ impl Pool {
                 // Closed first, so the slot goes to no other hop.
                 self.retire(key, &conn.link, refused.goaway);
                 drop(slot);
-                return after_unsent(fresh, conn.link.drained().await).map_or(Ok(None), Err);
+                return conn.link.unsent(fresh).await.map_or(Ok(None), Err);
             }
         };
         // Only the hop whose request opened the connection's first stream
