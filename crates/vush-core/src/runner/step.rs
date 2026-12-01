@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use crate::plan::{MAX_REDIRECTS, MAX_RETRY_ATTEMPTS, RetryPolicy};
 use crate::protocol::http::{HttpExecutor, HttpRequest, HttpResponse};
-use crate::protocol::{FailureKind, Outcome, StepRecord};
+use crate::protocol::{AttemptRecord, FailureKind, Outcome, StepRecord};
 
 use super::attempt::run_attempt;
 
@@ -47,7 +47,8 @@ pub struct StepResult {
 /// - Each attempt starts again from the original request with the full
 ///   `timeout`, and uses the same session. Between attempts the step waits
 ///   `backoff` through `timer`, even when it is zero, and never after the
-///   last attempt.
+///   last attempt. The response of an attempt that is retried is dropped
+///   before the wait, so the step never holds two responses at once.
 /// - The caps hold for every policy, even one built by hand: the step makes
 ///   at most [`MAX_RETRY_ATTEMPTS`] attempts, each following at most
 ///   [`MAX_REDIRECTS`] redirects, so it records at most 210 hops. It takes at
@@ -71,34 +72,78 @@ pub async fn run_step<E: HttpExecutor, T: Timer>(
         }
         _ => (1, Duration::ZERO),
     };
-    let redirects = policy.redirects.min(MAX_REDIRECTS);
-
-    let mut made = 1;
-    let first = run_attempt(
+    let mut driver = Driver {
         executor,
         session,
-        request.clone(),
-        policy.timeout,
-        redirects,
-    )
-    .await;
-    let mut record = StepRecord::new(first.record);
-    let mut response = first.response;
-    while made < attempts && is_retryable(record.attempts().last().map(|a| a.outcome())) {
-        timer.sleep(backoff).await;
-        let next = run_attempt(
-            executor,
-            session,
-            request.clone(),
-            policy.timeout,
-            redirects,
+        request,
+        timeout: policy.timeout,
+        redirects: policy.redirects.min(MAX_REDIRECTS),
+    };
+    let (record, response) = repeat(attempts, backoff, timer, &mut driver).await;
+    StepResult { record, response }
+}
+
+/// Where a step's attempts come from: [`Driver`] for [`run_step`], and a fake
+/// whose responses can be watched as they drop for a test.
+trait Attempt {
+    /// The response an attempt can end with.
+    type Response;
+
+    /// Makes the next attempt, and gives its record and its response.
+    fn attempt(&mut self) -> impl Future<Output = (AttemptRecord, Option<Self::Response>)>;
+}
+
+/// The attempts [`run_step`] makes: each one a [`run_attempt`] of the
+/// original request.
+struct Driver<'a, E: HttpExecutor> {
+    executor: &'a E,
+    session: &'a mut E::Session,
+    request: HttpRequest,
+    timeout: Duration,
+    redirects: u32,
+}
+
+impl<E: HttpExecutor> Attempt for Driver<'_, E> {
+    type Response = HttpResponse;
+
+    async fn attempt(&mut self) -> (AttemptRecord, Option<HttpResponse>) {
+        let result = run_attempt(
+            self.executor,
+            self.session,
+            self.request.clone(),
+            self.timeout,
+            self.redirects,
         )
         .await;
-        record.push(next.record);
-        response = next.response;
+        (result.record, result.response)
+    }
+}
+
+/// The attempt loop of [`run_step`]: makes up to `attempts` attempts through
+/// `attempt`, and waits `backoff` through `timer` before each retry.
+///
+/// The response of an attempt that is retried is dropped before the wait
+/// starts, so a retrying step never holds two responses, each up to the
+/// response-size limit, at once. It is generic over the attempts so a test
+/// can see when a response drops.
+async fn repeat<A: Attempt, T: Timer>(
+    attempts: u32,
+    backoff: Duration,
+    timer: &T,
+    attempt: &mut A,
+) -> (StepRecord, Option<A::Response>) {
+    let (first, mut response) = attempt.attempt().await;
+    let mut record = StepRecord::new(first);
+    let mut made = 1;
+    while made < attempts && is_retryable(record.attempts().last().map(|a| a.outcome())) {
+        drop(response.take());
+        timer.sleep(backoff).await;
+        let (next, next_response) = attempt.attempt().await;
+        record.push(next);
+        response = next_response;
         made += 1;
     }
-    StepResult { record, response }
+    (record, response)
 }
 
 fn is_retryable(outcome: Option<Outcome>) -> bool {
@@ -111,5 +156,106 @@ fn is_retryable(outcome: Option<Outcome>) -> bool {
                 | FailureKind::TooManyRedirects
         ),
         None => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::pin::pin;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::task::{Context, Poll, Waker};
+
+    use super::*;
+    use crate::protocol::{BodySizes, HopRecord, HopTiming};
+
+    /// Polls a future once. The fakes never wait, so one poll finishes it.
+    fn block_on<F: Future>(future: F) -> F::Output {
+        let mut future = pin!(future);
+        let mut context = Context::from_waker(Waker::noop());
+        match future.as_mut().poll(&mut context) {
+            Poll::Ready(output) => output,
+            Poll::Pending => panic!("the fakes never wait"),
+        }
+    }
+
+    /// A response that counts itself in `live` until it drops.
+    struct Counted {
+        live: Arc<AtomicUsize>,
+        attempt: usize,
+    }
+
+    impl Drop for Counted {
+        fn drop(&mut self) {
+            self.live.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    /// Every attempt ends with a `503` response, which is retried.
+    struct Busy {
+        live: Arc<AtomicUsize>,
+        made: usize,
+    }
+
+    impl Attempt for Busy {
+        type Response = Counted;
+
+        async fn attempt(&mut self) -> (AttemptRecord, Option<Counted>) {
+            self.made += 1;
+            self.live.fetch_add(1, Ordering::SeqCst);
+            let hop = HopRecord {
+                timing: HopTiming {
+                    to_headers: None,
+                    total: Duration::ZERO,
+                    setup: None,
+                },
+                connection: None,
+                sizes: BodySizes::default(),
+                outcome: Outcome::Response {
+                    status: 503,
+                    truncated: false,
+                },
+            };
+            let response = Counted {
+                live: self.live.clone(),
+                attempt: self.made,
+            };
+            (AttemptRecord::new(hop), Some(response))
+        }
+    }
+
+    /// Records how many responses are alive as each wait starts.
+    struct Watching {
+        live: Arc<AtomicUsize>,
+        seen: Mutex<Vec<usize>>,
+    }
+
+    impl Timer for Watching {
+        async fn sleep(&self, _duration: Duration) {
+            let live = self.live.load(Ordering::SeqCst);
+            self.seen.lock().unwrap().push(live);
+        }
+    }
+
+    #[test]
+    fn a_retried_response_drops_before_the_backoff() {
+        let live = Arc::new(AtomicUsize::new(0));
+        let timer = Watching {
+            live: live.clone(),
+            seen: Mutex::new(Vec::new()),
+        };
+        let mut busy = Busy {
+            live: live.clone(),
+            made: 0,
+        };
+        let backoff = Duration::from_millis(100);
+        let (record, response) = block_on(repeat(3, backoff, &timer, &mut busy));
+        assert_eq!(record.attempts().len(), 3);
+        assert_eq!(*timer.seen.lock().unwrap(), [0, 0]);
+        let response = response.expect("the last attempt's response");
+        assert_eq!(response.attempt, 3);
+        assert_eq!(live.load(Ordering::SeqCst), 1);
+        drop(response);
+        assert_eq!(live.load(Ordering::SeqCst), 0);
     }
 }
