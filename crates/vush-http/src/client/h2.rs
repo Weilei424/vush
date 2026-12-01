@@ -48,6 +48,8 @@ use http::{HeaderValue, Method, Request, Response};
 use hyper::body::Frame;
 use hyper_util::rt::TokioIo;
 
+use vush_core::protocol::Failure;
+
 use super::gate::{Gate, Slot};
 use super::handoff::{Giver, Taker, handoff};
 use crate::connector::{Conn, ConnInfo};
@@ -143,19 +145,38 @@ impl Link {
         self.draining.load(Ordering::SeqCst)
     }
 
+    /// What follows for a request that never reached this connection, as
+    /// [`after_unsent`](super::after_unsent) says: `None` to try another
+    /// connection, or the hop's failure. Only a hop for which the connection
+    /// is fresh asks whether it drained, so only it can wait (see
+    /// [`Link::drained`]): a hop on a reused connection moves at once. It is
+    /// called only once the gate has closed, as both callers in `try_h2` do.
+    pub(super) async fn unsent(&self, fresh: bool) -> Option<Failure> {
+        super::after_unsent(fresh, fresh && self.drained().await)
+    }
+
     /// Whether the connection turned requests down because of a `GOAWAY`,
-    /// after it had opened at least one stream (see `after_unsent`). It
-    /// first yields until no hop is handing h2 a request: h2 may have sent
-    /// one that its hop has yet to record. A hand-over never waits, so this
-    /// wait is short, and the hop's deadline bounds it. It must be called
-    /// only once the gate has closed, as both its callers in `try_h2` do:
-    /// then only hops already granted a slot can still be opening, and no
-    /// new open can start, so the wait ends.
-    pub(super) async fn drained(&self) -> bool {
-        while self.opening.load(Ordering::SeqCst) > 0 {
+    /// after it had opened at least one stream. Only when the server sent
+    /// `GOAWAY` and no open is recorded yet does it wait, yielding, until no
+    /// hop is handing h2 a request: h2 may have sent one that its hop has
+    /// yet to record. A hand-over never waits, so the wait is short, and the
+    /// hop's deadline bounds it. The gate has closed by then, so only hops
+    /// already granted a slot can still be opening, and no new open can
+    /// start, so the wait ends.
+    async fn drained(&self) -> bool {
+        if !self.goaway.load(Ordering::SeqCst) {
+            return false;
+        }
+        loop {
+            if self.opened.load(Ordering::SeqCst) {
+                return true;
+            }
+            if self.opening.load(Ordering::SeqCst) == 0 {
+                // An open that ended since the load above recorded first.
+                return self.opened.load(Ordering::SeqCst);
+            }
             tokio::task::yield_now().await;
         }
-        self.goaway.load(Ordering::SeqCst) && self.opened.load(Ordering::SeqCst)
     }
 
     /// Runs `open`, which hands h2 a request, counted as an open in
@@ -647,24 +668,77 @@ mod tests {
         (go, opener)
     }
 
+    /// Polls `future` once.
+    async fn first_poll<F: Future>(mut future: Pin<&mut F>) -> Poll<F::Output> {
+        std::future::poll_fn(|cx| Poll::Ready(future.as_mut().poll(cx))).await
+    }
+
     /// Codex's case. A hop's open has handed h2 its request, which h2 may
     /// already have sent, when the connection's task reads the server's
-    /// `GOAWAY` and retires the connection. A hop sent on from the gate then
-    /// asks whether the connection had opened a stream. The check waits
-    /// while the open is in progress, and once it ends learns the
-    /// connection had, so the hop moves rather than failing.
+    /// `GOAWAY` and retires the connection. A hop sent on from the gate, for
+    /// which the connection is fresh, then asks whether the connection had
+    /// opened a stream. It waits while the open is in progress, and once it
+    /// ends learns the connection had, so the hop moves rather than failing.
     #[tokio::test]
-    async fn a_drained_check_waits_for_an_open_in_progress() {
+    async fn a_fresh_hop_after_a_goaway_waits_for_an_open_in_progress() {
         let link = link();
         let (go, opener) = open_in_progress(&link);
         // The task retires the connection meanwhile.
         link.drain(true);
-        let mut check = std::pin::pin!(link.drained());
-        let polled = std::future::poll_fn(|cx| Poll::Ready(check.as_mut().poll(cx))).await;
-        assert!(polled.is_pending(), "the check waits for the open");
+        let mut next = std::pin::pin!(link.unsent(true));
+        assert!(
+            first_poll(next.as_mut()).await.is_pending(),
+            "the hop waits for the open"
+        );
         drop(go);
         opener.join().unwrap().unwrap();
-        assert!(check.await, "the check saw the open");
+        assert_eq!(next.await, None, "the hop moves");
+    }
+
+    /// Codex's case. A hop on a reused connection moves whatever the
+    /// connection opened, so it moves at once, even while another hop's open
+    /// is in progress.
+    #[tokio::test]
+    async fn a_hop_on_a_reused_connection_moves_at_once() {
+        let link = link();
+        let (go, opener) = open_in_progress(&link);
+        link.drain(true);
+        let next = std::pin::pin!(link.unsent(false));
+        assert_eq!(first_poll(next).await, Poll::Ready(None));
+        drop(go);
+        opener.join().unwrap().unwrap();
+    }
+
+    /// A connection retired with no `GOAWAY`, because it failed or its task
+    /// dropped, never counts as drained, so a hop for which it is fresh
+    /// fails at once, even while another hop's open is in progress.
+    #[tokio::test]
+    async fn a_fresh_hop_fails_at_once_without_a_goaway() {
+        let link = link();
+        let (go, opener) = open_in_progress(&link);
+        link.drain(false);
+        let next = std::pin::pin!(link.unsent(true));
+        assert_eq!(
+            first_poll(next).await,
+            Poll::Ready(crate::client::after_unsent(true, false))
+        );
+        drop(go);
+        opener.join().unwrap().unwrap();
+    }
+
+    /// Once an open is recorded, the connection opened a stream, so after a
+    /// `GOAWAY` a hop for which it is fresh moves at once, even while
+    /// another hop's open is in progress.
+    #[tokio::test]
+    async fn a_recorded_open_moves_a_fresh_hop_at_once() {
+        let link = link();
+        assert_eq!(link.record_open(|| Ok::<(), ()>(())), Ok(()));
+        let (go, opener) = open_in_progress(&link);
+        link.drain(true);
+        let next = std::pin::pin!(link.unsent(true));
+        assert_eq!(first_poll(next).await, Poll::Ready(None));
+        drop(go);
+        opener.join().unwrap().unwrap();
     }
 
     /// Codex's case. Opens never wait for each other: a second open on a
@@ -696,6 +770,9 @@ mod tests {
         let link = link();
         link.drain(true);
         assert_eq!(link.record_open(|| Err::<(), ()>(())), Err(()));
-        assert!(!link.drained().await);
+        assert_eq!(
+            link.unsent(true).await,
+            crate::client::after_unsent(true, false)
+        );
     }
 }
