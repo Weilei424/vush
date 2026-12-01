@@ -104,13 +104,12 @@ pub(crate) fn parse(value: &[u8], now: SystemTime) -> Option<SetCookie<'_>> {
             if attr_value.len() > MAX_ATTRIBUTE_BYTES {
                 return None;
             }
-            let text = attr_value.strip_prefix(b".").unwrap_or(attr_value);
-            if !text.is_ascii() || text.ends_with(b".") {
+            // The trailing `.` is checked before the leading one is dropped,
+            // so `Domain=.` ignores the cookie too.
+            if !attr_value.is_ascii() || attr_value.ends_with(b".") {
                 return None;
             }
-            if text.is_empty() {
-                continue;
-            }
+            let text = attr_value.strip_prefix(b".").unwrap_or(attr_value);
             domain = Some(String::from_utf8_lossy(text).to_ascii_lowercase());
         } else if attr_name.eq_ignore_ascii_case(b"path") {
             if attr_value.len() > MAX_ATTRIBUTE_BYTES {
@@ -257,6 +256,9 @@ mod tests {
             Some(Some("vush.test".into()))
         );
         assert!(p("a=1; Domain=vush.test.").is_none());
+        assert!(p("a=1; Domain=.").is_none());
+        assert!(p("a=1; Domain=..").is_none());
+        assert!(p("a=1; Domain=.vush.test.").is_none());
         assert!(p("a=1; Domain=vüsh.test").is_none());
         let long = |n: usize| format!("a=1; Domain={}", "d".repeat(n));
         assert!(p(&long(1024)).is_some());
