@@ -168,14 +168,19 @@ async fn repeat<A: Attempt, T: Timer>(
 fn is_retryable(outcome: Option<Outcome>) -> bool {
     match outcome {
         Some(Outcome::Response { status, .. }) => (500..=599).contains(&status),
-        Some(Outcome::Failed { kind, .. }) => !matches!(
-            kind,
-            FailureKind::InvalidRequest
-                | FailureKind::InvalidRedirect
-                | FailureKind::TooManyRedirects
-        ),
+        Some(Outcome::Failed { kind, .. }) => !is_requests_own(kind),
         None => false,
     }
+}
+
+/// Whether a failure of `kind` is the request's own error, which no retry
+/// could fix. A step never retries one, and [`run_attempt`] lets one win
+/// over the attempt's timeout, so the two rules can't drift apart.
+pub(super) fn is_requests_own(kind: FailureKind) -> bool {
+    matches!(
+        kind,
+        FailureKind::InvalidRequest | FailureKind::InvalidRedirect | FailureKind::TooManyRedirects
+    )
 }
 
 #[cfg(test)]
