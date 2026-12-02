@@ -230,7 +230,7 @@ pub(crate) fn add_accept_encoding(prepared: &mut Prepared) {
 mod tests {
     use super::*;
     use std::fmt::Write as _;
-    use vush_core::plan::JsonNumber;
+    use vush_core::plan::{JsonNumber, MAX_HEADER_NAME_BYTES};
     use vush_core::protocol::JsonValue;
 
     const TOKEN: &str =
@@ -411,6 +411,22 @@ mod tests {
                 "byte {b:#04x}"
             );
         }
+    }
+
+    /// `vush validate` passes a header name of up to `MAX_HEADER_NAME_BYTES`,
+    /// and refuses a longer one, so the HTTP library must agree: it takes
+    /// the longest name the plan allows, and refuses one byte more.
+    #[test]
+    fn header_names_are_as_long_as_the_plan_allows() {
+        let longest = "x".repeat(MAX_HEADER_NAME_BYTES);
+        assert!(http::HeaderName::from_bytes(longest.as_bytes()).is_ok());
+        assert!(prepare(&with_headers(&[(&longest, "v")])).is_ok());
+        let over = "x".repeat(MAX_HEADER_NAME_BYTES + 1);
+        assert!(http::HeaderName::from_bytes(over.as_bytes()).is_err());
+        assert_eq!(
+            prepare(&with_headers(&[(&over, "v")])).err().unwrap(),
+            invalid("a header name is invalid")
+        );
     }
 
     #[test]
