@@ -105,7 +105,7 @@ async fn a_cookie_set_on_a_302_reaches_the_next_hop() {
         &executor,
         &RealClock,
         &mut session,
-        get(format!("http://{addr}/start")),
+        &get(format!("http://{addr}/start")),
         TIMEOUT,
         5,
     )
