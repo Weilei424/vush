@@ -201,6 +201,8 @@ pub enum PlanErrorKind {
     PathNeedsBaseUrl,
     /// A header name isn't an HTTP token.
     InvalidHeaderName,
+    /// A header name is longer than `MAX_HEADER_NAME_BYTES`.
+    HeaderNameTooLong,
     /// A header name is one the HTTP client sets itself.
     ForbiddenHeader,
     /// The literal text of a header value holds a control character other
@@ -312,6 +314,11 @@ impl fmt::Display for PlanErrorKind {
             ),
             Self::InvalidHeaderName => f.write_str(
                 "a header name can only use letters, digits and !#$%&'*+-.^_`|~",
+            ),
+            Self::HeaderNameTooLong => write!(
+                f,
+                "a header name can be at most {} bytes",
+                super::MAX_HEADER_NAME_BYTES
             ),
             Self::ForbiddenHeader => {
                 f.write_str("the HTTP client sets this header itself, so a request can't")
