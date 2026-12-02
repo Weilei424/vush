@@ -21,7 +21,7 @@ async fn attempt(executor: &Executor, request: HttpRequest, redirects: u32) -> A
         executor,
         &RealClock,
         &mut session,
-        request,
+        &request,
         TIMEOUT,
         redirects,
     )
@@ -124,8 +124,49 @@ async fn the_callers_clock_times_the_whole_chain() {
     let clock = Ahead { ahead_secs };
     let request = get(format!("http://{addr}/loop"));
     let fifty = Duration::from_secs(50);
-    let result = run_attempt(&executor, &clock, &mut session, request, fifty, 5).await;
+    let result = run_attempt(&executor, &clock, &mut session, &request, fifty, 5).await;
     assert_eq!(result.record.hops().len(), 3);
+    assert_eq!(
+        result.record.outcome(),
+        Outcome::Failed {
+            kind: FailureKind::Timeout,
+            stage: FailureStage::Prepare
+        }
+    );
+    assert!(result.response.is_none());
+    assert_eq!(received.load(Ordering::SeqCst), 3);
+}
+
+/// The response that ends a chain is checked against the caller's clock
+/// too. Two redirects lead to a `200`, but the server moves the clock 20 s on
+/// with each request, so the `200` comes at 60 s, past the 50 s attempt, and
+/// is a timeout. No test time passes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_chain_that_ends_past_the_callers_deadline_is_a_timeout() {
+    let ahead_secs = Arc::new(AtomicU64::new(0));
+    let received = Arc::new(AtomicUsize::new(0));
+    let (moved, counted) = (ahead_secs.clone(), received.clone());
+    let routes = redirecting(&[("/a", 307, "/b"), ("/b", 307, "/c")]);
+    let addr = spawn_h1(move |request| {
+        counted.fetch_add(1, Ordering::SeqCst);
+        moved.fetch_add(20, Ordering::SeqCst);
+        routes(request)
+    })
+    .await;
+    let executor = executor(HttpVersion::Auto);
+    let mut session = executor.new_session();
+    let clock = Ahead { ahead_secs };
+    let request = get(format!("http://{addr}/a"));
+    let fifty = Duration::from_secs(50);
+    let result = run_attempt(&executor, &clock, &mut session, &request, fifty, 5).await;
+    assert_eq!(result.record.hops().len(), 3);
+    assert_eq!(
+        result.record.hops()[2].outcome,
+        Outcome::Response {
+            status: 200,
+            truncated: false
+        }
+    );
     assert_eq!(
         result.record.outcome(),
         Outcome::Failed {
