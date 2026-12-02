@@ -323,7 +323,7 @@ A step list holds steps in order. A step is a map with exactly one key, which na
 | `expect` | [block](#expect) | no | see below |
 | `extract` | map of variable name to [source](#extract) | no | empty |
 
-Header names are HTTP tokens: letters, digits and any of `! # $ % & ' * + - . ^ _` the backtick, `|` and `~`. A header name is at most 65535 bytes long, the most the HTTP library sends. The client sets `content-length`, `transfer-encoding`, `connection`, `keep-alive`, `proxy-connection`, `upgrade` and `te` itself, so a request can't set them, in any letter case. `Host`, `Authorization` and `Cookie` can be set. A header value can't hold control characters except tab.
+Header names are HTTP tokens: letters, digits and any of `! # $ % & ' * + - . ^ _` the backtick, `|` and `~`. A header name is at most 65,535 bytes long, the most the HTTP library sends. The client sets `content-length`, `transfer-encoding`, `connection`, `keep-alive`, `proxy-connection`, `upgrade` and `te` itself, so a request can't set them, in any letter case. `Host`, `Authorization` and `Cookie` can be set. A header value can't hold control characters except tab.
 
 A failed required step ends the current iteration. A failed optional step (`required: false`) lets the iteration continue, and leaves its extractions unset.
 
