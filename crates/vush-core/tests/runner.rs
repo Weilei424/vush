@@ -845,6 +845,89 @@ fn a_hand_built_policy_is_held_to_the_caps() {
     assert_eq!(fake.timeouts()[0], MAX_DURATION);
 }
 
+/// An attempt that ends in failure, with `kind` in `stage`.
+fn ended(kind: FailureKind, stage: FailureStage) -> Outcome {
+    Outcome::Failed { kind, stage }
+}
+
+/// A hop that fails once the attempt's time has run out on the caller's
+/// clock ends the attempt as a timeout, in the stage the hop failed in. The
+/// hop's own record keeps its failure. A hop that fails with time left, even
+/// a second left, is the attempt's failure as it is.
+#[test]
+fn a_hop_that_fails_past_the_deadline_is_a_timeout_in_its_stage() {
+    let closed = (FailureKind::ConnectionClosed, FailureStage::Body);
+    for total in [12, 10] {
+        let fake = ScriptedExecutor::new(vec![failed(closed.0, closed.1, total)], vec![]);
+        let result = attempt(&fake, secs(10), 5);
+        assert_eq!(
+            result.record.outcome(),
+            ended(FailureKind::Timeout, FailureStage::Body),
+            "a hop that ends at {total} s"
+        );
+        assert_eq!(result.record.hops()[0].outcome, ended(closed.0, closed.1));
+        assert!(result.response.is_none());
+    }
+
+    let fake = ScriptedExecutor::new(vec![failed(closed.0, closed.1, 9)], vec![]);
+    let result = attempt(&fake, secs(10), 5);
+    assert_eq!(result.record.outcome(), ended(closed.0, closed.1));
+}
+
+/// The request's own errors win over the deadline: a hop that fails as
+/// `invalid_request` past it stays `invalid_request`, and so does a hop that
+/// timed out, in its own stage.
+#[test]
+fn a_hop_with_the_requests_own_error_past_the_deadline_keeps_it() {
+    for (kind, stage) in [
+        (FailureKind::InvalidRequest, FailureStage::Prepare),
+        (FailureKind::Timeout, FailureStage::Headers),
+    ] {
+        let fake = ScriptedExecutor::new(vec![failed(kind, stage, 12)], vec![]);
+        let result = attempt(&fake, secs(10), 5);
+        assert_eq!(result.record.outcome(), ended(kind, stage));
+    }
+}
+
+/// When the time runs out while a redirect is worked out, `invalid_redirect`
+/// and `too_many_redirects` win over `timeout`, so a step with retries makes
+/// one attempt and never waits. Each attempt has 10 s, and the `follow` that
+/// fails ends at 11 s.
+#[test]
+fn redirect_errors_past_the_deadline_end_a_retrying_step() {
+    let mut policy = retrying(3, 0, false);
+    policy.timeout = secs(10);
+    let fake = ScriptedExecutor::new(
+        vec![answered(302, 3)],
+        vec![Err(failure(
+            FailureKind::InvalidRedirect,
+            FailureStage::Prepare,
+        ))],
+    )
+    .with_follow_times(vec![secs(8)]);
+    let timer = fake.timer();
+    let result = step(&fake, &timer, request(), &policy);
+    assert_eq!(
+        outcomes(&result),
+        [ended(FailureKind::InvalidRedirect, FailureStage::Prepare)]
+    );
+    assert!(timer.sleeps().is_empty());
+
+    let fake = ScriptedExecutor::new(
+        vec![answered(302, 3), answered(302, 3)],
+        vec![next(), next()],
+    )
+    .with_follow_times(vec![secs(0), secs(5)]);
+    let timer = fake.timer();
+    policy.redirects = 1;
+    let result = step(&fake, &timer, request(), &policy);
+    assert_eq!(
+        outcomes(&result),
+        [ended(FailureKind::TooManyRedirects, FailureStage::Prepare)]
+    );
+    assert!(timer.sleeps().is_empty());
+}
+
 /// Each attempt of a step sends the step's own request, not a copy, so
 /// every attempt's clock starts before any time is spent on it.
 #[test]
