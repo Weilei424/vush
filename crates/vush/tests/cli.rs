@@ -381,3 +381,57 @@ fn validate_still_reads_a_file_whose_name_holds_a_control_character() {
     assert_eq!(stdout(&out), "a\\tb.yaml: valid\n");
     assert_eq!(stderr(&out), "");
 }
+
+/// A test whose one request sets the header `name`. YAML takes a key longer
+/// than 1024 characters only in the explicit `? ` form.
+fn with_header_name(format: &str, name: &str) -> String {
+    if format == "yaml" {
+        format!(
+            "schema_version: 1\nname: smoke\nscenarios:\n  - name: ping\n    load: {{model: closed_vus, vus: 1, iterations: 1}}\n    steps:\n      - request:\n          method: GET\n          url: \"http://localhost:8080/\"\n          headers:\n            ? {name}\n            : v\n"
+        )
+    } else {
+        format!(
+            r#"{{"schema_version": 1, "name": "smoke", "scenarios": [{{"name": "ping", "load": {{"model": "closed_vus", "vus": 1, "iterations": 1}}, "steps": [{{"request": {{"method": "GET", "url": "http://localhost:8080/", "headers": {{"{name}": "v"}}}}}}]}}]}}"#
+        )
+    }
+}
+
+#[test]
+fn validate_refuses_a_header_name_too_long_to_send() {
+    let d = dir("validate_refuses_a_header_name_too_long_to_send");
+    for format in ["yaml", "json"] {
+        write(
+            &d,
+            &format!("longest.{format}"),
+            with_header_name(format, &"x".repeat(65_535)),
+        );
+        write(
+            &d,
+            &format!("over.{format}"),
+            with_header_name(format, &"x".repeat(65_536)),
+        );
+    }
+
+    let out = validate(&d, &["longest.yaml", "longest.json"]);
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(stdout(&out), "longest.yaml: valid\nlongest.json: valid\n");
+    assert_eq!(stderr(&out), "");
+
+    // The path shows the name's first 64 characters.
+    let shown = format!("{}…", "x".repeat(64));
+    for (file, at) in [
+        ("over.yaml", "over.yaml:11:15"),
+        ("over.json", "over.json:1:216"),
+    ] {
+        let out = validate(&d, &[file]);
+        assert_eq!(out.status.code(), Some(2), "{file}");
+        assert_eq!(stdout(&out), "", "{file}");
+        assert_eq!(
+            stderr(&out),
+            format!(
+                "error: a header name can be at most 65535 bytes\n  --> {at}\n   = at scenarios[0].steps[0].request.headers.{shown}\n\n{file}: not valid, 1 problem\n"
+            ),
+            "{file}"
+        );
+    }
+}
