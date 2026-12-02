@@ -9,7 +9,9 @@
 use std::path::Path;
 use std::time::Duration;
 
-use vush_core::plan::{HttpSettings, HttpVersion, PoolScope, ResourceLimits, Step, WorkloadPlan};
+use vush_core::plan::{
+    HttpSettings, HttpVersion, MAX_DURATION, PoolScope, ResourceLimits, Step, WorkloadPlan,
+};
 
 use crate::executor::Scope;
 use crate::tls::Trust;
@@ -79,6 +81,10 @@ pub(crate) fn pool_key(view: &ScopeView<'_>, test_dir: &Path) -> PoolKey {
 /// of its requests, inside every `if` and `repeat`, and at least its
 /// `http.timeout`. No hop's own deadline is later, so the limit doesn't cut a
 /// hop short, except in the case `connector` describes.
+///
+/// It is at most [`MAX_DURATION`], the plan's cap on every timeout, so a lone
+/// executor's `timeout`, which never went through `WorkloadPlan::new`, keeps
+/// that cap too.
 pub(crate) fn limit(view: &ScopeView<'_>) -> Duration {
     let mut longest = view.settings.timeout;
     // A stack of the lists left to walk, so nesting can't grow the call
@@ -94,7 +100,7 @@ pub(crate) fn limit(view: &ScopeView<'_>) -> Duration {
             }
         }
     }
-    longest
+    longest.min(MAX_DURATION)
 }
 
 #[cfg(test)]
@@ -260,6 +266,25 @@ mod tests {
             limit(&view(Scope::File, &settings, vec![&no_requests])),
             FLOOR
         );
+    }
+
+    /// The plan's checks keep a longer timeout out of a plan, but a lone
+    /// executor's settings are held to the cap too.
+    #[test]
+    fn the_limit_is_at_most_the_longest_duration() {
+        let over = MAX_DURATION + Duration::from_secs(1);
+        let long = with(|s| s.timeout = over);
+        assert_eq!(limit(&view(Scope::File, &long, vec![])), MAX_DURATION);
+        let longest = with(|s| s.timeout = Duration::MAX);
+        assert_eq!(limit(&view(Scope::File, &longest, vec![])), MAX_DURATION);
+        let in_list = [request(over)];
+        let settings = HttpSettings::default();
+        assert_eq!(
+            limit(&view(Scope::File, &settings, vec![&in_list])),
+            MAX_DURATION
+        );
+        let at = with(|s| s.timeout = MAX_DURATION);
+        assert_eq!(limit(&view(Scope::File, &at, vec![])), MAX_DURATION);
     }
 
     /// The list of a plan that holds its one long request.
