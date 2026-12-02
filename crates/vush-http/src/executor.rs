@@ -1025,7 +1025,7 @@ mod tests {
             &executor,
             &RealClock,
             &mut session,
-            request,
+            &request,
             NAMED_TIMEOUT,
             5,
         )
