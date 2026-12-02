@@ -2,9 +2,10 @@
 //! is spoken, what comes back, and how connections are shared.
 
 use std::path::Path;
+use std::time::Duration;
 
 use rustls::RootCertStore;
-use vush_core::plan::{HttpVersion, ResourceLimits};
+use vush_core::plan::{HttpVersion, MAX_RESPONSE_SIZE, ResourceLimits};
 use vush_core::protocol::http::{HttpBody, HttpExecutor, HttpRequest, RequestUrl, WireVersion};
 use vush_core::protocol::{FailureKind, FailureStage};
 use vush_http::Executor;
@@ -12,8 +13,8 @@ use vush_http::Executor;
 use crate::common::{
     Echo, LOCALHOST, MIB, NO_DIR, TestCa, echo, executor, failure, get, head_with_length,
     header_values, json_a_1, limited, method, no_content, pairs, raw_headers, redirecting,
-    response, send, settings, sized, spawn_auto, spawn_gated_h1, spawn_h1, spawn_raw, spawn_tls,
-    trusting,
+    response, send, send_within, settings, sized, spawn_auto, spawn_gated_h1, spawn_h1, spawn_raw,
+    spawn_tls, trusting,
 };
 
 const H2_AND_H1: &[&[u8]] = &[b"h2", b"http/1.1"];
@@ -197,6 +198,21 @@ async fn bodies_over_the_limit_are_cut() {
         let full: u64 = std::str::from_utf8(size).unwrap().parse().unwrap();
         assert_eq!(hop.sizes.received, full, "{path}");
     }
+}
+
+/// A lone executor's settings never went through `WorkloadPlan::new`, so it
+/// lowers a body limit over the cap itself.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lone_executor_keeps_at_most_64_mib() {
+    let addr = spawn_h1(sized).await;
+    let over = MAX_RESPONSE_SIZE.0 + 1;
+    let executor = limited(HttpVersion::Auto, over);
+    let request = get(format!("http://{addr}/chunked/{over}"));
+    let hop = send_within(&executor, &request, Duration::from_secs(120)).await;
+    let got = response(&hop);
+    assert_eq!(got.body.len() as u64, MAX_RESPONSE_SIZE.0);
+    assert!(got.truncated);
+    assert_eq!(hop.sizes.received, over);
 }
 
 async fn cut_bodies_share_a_connection(base: &str, executor: &Executor) {
