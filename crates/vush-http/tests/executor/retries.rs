@@ -8,21 +8,12 @@ use std::time::Duration;
 use vush_core::plan::{HttpVersion, RetryPolicy};
 use vush_core::protocol::http::HttpExecutor;
 use vush_core::protocol::{FailureKind, FailureStage, Outcome};
-use vush_core::runner::{StepPolicy, Timer, run_step};
+use vush_core::runner::{StepPolicy, run_step};
 
 use crate::common::{
-    Echo, ReplyFuture, TIMEOUT, TestCa, echo, executor, get, refused_port, reply, spawn_gated_h1,
-    spawn_h1, trusting,
+    Echo, RealClock, ReplyFuture, TIMEOUT, TestCa, echo, executor, get, refused_port, reply,
+    spawn_gated_h1, spawn_h1, trusting,
 };
-
-/// The real clock for `run_step`'s backoff.
-struct TokioSleep;
-
-impl Timer for TokioSleep {
-    async fn sleep(&self, duration: Duration) {
-        tokio::time::sleep(duration).await;
-    }
-}
 
 fn policy(backoff: Duration) -> StepPolicy {
     StepPolicy {
@@ -59,7 +50,7 @@ async fn a_503_then_a_200_takes_two_attempts_on_one_session() {
 
     let result = run_step(
         &executor,
-        &TokioSleep,
+        &RealClock,
         &mut session,
         get(format!("https://{addr}/")),
         &policy(Duration::from_millis(10)),
@@ -91,7 +82,7 @@ async fn a_refused_port_is_tried_twice() {
 
     let result = run_step(
         &executor,
-        &TokioSleep,
+        &RealClock,
         &mut session,
         get(format!("http://{}/", refused.addr)),
         &policy(Duration::ZERO),
@@ -133,7 +124,7 @@ async fn a_retry_sees_cookies_from_the_failed_attempt() {
 
     let result = run_step(
         &executor,
-        &TokioSleep,
+        &RealClock,
         &mut session,
         get(format!("http://{addr}/")),
         &policy(Duration::ZERO),
