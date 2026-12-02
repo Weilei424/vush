@@ -78,8 +78,10 @@ impl fmt::Display for FailureKind {
 /// Where in a hop a failure happened, as far as the executor knows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FailureStage {
-    /// Before anything was sent: checking and encoding the request, or
-    /// working out a redirect's next request.
+    /// Before anything was sent: checking and encoding the request. For an
+    /// attempt, also the work after a response arrived: working out whether
+    /// it redirects and the next request, and an attempt whose time runs out
+    /// then.
     Prepare,
     /// Resolving the name, connecting, and the TLS handshake.
     Connect,
