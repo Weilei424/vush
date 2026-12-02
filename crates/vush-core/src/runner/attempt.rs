@@ -2,7 +2,7 @@
 
 use std::time::{Duration, Instant};
 
-use crate::plan::MAX_REDIRECTS;
+use crate::plan::{MAX_DURATION, MAX_REDIRECTS};
 use crate::protocol::http::{HttpExecutor, HttpRequest, HttpResponse};
 use crate::protocol::{AttemptRecord, FailureKind, FailureStage};
 
@@ -30,9 +30,10 @@ pub struct AttemptResult {
 ///   hops counts as well as the hops' own: `follow`, and dropping the last
 ///   hop's response and request. After a `follow` that asks for another
 ///   hop, an attempt with no time left ends with `timeout` in `prepare`, and
-///   that hop isn't sent. When `timeout` is too long to add to an
-///   [`Instant`], there is no deadline, and each `send` gets the whole
-///   `timeout`.
+///   that hop isn't sent. A `timeout` over [`MAX_DURATION`] is lowered to
+///   it, so every attempt has a deadline, whoever calls it. Should even that
+///   be too long to add to the clock's [`Instant`], each `send` gets the
+///   whole `timeout`.
 /// - Intermediate responses are dropped once `follow` has read them. Only
 ///   their hop records stay.
 ///
@@ -46,6 +47,7 @@ pub async fn run_attempt<E: HttpExecutor, T: Timer>(
     redirects: u32,
 ) -> AttemptResult {
     let redirects = redirects.min(MAX_REDIRECTS);
+    let timeout = timeout.min(MAX_DURATION);
     let deadline = timer.now().checked_add(timeout);
     let mut request = request;
     let mut followed: u32 = 0;
