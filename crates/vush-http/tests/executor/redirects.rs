@@ -1,8 +1,15 @@
 //! Redirects followed by core's `run_attempt` through the real executor.
 
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
+
+use bytes::Bytes;
+use http_body_util::BodyExt;
+use hyper::body::Frame;
+use hyper::header::{CONTENT_LENGTH, HeaderValue};
 
 use vush_core::plan::HttpVersion;
 use vush_core::protocol::http::{HttpExecutor, HttpRequest};
@@ -11,8 +18,8 @@ use vush_core::runner::{AttemptResult, Timer, run_attempt};
 use vush_http::Executor;
 
 use crate::common::{
-    Echo, MIB, RealClock, ReplyFuture, TIMEOUT, TestCa, echo, executor, get, json_a_1, method,
-    pairs, redirecting, reply, spawn_gated_h1, spawn_h1, trusting,
+    BoxError, Echo, MIB, RealClock, ReplyFuture, TIMEOUT, TestCa, echo, executor, get, json_a_1,
+    method, pairs, redirecting, reply, spawn_gated_h1, spawn_h1, trusting,
 };
 
 async fn attempt(executor: &Executor, request: HttpRequest, redirects: u32) -> AttemptResult {
@@ -176,6 +183,76 @@ async fn a_chain_that_ends_past_the_callers_deadline_is_a_timeout() {
     );
     assert!(result.response.is_none());
     assert_eq!(received.load(Ordering::SeqCst), 3);
+}
+
+/// A body that sends a few bytes of the 100 its head promises and then
+/// fails, so the server closes the connection mid-body. Between the two it
+/// waits one poll, waking itself, so hyper writes the head and those bytes
+/// out before it learns of the failure.
+struct CutShort {
+    polls: u8,
+}
+
+impl hyper::body::Body for CutShort {
+    type Data = Bytes;
+    type Error = BoxError;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
+        self.polls += 1;
+        match self.polls {
+            1 => Poll::Ready(Some(Ok(Frame::data(Bytes::from_static(b"partial"))))),
+            2 => {
+                cx.waker().wake_by_ref();
+                Poll::Pending
+            }
+            _ => Poll::Ready(Some(Err("cut short".into()))),
+        }
+    }
+}
+
+/// A hop that fails once the caller's deadline has passed ends the attempt
+/// as a timeout, in the stage the hop failed in. Here the server moves the
+/// clock 20 s on, past the 10 s attempt, and then cuts the body short: the
+/// hop fails as `connection_closed` in `body`, and the attempt as `timeout`
+/// in `body`. No test time passes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hop_that_fails_past_the_callers_deadline_is_a_timeout() {
+    let ahead_secs = Arc::new(AtomicU64::new(0));
+    let moved = ahead_secs.clone();
+    let addr = spawn_h1(move |_request| {
+        moved.fetch_add(20, Ordering::SeqCst);
+        let mut response = hyper::Response::new(CutShort { polls: 0 }.boxed());
+        response
+            .headers_mut()
+            .insert(CONTENT_LENGTH, HeaderValue::from_static("100"));
+        std::future::ready(response)
+    })
+    .await;
+    let executor = executor(HttpVersion::Auto);
+    let mut session = executor.new_session();
+    let clock = Ahead { ahead_secs };
+    let request = get(format!("http://{addr}/cut"));
+    let ten = Duration::from_secs(10);
+    let result = run_attempt(&executor, &clock, &mut session, &request, ten, 5).await;
+    assert_eq!(result.record.hops().len(), 1);
+    assert_eq!(
+        result.record.hops()[0].outcome,
+        Outcome::Failed {
+            kind: FailureKind::ConnectionClosed,
+            stage: FailureStage::Body
+        }
+    );
+    assert_eq!(
+        result.record.outcome(),
+        Outcome::Failed {
+            kind: FailureKind::Timeout,
+            stage: FailureStage::Body
+        }
+    );
+    assert!(result.response.is_none());
 }
 
 #[tokio::test(flavor = "multi_thread")]
