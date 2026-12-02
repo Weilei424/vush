@@ -18,7 +18,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use http::{HeaderName, HeaderValue, Request, Response, StatusCode};
@@ -47,6 +47,7 @@ use vush_core::protocol::http::{
     HttpBody, HttpExecutor, HttpHop, HttpRequest, HttpResponse, RequestUrl,
 };
 use vush_core::protocol::{FailureKind, FailureStage};
+use vush_core::runner::Timer;
 use vush_http::Executor;
 
 pub const LOCALHOST: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
@@ -199,6 +200,20 @@ pub fn json_a_1() -> HttpBody {
         "a".to_owned(),
         JsonValue::Number(JsonNumber::Int(1)),
     )]))
+}
+
+/// The real clock for core's runner: std's `Instant` for the attempt's
+/// deadline, and tokio's sleep for a step's backoff.
+pub struct RealClock;
+
+impl Timer for RealClock {
+    async fn sleep(&self, duration: Duration) {
+        tokio::time::sleep(duration).await;
+    }
+
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
 }
 
 /// Sends `request` on a fresh session, within [`TIMEOUT`].
