@@ -8,7 +8,7 @@ use rustls::RootCertStore;
 use vush_core::plan::{HttpVersion, PoolScope, WorkloadPlan};
 
 use crate::connector::Connector;
-use crate::executor::{BuildError, Executor, Scope, Transport, jar_limit, new_pool};
+use crate::executor::{BuildError, Executor, Scope, Transport, body_limit, jar_limit, new_pool};
 use crate::pool::{PoolKey, ScopeView, limit, pool_key, scopes};
 use crate::tls::{Trust, Verification, add_ca_file, client_config, system_roots};
 
@@ -112,6 +112,11 @@ struct PoolSpec {
 
 /// Builds one executor per view, in view order. Views with equal pool keys
 /// share one pool, and each pool gets one TLS config and one connector.
+///
+/// Plans and lone executors both build here, so the plan's caps are applied
+/// here too, for settings that never went through `WorkloadPlan::new`: the
+/// body limit is lowered by [`body_limit`], the jar size by [`jar_limit`],
+/// and each connect limit by [`limit`].
 pub(crate) fn build(
     views: &[ScopeView<'_>],
     test_dir: &Path,
@@ -171,7 +176,7 @@ pub(crate) fn build(
         .map(|(view, index)| {
             Executor::from_parts(
                 pools[index].clone(),
-                view.settings.max_response_size.0,
+                body_limit(view.settings),
                 jar_limit(view.settings, view.limits),
                 view.settings.decompress,
             )
