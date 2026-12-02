@@ -2,7 +2,7 @@
 
 use std::time::{Duration, Instant};
 
-use crate::plan::{MAX_RETRY_ATTEMPTS, RetryPolicy};
+use crate::plan::{MAX_DURATION, MAX_RETRY_ATTEMPTS, RetryPolicy};
 use crate::protocol::http::{HttpExecutor, HttpRequest, HttpResponse};
 use crate::protocol::{AttemptRecord, FailureKind, Outcome, StepRecord};
 
@@ -61,9 +61,10 @@ pub struct StepResult {
 /// - The caps hold for every policy, even one built by hand: the step makes
 ///   at most [`MAX_RETRY_ATTEMPTS`] attempts, each following at most
 ///   [`MAX_REDIRECTS`] redirects, which [`run_attempt`] enforces, so it
-///   records at most 210 hops. It takes at most
-///   `attempts × timeout + (attempts − 1) × backoff`, with `attempts` so
-///   capped, on the caller's clock.
+///   records at most 210 hops. A `timeout` or `backoff` over
+///   [`MAX_DURATION`] is lowered to it, the `timeout` by [`run_attempt`]. It
+///   takes at most `attempts × timeout + (attempts − 1) × backoff`, with
+///   each so capped, on the caller's clock.
 ///
 /// The future is `Send` whenever the executor's and the timer's futures are.
 ///
@@ -80,7 +81,10 @@ pub async fn run_step<E: HttpExecutor, T: Timer>(
             if retry.attempts >= 2
                 && (request.method.is_idempotent() || retry.allow_non_idempotent) =>
         {
-            (retry.attempts.min(MAX_RETRY_ATTEMPTS), retry.backoff)
+            (
+                retry.attempts.min(MAX_RETRY_ATTEMPTS),
+                retry.backoff.min(MAX_DURATION),
+            )
         }
         _ => (1, Duration::ZERO),
     };
