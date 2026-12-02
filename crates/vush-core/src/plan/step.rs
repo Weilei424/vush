@@ -20,6 +20,10 @@ pub const MAX_RETRY_ATTEMPTS: u32 = 10;
 /// The most header names one request may set, counted ignoring ASCII case.
 pub const MAX_REQUEST_HEADERS: usize = 256;
 
+/// The longest header name, in bytes. It is the HTTP library's own limit, so
+/// a name `vush validate` passes can be sent.
+pub const MAX_HEADER_NAME_BYTES: usize = 65_535;
+
 const METHOD_EXPECTED: &str = "an HTTP method such as GET, POST or M-SEARCH (uppercase A-Z, 0-9 and -, starting with a letter)";
 
 /// One step of a step list.
