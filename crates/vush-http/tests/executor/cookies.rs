@@ -8,14 +8,16 @@ use std::time::Duration;
 use http::Request;
 use hyper::body::Incoming;
 use rustls::RootCertStore;
-use vush_core::plan::{HttpSettings, HttpVersion, MAX_REQUEST_HEADERS, ResourceLimits};
+use vush_core::plan::{
+    HttpSettings, HttpVersion, MAX_COOKIES, MAX_REQUEST_HEADERS, ResourceLimits,
+};
 use vush_core::protocol::http::{HttpExecutor, HttpHop, HttpRequest};
 use vush_core::protocol::{FailureKind, FailureStage};
 use vush_core::runner::run_attempt;
 use vush_http::{Executor, Session};
 
 use crate::common::{
-    CountingListener, Echo, LOCALHOST, MIB, NO_DIR, ReplyFuture, TIMEOUT, TestCa,
+    CountingListener, Echo, LOCALHOST, MIB, NO_DIR, RealClock, ReplyFuture, TIMEOUT, TestCa,
     cookie_then_cut_body, echo, executor, failure, get, header_values, pairs, raw_cookie, reply,
     response, settings, spawn_auto, spawn_gated_h1, spawn_h1, spawn_raw, spawn_tls, trusting,
 };
@@ -101,6 +103,7 @@ async fn a_cookie_set_on_a_302_reaches_the_next_hop() {
     let mut session = executor.new_session();
     let result = run_attempt(
         &executor,
+        &RealClock,
         &mut session,
         get(format!("http://{addr}/start")),
         TIMEOUT,
@@ -247,6 +250,46 @@ async fn a_full_jar_drops_the_least_recently_used() {
     go(&executor, &mut session, format!("http://{addr}/set-c")).await;
     let last = go(&executor, &mut session, format!("http://{addr}/x/echo")).await;
     assert_eq!(seen(&last), ["a=1; c=1"]);
+}
+
+/// Cookies a response sets: `/set/{start}/{end}` sets `c{i}=1` with
+/// `Path=/` for each `i` from `start` up to, not including, `end`. Every
+/// other path echoes.
+fn numbered_cookies(request: Request<Incoming>) -> ReplyFuture {
+    let Some(range) = request.uri().path().strip_prefix("/set/") else {
+        return echo(request);
+    };
+    let (start, end) = range.split_once('/').expect("/set/{start}/{end}");
+    let (start, end): (u32, u32) = (start.parse().unwrap(), end.parse().unwrap());
+    let cookies: Vec<String> = (start..end).map(|i| format!("c{i}=1; Path=/")).collect();
+    let headers: Vec<(&str, &str)> = cookies.iter().map(|c| ("set-cookie", c.as_str())).collect();
+    Box::pin(ready(reply(200, &headers, "")))
+}
+
+/// A lone executor's limits never went through `WorkloadPlan::new`, so it
+/// lowers a cookie limit over the cap itself.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lone_executor_holds_at_most_3000_cookies() {
+    // hyper's client takes at most 100 headers in an HTTP/1.1 head, so a
+    // response sets at most 90 cookies.
+    const BATCH: u32 = 90;
+    let addr = spawn_h1(numbered_cookies).await;
+    let over = MAX_COOKIES + 1;
+    let limits = ResourceLimits {
+        max_cookies: over,
+        ..ResourceLimits::default()
+    };
+    let executor = lone(&settings(HttpVersion::Auto, MIB), &limits);
+    let mut session = executor.new_session();
+    for start in (0..over).step_by(BATCH as usize) {
+        let end = (start + BATCH).min(over);
+        let url = format!("http://{addr}/set/{start}/{end}");
+        response(&go(&executor, &mut session, url).await);
+    }
+    let hop = go(&executor, &mut session, format!("http://{addr}/echo")).await;
+    let sent = seen(&hop);
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].split("; ").count(), MAX_COOKIES as usize);
 }
 
 #[tokio::test(flavor = "multi_thread")]
