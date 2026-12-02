@@ -6,7 +6,7 @@ use crate::plan::{MAX_DURATION, MAX_REDIRECTS};
 use crate::protocol::http::{HttpExecutor, HttpRequest, HttpResponse};
 use crate::protocol::{AttemptRecord, FailureKind, FailureStage};
 
-use super::step::Timer;
+use super::step::{Timer, is_requests_own};
 
 /// What [`run_attempt`] leaves behind.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -36,7 +36,13 @@ pub struct AttemptResult {
 ///   after a `follow` that asks for another hop, that hop isn't sent, and
 ///   the response that ends the attempt, after its `follow` or, with no
 ///   redirects, as soon as it arrives, is the attempt's only while time is
-///   left. At exactly the deadline, no time is left.
+///   left. At exactly the deadline, no time is left. A hop that fails once
+///   the time has run out ends the attempt with `timeout` in the stage the
+///   hop failed in, and the hop's record keeps its own failure.
+/// - The request's own errors win over `timeout`: a hop that fails with
+///   `invalid_request`, a `follow` that fails with `invalid_redirect`, and a
+///   redirect past the limit (`too_many_redirects`) end the attempt with that
+///   error even when the time ran out first, so a step doesn't retry them.
 /// - A `timeout` over [`MAX_DURATION`] is lowered to it, so every attempt
 ///   has a deadline, whoever calls it. Should even that be too long to add
 ///   to the clock's [`Instant`], each `send` gets the whole `timeout`.
@@ -72,7 +78,11 @@ pub async fn run_attempt<E: HttpExecutor, T: Timer>(
         let mut record_now = record.take().expect("the record was just set");
         let response = match hop.outcome {
             Ok(response) => response,
-            Err(_) => {
+            Err(failure) => {
+                if !wins_over_timeout(failure.kind) && time_left(deadline, timer, timeout).is_zero()
+                {
+                    record_now.end_with(FailureKind::Timeout, failure.stage);
+                }
                 return AttemptResult {
                     record: record_now,
                     response: None,
@@ -116,6 +126,13 @@ pub async fn run_attempt<E: HttpExecutor, T: Timer>(
             }
         }
     }
+}
+
+/// Whether a failure of `kind` stays the attempt's even once its time has
+/// run out: a timeout already, or one of the request's own errors, which no
+/// retry could fix and which a step never retries.
+fn wins_over_timeout(kind: FailureKind) -> bool {
+    kind == FailureKind::Timeout || is_requests_own(kind)
 }
 
 /// Ends the attempt with `response`, the last hop's, unless the attempt's
