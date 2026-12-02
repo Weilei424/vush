@@ -264,7 +264,7 @@ async fn redirect_failures_never_show_the_canary() {
             &executor,
             &RealClock,
             &mut session,
-            request,
+            &request,
             TIMEOUT,
             redirects,
         )
