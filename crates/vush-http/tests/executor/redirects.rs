@@ -1,22 +1,31 @@
 //! Redirects followed by core's `run_attempt` through the real executor.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use vush_core::plan::HttpVersion;
 use vush_core::protocol::http::{HttpExecutor, HttpRequest};
 use vush_core::protocol::{FailureKind, FailureStage, Outcome};
-use vush_core::runner::{AttemptResult, run_attempt};
+use vush_core::runner::{AttemptResult, Timer, run_attempt};
 use vush_http::Executor;
 
 use crate::common::{
-    Echo, MIB, ReplyFuture, TIMEOUT, TestCa, echo, executor, get, json_a_1, method, pairs,
-    redirecting, reply, spawn_gated_h1, spawn_h1, trusting,
+    Echo, MIB, RealClock, ReplyFuture, TIMEOUT, TestCa, echo, executor, get, json_a_1, method,
+    pairs, redirecting, reply, spawn_gated_h1, spawn_h1, trusting,
 };
 
 async fn attempt(executor: &Executor, request: HttpRequest, redirects: u32) -> AttemptResult {
     let mut session = executor.new_session();
-    run_attempt(executor, &mut session, request, TIMEOUT, redirects).await
+    run_attempt(
+        executor,
+        &RealClock,
+        &mut session,
+        request,
+        TIMEOUT,
+        redirects,
+    )
+    .await
 }
 
 fn status(result: &AttemptResult) -> u16 {
@@ -78,6 +87,54 @@ async fn a_loop_ends_with_too_many_redirects() {
             stage: FailureStage::Prepare
         }
     );
+}
+
+/// The real clock, ahead by `ahead_secs`, which a test's server moves on.
+struct Ahead {
+    ahead_secs: Arc<AtomicU64>,
+}
+
+impl Timer for Ahead {
+    async fn sleep(&self, _duration: Duration) {
+        unreachable!("run_attempt never waits")
+    }
+
+    fn now(&self) -> Instant {
+        Instant::now() + Duration::from_secs(self.ahead_secs.load(Ordering::SeqCst))
+    }
+}
+
+/// The attempt's clock is the caller's: time that passes on it outside the
+/// hops counts. Here the server moves the clock 20 s on with each request, so
+/// after the third hop a 50 s attempt has no time left, and the fourth
+/// request is never sent. No test time passes.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_callers_clock_times_the_whole_chain() {
+    let ahead_secs = Arc::new(AtomicU64::new(0));
+    let received = Arc::new(AtomicUsize::new(0));
+    let (moved, counted) = (ahead_secs.clone(), received.clone());
+    let addr = spawn_h1(move |_request| {
+        counted.fetch_add(1, Ordering::SeqCst);
+        moved.fetch_add(20, Ordering::SeqCst);
+        std::future::ready(reply(307, &[("location", "/loop")], ""))
+    })
+    .await;
+    let executor = executor(HttpVersion::Auto);
+    let mut session = executor.new_session();
+    let clock = Ahead { ahead_secs };
+    let request = get(format!("http://{addr}/loop"));
+    let fifty = Duration::from_secs(50);
+    let result = run_attempt(&executor, &clock, &mut session, request, fifty, 5).await;
+    assert_eq!(result.record.hops().len(), 3);
+    assert_eq!(
+        result.record.outcome(),
+        Outcome::Failed {
+            kind: FailureKind::Timeout,
+            stage: FailureStage::Prepare
+        }
+    );
+    assert!(result.response.is_none());
+    assert_eq!(received.load(Ordering::SeqCst), 3);
 }
 
 #[tokio::test(flavor = "multi_thread")]
