@@ -1,17 +1,25 @@
 //! One logical request step: up to N physical attempts.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use crate::plan::{MAX_REDIRECTS, MAX_RETRY_ATTEMPTS, RetryPolicy};
+use crate::plan::{MAX_RETRY_ATTEMPTS, RetryPolicy};
 use crate::protocol::http::{HttpExecutor, HttpRequest, HttpResponse};
 use crate::protocol::{AttemptRecord, FailureKind, Outcome, StepRecord};
 
 use super::attempt::run_attempt;
 
-/// Waits for a delay. Core has no clock, so the caller supplies the timer.
+/// The caller's clock: core reads the time and waits only through it, so a
+/// test can give core a simulated clock.
+///
+/// [`run_attempt`] times each attempt's deadline by [`Timer::now`], and
+/// [`run_step`] waits its backoff with [`Timer::sleep`]. Both are required,
+/// so a fake clock never reads the real one by accident.
 pub trait Timer: Send + Sync {
     /// Completes after `duration`. A zero `duration` may complete at once.
     fn sleep(&self, duration: Duration) -> impl Future<Output = ()> + Send;
+
+    /// The time now on this clock. It never goes back.
+    fn now(&self) -> Instant;
 }
 
 /// How [`run_step`] runs a step.
@@ -45,17 +53,21 @@ pub struct StepResult {
 ///   ended with a `5xx` response, or failed with any kind except
 ///   `invalid_request`, `invalid_redirect` and `too_many_redirects`.
 /// - Each attempt starts again from the original request with the full
-///   `timeout`, and uses the same session. Between attempts the step waits
-///   `backoff` through `timer`, even when it is zero, and never after the
-///   last attempt. The response of an attempt that is retried is dropped
-///   before the wait, so the step never holds two responses at once.
+///   `timeout`, timed on `timer`'s clock, and uses the same session. Between
+///   attempts the step waits `backoff` through `timer`, even when it is zero,
+///   and never after the last attempt. The response of an attempt that is
+///   retried is dropped before the wait, so the step never holds two
+///   responses at once.
 /// - The caps hold for every policy, even one built by hand: the step makes
 ///   at most [`MAX_RETRY_ATTEMPTS`] attempts, each following at most
-///   [`MAX_REDIRECTS`] redirects, so it records at most 210 hops. It takes at
-///   most `attempts × timeout + (attempts − 1) × backoff`, with `attempts` so
-///   capped. Core has no clock, so the caller supplies the `timer`.
+///   [`MAX_REDIRECTS`] redirects, which [`run_attempt`] enforces, so it
+///   records at most 210 hops. It takes at most
+///   `attempts × timeout + (attempts − 1) × backoff`, with `attempts` so
+///   capped, on the caller's clock.
 ///
 /// The future is `Send` whenever the executor's and the timer's futures are.
+///
+/// [`MAX_REDIRECTS`]: crate::plan::MAX_REDIRECTS
 pub async fn run_step<E: HttpExecutor, T: Timer>(
     executor: &E,
     timer: &T,
@@ -74,10 +86,11 @@ pub async fn run_step<E: HttpExecutor, T: Timer>(
     };
     let mut driver = Driver {
         executor,
+        timer,
         session,
         request,
         timeout: policy.timeout,
-        redirects: policy.redirects.min(MAX_REDIRECTS),
+        redirects: policy.redirects,
     };
     let (record, response) = repeat(attempts, backoff, timer, &mut driver).await;
     StepResult { record, response }
@@ -94,21 +107,23 @@ trait Attempt {
 }
 
 /// The attempts [`run_step`] makes: each one a [`run_attempt`] of the
-/// original request.
-struct Driver<'a, E: HttpExecutor> {
+/// original request, timed on `timer`'s clock.
+struct Driver<'a, E: HttpExecutor, T: Timer> {
     executor: &'a E,
+    timer: &'a T,
     session: &'a mut E::Session,
     request: HttpRequest,
     timeout: Duration,
     redirects: u32,
 }
 
-impl<E: HttpExecutor> Attempt for Driver<'_, E> {
+impl<E: HttpExecutor, T: Timer> Attempt for Driver<'_, E, T> {
     type Response = HttpResponse;
 
     async fn attempt(&mut self) -> (AttemptRecord, Option<HttpResponse>) {
         let result = run_attempt(
             self.executor,
+            self.timer,
             self.session,
             self.request.clone(),
             self.timeout,
@@ -224,16 +239,22 @@ mod tests {
         }
     }
 
-    /// Records how many responses are alive as each wait starts.
+    /// Records how many responses are alive as each wait starts. Its clock
+    /// stands still at `start`, because the fake attempts never read it.
     struct Watching {
         live: Arc<AtomicUsize>,
         seen: Mutex<Vec<usize>>,
+        start: Instant,
     }
 
     impl Timer for Watching {
         async fn sleep(&self, _duration: Duration) {
             let live = self.live.load(Ordering::SeqCst);
             self.seen.lock().unwrap().push(live);
+        }
+
+        fn now(&self) -> Instant {
+            self.start
         }
     }
 
@@ -243,6 +264,7 @@ mod tests {
         let timer = Watching {
             live: live.clone(),
             seen: Mutex::new(Vec::new()),
+            start: Instant::now(),
         };
         let mut busy = Busy {
             live: live.clone(),
