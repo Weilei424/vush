@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
-use vush_core::plan::RetryPolicy;
+use vush_core::plan::{MAX_DURATION, RetryPolicy};
 use vush_core::protocol::http::{
     HttpExecutor, HttpHop, HttpRequest, HttpResponse, RequestUrl, WireVersion,
 };
@@ -364,16 +364,18 @@ fn time_between_hops_is_charged() {
     assert!(result.response.is_none());
 }
 
-/// A timeout too long to add to the clock's now sets no deadline, so every
-/// hop gets all of it.
+/// The plan's checks keep a timeout over 30 days out of a plan, but
+/// `run_attempt` lowers one passed to it directly to the cap, so the attempt
+/// still has a deadline: the second hop gets what the first left of it.
 #[test]
-fn a_timeout_past_the_clock_gives_every_hop_all_of_it() {
+fn a_hand_built_timeout_is_held_to_the_cap() {
     let fake = ScriptedExecutor::new(
         vec![answered(302, 3), answered(200, 1)],
         vec![next(), Ok(None)],
     );
     let result = attempt(&fake, Duration::MAX, 5);
-    assert_eq!(fake.timeouts(), [Duration::MAX, Duration::MAX]);
+    let three = Duration::from_secs(3);
+    assert_eq!(fake.timeouts(), [MAX_DURATION, MAX_DURATION - three]);
     assert_eq!(result.response.unwrap().status, 200);
 }
 
@@ -739,6 +741,18 @@ fn a_hand_built_policy_is_held_to_the_caps() {
     );
     assert_eq!(result.record.attempts()[0].hops().len(), 21);
     assert_eq!(fake.follow_calls(), 21);
+
+    let fake = ScriptedExecutor::new(vec![answered(503, 0); 2], vec![Ok(None); 2]);
+    let timer = fake.timer();
+    let mut policy = retrying(2, 0, false);
+    policy.timeout = Duration::MAX;
+    if let Some(retry) = policy.retry.as_mut() {
+        retry.backoff = Duration::MAX;
+    }
+    let result = step(&fake, &timer, request(), &policy);
+    assert_eq!(outcomes(&result), [status(503); 2]);
+    assert_eq!(timer.sleeps(), [MAX_DURATION]);
+    assert_eq!(fake.timeouts()[0], MAX_DURATION);
 }
 
 #[test]
