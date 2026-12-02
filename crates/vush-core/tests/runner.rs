@@ -62,6 +62,8 @@ struct ScriptedExecutor {
     clock: Clock,
     timeouts: Mutex<Vec<Duration>>,
     urls: Mutex<Vec<RequestUrl>>,
+    /// Where each sent request's URL text lives, so a copy shows.
+    url_addresses: Mutex<Vec<usize>>,
     follow_calls: AtomicUsize,
 }
 
@@ -74,6 +76,7 @@ impl ScriptedExecutor {
             clock: Clock::new(),
             timeouts: Mutex::new(Vec::new()),
             urls: Mutex::new(Vec::new()),
+            url_addresses: Mutex::new(Vec::new()),
             follow_calls: AtomicUsize::new(0),
         }
     }
@@ -100,8 +103,20 @@ impl ScriptedExecutor {
         self.urls.lock().unwrap().clone()
     }
 
+    fn url_addresses(&self) -> Vec<usize> {
+        self.url_addresses.lock().unwrap().clone()
+    }
+
     fn follow_calls(&self) -> usize {
         self.follow_calls.load(Ordering::SeqCst)
+    }
+}
+
+/// Where `request`'s URL text lives. A copy of the request has its own.
+fn url_address(request: &HttpRequest) -> usize {
+    match &request.url {
+        RequestUrl::Absolute(url) => url.as_ptr() as usize,
+        RequestUrl::Joined { base, .. } => base.as_ptr() as usize,
     }
 }
 
@@ -112,6 +127,10 @@ impl HttpExecutor for ScriptedExecutor {
 
     async fn send(&self, _session: &mut (), request: &HttpRequest, timeout: Duration) -> HttpHop {
         self.urls.lock().unwrap().push(request.url.clone());
+        self.url_addresses
+            .lock()
+            .unwrap()
+            .push(url_address(request));
         self.timeouts.lock().unwrap().push(timeout);
         let hop = self
             .hops
@@ -206,7 +225,7 @@ fn attempt(fake: &ScriptedExecutor, timeout: Duration, redirects: u32) -> Attemp
         fake,
         &fake.timer(),
         &mut (),
-        request(),
+        &request(),
         timeout,
         redirects,
     ))
@@ -217,7 +236,8 @@ fn one_hop_without_a_redirect_returns_its_response() {
     let fake = ScriptedExecutor::new(vec![answered(200, 1)], vec![Ok(None)]);
     let timer = fake.timer();
     let mut session = ();
-    let future = run_attempt(&fake, &timer, &mut session, request(), THIRTY, 5);
+    let request = request();
+    let future = run_attempt(&fake, &timer, &mut session, &request, THIRTY, 5);
     assert_send(&future);
     let result = block_on(future);
     assert_eq!(result.record.hops().len(), 1);
@@ -362,6 +382,76 @@ fn time_between_hops_is_charged() {
         }
     );
     assert!(result.response.is_none());
+}
+
+/// The attempt sends the caller's own request, not a copy, so no time passes
+/// copying it, a large body and all, before the attempt's clock starts.
+#[test]
+fn an_attempt_sends_the_callers_request_as_it_is() {
+    let fake = ScriptedExecutor::new(vec![answered(200, 1)], vec![Ok(None)]);
+    let request = request();
+    let result = block_on(run_attempt(
+        &fake,
+        &fake.timer(),
+        &mut (),
+        &request,
+        THIRTY,
+        5,
+    ));
+    assert_eq!(result.response.unwrap().status, 200);
+    assert_eq!(fake.url_addresses(), [url_address(&request)]);
+}
+
+/// A response that ends the chain is checked against the deadline too: one
+/// whose `follow` runs past it is a timeout, not a response. The hop's 3 s
+/// and its `follow`'s 8 s are past 10 s.
+#[test]
+fn a_response_that_ends_the_chain_past_the_deadline_is_a_timeout() {
+    let fake = ScriptedExecutor::new(vec![answered(302, 3)], vec![Ok(None)])
+        .with_follow_times(vec![secs(8)]);
+    let result = attempt(&fake, secs(10), 5);
+    assert_eq!(result.record.hops().len(), 1);
+    assert_eq!(
+        result.record.outcome(),
+        Outcome::Failed {
+            kind: FailureKind::Timeout,
+            stage: FailureStage::Prepare
+        }
+    );
+    assert!(result.response.is_none());
+}
+
+/// With no redirects to follow, the one response is checked against the
+/// deadline on the caller's clock as well. A response with time to spare is
+/// the attempt's.
+#[test]
+fn a_response_with_no_redirects_past_the_deadline_is_a_timeout() {
+    let fake = ScriptedExecutor::new(vec![answered(200, 12)], vec![]);
+    let result = attempt(&fake, secs(10), 0);
+    assert_eq!(
+        result.record.outcome(),
+        Outcome::Failed {
+            kind: FailureKind::Timeout,
+            stage: FailureStage::Prepare
+        }
+    );
+    assert!(result.response.is_none());
+
+    // At exactly the deadline no time is left, as the executor's own
+    // deadline counts it.
+    let fake = ScriptedExecutor::new(vec![answered(200, 10)], vec![]);
+    let result = attempt(&fake, secs(10), 0);
+    assert_eq!(
+        result.record.outcome(),
+        Outcome::Failed {
+            kind: FailureKind::Timeout,
+            stage: FailureStage::Prepare
+        }
+    );
+
+    let fake = ScriptedExecutor::new(vec![answered(200, 9)], vec![]);
+    let result = attempt(&fake, secs(10), 0);
+    assert_eq!(result.response.unwrap().status, 200);
 }
 
 /// The plan's checks keep a timeout over 30 days out of a plan, but
@@ -753,6 +843,19 @@ fn a_hand_built_policy_is_held_to_the_caps() {
     assert_eq!(outcomes(&result), [status(503); 2]);
     assert_eq!(timer.sleeps(), [MAX_DURATION]);
     assert_eq!(fake.timeouts()[0], MAX_DURATION);
+}
+
+/// Each attempt of a step sends the step's own request, not a copy, so
+/// every attempt's clock starts before any time is spent on it.
+#[test]
+fn every_attempt_of_a_step_sends_the_request_as_it_is() {
+    let fake = ScriptedExecutor::new(vec![answered(503, 0); 2], vec![Ok(None); 2]);
+    let timer = fake.timer();
+    let request = request();
+    let address = url_address(&request);
+    let result = step(&fake, &timer, request, &retrying(2, 0, false));
+    assert_eq!(outcomes(&result), [status(503); 2]);
+    assert_eq!(fake.url_addresses(), [address; 2]);
 }
 
 #[test]
