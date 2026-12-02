@@ -52,12 +52,12 @@ pub struct StepResult {
 /// - After an attempt that isn't the last, the step retries when the attempt
 ///   ended with a `5xx` response, or failed with any kind except
 ///   `invalid_request`, `invalid_redirect` and `too_many_redirects`.
-/// - Each attempt starts again from the original request with the full
-///   `timeout`, timed on `timer`'s clock, and uses the same session. Between
-///   attempts the step waits `backoff` through `timer`, even when it is zero,
-///   and never after the last attempt. The response of an attempt that is
-///   retried is dropped before the wait, so the step never holds two
-///   responses at once.
+/// - Each attempt starts again from the original request, sent as it is and
+///   never copied, with the full `timeout`, timed on `timer`'s clock, and
+///   uses the same session. Between attempts the step waits `backoff`
+///   through `timer`, even when it is zero, and never after the last
+///   attempt. The response of an attempt that is retried is dropped before
+///   the wait, so the step never holds two responses at once.
 /// - The caps hold for every policy, even one built by hand: the step makes
 ///   at most [`MAX_RETRY_ATTEMPTS`] attempts, each following at most
 ///   [`MAX_REDIRECTS`] redirects, which [`run_attempt`] enforces, so it
@@ -129,7 +129,7 @@ impl<E: HttpExecutor, T: Timer> Attempt for Driver<'_, E, T> {
             self.executor,
             self.timer,
             self.session,
-            self.request.clone(),
+            &self.request,
             self.timeout,
             self.redirects,
         )
