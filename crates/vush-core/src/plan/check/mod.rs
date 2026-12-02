@@ -567,7 +567,7 @@ mod tests {
     use super::super::step::{
         Comparison, Condition, Expect, IfStep, RepeatStep, StatusMatch, Step,
     };
-    use super::super::step::{RequestStep, RequestTarget, RetryPolicy};
+    use super::super::step::{MAX_HEADER_NAME_BYTES, RequestStep, RequestTarget, RetryPolicy};
     use super::super::template::VarRef;
     use super::super::threshold::{Bound, PercentileStat};
     use super::super::value::{ByteSize, MAX_DURATION, Rate};
@@ -1292,6 +1292,14 @@ mod tests {
             PlanErrorKind::TooManyCookies.to_string(),
             format!("`max_cookies` must be at most {MAX_COOKIES}")
         );
+        assert_eq!(
+            PlanErrorKind::HeaderNameTooLong.to_string(),
+            format!("a header name can be at most {MAX_HEADER_NAME_BYTES} bytes")
+        );
+        assert_eq!(
+            PlanErrorKind::HeaderNameTooLong.to_string(),
+            "a header name can be at most 65535 bytes"
+        );
     }
 
     fn with_status(status: StatusMatch) -> PlanDraft {
@@ -1706,6 +1714,27 @@ mod tests {
                 &format!("{REQ}.headers."),
                 PlanErrorKind::InvalidHeaderName
             )]
+        );
+    }
+
+    #[test]
+    fn header_names_can_be_at_most_65535_bytes() {
+        assert_eq!(MAX_HEADER_NAME_BYTES, 65_535);
+        let longest = "x".repeat(MAX_HEADER_NAME_BYTES);
+        assert!(errors(&with_header(&longest, "v")).is_empty());
+
+        // The path keeps the key's first `MAX_PATH_KEY_BYTES` bytes.
+        let shown = format!("{REQ}.headers.{}…", "x".repeat(MAX_PATH_KEY_BYTES));
+        let over = "x".repeat(MAX_HEADER_NAME_BYTES + 1);
+        assert_eq!(
+            errors(&with_header(&over, "v")),
+            [at(&shown, PlanErrorKind::HeaderNameTooLong)]
+        );
+        // A bad byte is reported first, and only that.
+        let bad = format!("{over} ");
+        assert_eq!(
+            errors(&with_header(&bad, "v")),
+            [at(&shown, PlanErrorKind::InvalidHeaderName)]
         );
     }
 
