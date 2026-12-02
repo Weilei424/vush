@@ -128,6 +128,7 @@ pub fn parse(text: &str, format: Format) -> Result<WorkloadPlan, Vec<ConfigError
                         kind @ (PlanErrorKind::InvalidVariableName
                         | PlanErrorKind::ReservedVariableName
                         | PlanErrorKind::InvalidHeaderName
+                        | PlanErrorKind::HeaderNameTooLong
                         | PlanErrorKind::ForbiddenHeader) => (kind.to_string(), true),
                         // Core dropped the rest, so the list gets the closing note.
                         PlanErrorKind::TooManyErrors => {
