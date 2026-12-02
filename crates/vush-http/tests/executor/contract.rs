@@ -327,7 +327,7 @@ async fn every_failure_kind_has_a_real_cause() {
         &executor,
         &RealClock,
         &mut session,
-        get(format!("http://{addr}/loop")),
+        &get(format!("http://{addr}/loop")),
         TIMEOUT,
         2,
     )
