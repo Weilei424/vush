@@ -118,11 +118,13 @@ impl AttemptRecord {
     }
 
     /// Ends the attempt with a failure that no hop carries. It is a bug to end
-    /// an attempt twice. Core uses it four ways: a rejected redirect
+    /// an attempt twice. Core uses it five ways: a rejected redirect
     /// (`invalid_redirect`), an exhausted redirect limit
-    /// (`too_many_redirects`), no time left before the next hop, and no time
+    /// (`too_many_redirects`), no time left before the next hop, no time
     /// left for the response that would end the attempt (both `timeout` in
-    /// `prepare`).
+    /// `prepare`), and a hop that failed once the time had run out
+    /// (`timeout` in the stage the hop failed in, while the hop keeps its
+    /// own failure).
     pub fn end_with(&mut self, kind: FailureKind, stage: FailureStage) {
         debug_assert!(self.ending.is_none(), "an attempt ends only once");
         self.ending = Some((kind, stage));
