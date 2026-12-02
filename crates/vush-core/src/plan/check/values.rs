@@ -7,8 +7,8 @@ use super::super::error::{PlanError, PlanErrorKind};
 use super::super::load::{ClosedStop, ClosedVusLoad, LoadModel, RateSchedule, Stage};
 use super::super::settings::{MAX_COOKIES, MAX_REDIRECTS, MAX_RESPONSE_SIZE};
 use super::super::step::{
-    Condition, HttpMethod, MAX_REQUEST_HEADERS, MAX_RETRY_ATTEMPTS, RequestTarget, RetryPolicy,
-    StatusMatch,
+    Condition, HttpMethod, MAX_HEADER_NAME_BYTES, MAX_REQUEST_HEADERS, MAX_RETRY_ATTEMPTS,
+    RequestTarget, RetryPolicy, StatusMatch,
 };
 use super::super::template::{Template, TemplatePart};
 use super::super::value::{ByteSize, JsonNumber, MAX_DURATION, Rate};
@@ -196,10 +196,14 @@ fn is_token_byte(byte: u8) -> bool {
 }
 
 /// Checks one header. `at` is the header's own place, `...headers.<name>`:
-/// a bad name is reported there and so is a bad literal value.
+/// a bad name is reported there and so is a bad literal value. A name is
+/// checked for its bytes, then its length, then whether the client sets it,
+/// and only the first problem is reported.
 pub(super) fn header(name: &str, value: &Template, at: &At<'_>, errors: &mut Vec<PlanError>) {
     if name.is_empty() || !name.bytes().all(is_token_byte) {
         push(errors, at, PlanErrorKind::InvalidHeaderName);
+    } else if name.len() > MAX_HEADER_NAME_BYTES {
+        push(errors, at, PlanErrorKind::HeaderNameTooLong);
     } else if FORBIDDEN_HEADERS
         .iter()
         .any(|forbidden| name.eq_ignore_ascii_case(forbidden))
