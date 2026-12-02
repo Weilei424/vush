@@ -12,11 +12,11 @@ use rustls::RootCertStore;
 use vush_core::plan::{HttpSettings, HttpVersion, ResourceLimits, RetryPolicy};
 use vush_core::protocol::http::{HttpBody, HttpExecutor, HttpHop, HttpRequest, RequestUrl};
 use vush_core::protocol::{FailureKind, FailureStage, JsonValue, Outcome};
-use vush_core::runner::{StepPolicy, Timer, run_attempt, run_step};
+use vush_core::runner::{StepPolicy, run_attempt, run_step};
 use vush_http::Executor;
 
 use crate::common::{
-    LOCALHOST, MIB, NO_DIR, TIMEOUT, TestCa, close_after_head, echo, executor, failure,
+    LOCALHOST, MIB, NO_DIR, RealClock, TIMEOUT, TestCa, close_after_head, echo, executor, failure,
     garbage_status, get, hundred_and_one_headers, limited, one_503_then_gone, pairs, redirecting,
     refused_port, reply, send, send_within, settings, silent_after_head, spawn_h1, spawn_raw,
     spawn_tls, stalled_body, trusting,
@@ -260,7 +260,15 @@ async fn redirect_failures_never_show_the_canary() {
             get(format!("http://{addr}{path}")),
             Some(HttpBody::Text(CANARY.to_owned())),
         );
-        let result = run_attempt(&executor, &mut session, request, TIMEOUT, redirects).await;
+        let result = run_attempt(
+            &executor,
+            &RealClock,
+            &mut session,
+            request,
+            TIMEOUT,
+            redirects,
+        )
+        .await;
         assert_eq!(
             result.record.outcome(),
             Outcome::Failed {
@@ -296,14 +304,6 @@ async fn a_truncated_response_never_shows_the_canary() {
     }
 }
 
-struct TokioSleep;
-
-impl Timer for TokioSleep {
-    async fn sleep(&self, duration: Duration) {
-        tokio::time::sleep(duration).await;
-    }
-}
-
 #[tokio::test(flavor = "multi_thread")]
 async fn retried_steps_never_show_the_canary() {
     let addr = one_503_then_gone().await;
@@ -322,7 +322,7 @@ async fn retried_steps_never_show_the_canary() {
             allow_non_idempotent: true,
         }),
     };
-    let result = run_step(&executor, &TokioSleep, &mut session, request, &policy).await;
+    let result = run_step(&executor, &RealClock, &mut session, request, &policy).await;
 
     let attempts = result.record.attempts();
     assert_eq!(attempts.len(), 2);
