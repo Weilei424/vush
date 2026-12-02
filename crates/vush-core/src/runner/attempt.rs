@@ -18,7 +18,9 @@ pub struct AttemptResult {
 }
 
 /// Runs one attempt: sends `request`, and follows redirects while the
-/// executor's `follow` asks for them.
+/// executor's `follow` asks for them. `request` is sent as it is, never
+/// copied, so a large body costs the attempt no time before its clock
+/// starts.
 ///
 /// - A limit of N `redirects` allows at most N + 1 hops. With 0, nothing is
 ///   followed and a `3xx` is the response. A limit over [`MAX_REDIRECTS`] is
@@ -28,12 +30,16 @@ pub struct AttemptResult {
 ///   one deadline, `timeout` after [`Timer::now`] at its start, and each
 ///   `send` gets the time left until it on that clock. So the time between
 ///   hops counts as well as the hops' own: `follow`, and dropping the last
-///   hop's response and request. After a `follow` that asks for another
-///   hop, an attempt with no time left ends with `timeout` in `prepare`, and
-///   that hop isn't sent. A `timeout` over [`MAX_DURATION`] is lowered to
-///   it, so every attempt has a deadline, whoever calls it. Should even that
-///   be too long to add to the clock's [`Instant`], each `send` gets the
-///   whole `timeout`.
+///   hop's response and request. A hop the time runs out in fails in the
+///   stage it reached, as the executor reports it. Time that runs out after
+///   a hop's response arrived ends the attempt with `timeout` in `prepare`:
+///   after a `follow` that asks for another hop, that hop isn't sent, and
+///   the response that ends the attempt, after its `follow` or, with no
+///   redirects, as soon as it arrives, is the attempt's only while time is
+///   left. At exactly the deadline, no time is left.
+/// - A `timeout` over [`MAX_DURATION`] is lowered to it, so every attempt
+///   has a deadline, whoever calls it. Should even that be too long to add
+///   to the clock's [`Instant`], each `send` gets the whole `timeout`.
 /// - Intermediate responses are dropped once `follow` has read them. Only
 ///   their hop records stay.
 ///
@@ -42,19 +48,22 @@ pub async fn run_attempt<E: HttpExecutor, T: Timer>(
     executor: &E,
     timer: &T,
     session: &mut E::Session,
-    request: HttpRequest,
+    request: &HttpRequest,
     timeout: Duration,
     redirects: u32,
 ) -> AttemptResult {
     let redirects = redirects.min(MAX_REDIRECTS);
     let timeout = timeout.min(MAX_DURATION);
     let deadline = timer.now().checked_add(timeout);
-    let mut request = request;
+    // The request a redirect asked for, once there is one. Until then the
+    // caller's own request is sent, uncopied.
+    let mut redirected: Option<HttpRequest> = None;
     let mut followed: u32 = 0;
     let mut left = time_left(deadline, timer, timeout);
     let mut record: Option<AttemptRecord> = None;
     loop {
-        let hop = executor.send(session, &request, left).await;
+        let request = redirected.as_ref().unwrap_or(request);
+        let hop = executor.send(session, request, left).await;
         let hop_record = hop.record();
         match record.as_mut() {
             Some(record) => record.push(hop_record),
@@ -71,18 +80,10 @@ pub async fn run_attempt<E: HttpExecutor, T: Timer>(
             }
         };
         if redirects == 0 {
-            return AttemptResult {
-                record: record_now,
-                response: Some(response),
-            };
+            return accept(record_now, response, deadline, timer, timeout);
         }
-        match executor.follow(&request, &response) {
-            Ok(None) => {
-                return AttemptResult {
-                    record: record_now,
-                    response: Some(response),
-                };
-            }
+        match executor.follow(request, &response) {
+            Ok(None) => return accept(record_now, response, deadline, timer, timeout),
             Err(failure) => {
                 record_now.end_with(failure.kind, failure.stage);
                 return AttemptResult {
@@ -101,7 +102,7 @@ pub async fn run_attempt<E: HttpExecutor, T: Timer>(
                 // The last hop's response and request go before the time
                 // left is read, so the time dropping them takes counts too.
                 drop(response);
-                request = next;
+                redirected = Some(next);
                 left = time_left(deadline, timer, timeout);
                 if left.is_zero() {
                     record_now.end_with(FailureKind::Timeout, FailureStage::Prepare);
@@ -114,6 +115,29 @@ pub async fn run_attempt<E: HttpExecutor, T: Timer>(
                 record = Some(record_now);
             }
         }
+    }
+}
+
+/// Ends the attempt with `response`, the last hop's, unless the attempt's
+/// time ran out first on `timer`'s clock. Then it ends with `timeout` in
+/// `prepare`, as between hops, and gives no response.
+fn accept<T: Timer>(
+    mut record: AttemptRecord,
+    response: HttpResponse,
+    deadline: Option<Instant>,
+    timer: &T,
+    timeout: Duration,
+) -> AttemptResult {
+    if time_left(deadline, timer, timeout).is_zero() {
+        record.end_with(FailureKind::Timeout, FailureStage::Prepare);
+        return AttemptResult {
+            record,
+            response: None,
+        };
+    }
+    AttemptResult {
+        record,
+        response: Some(response),
     }
 }
 
