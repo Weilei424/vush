@@ -2,17 +2,17 @@
 
 use std::collections::VecDeque;
 use std::pin::pin;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use vush_core::plan::RetryPolicy;
 use vush_core::protocol::http::{
     HttpExecutor, HttpHop, HttpRequest, HttpResponse, RequestUrl, WireVersion,
 };
 use vush_core::protocol::{BodySizes, Failure, FailureKind, FailureStage, HopTiming, Outcome};
-use vush_core::runner::{StepPolicy, StepResult, Timer, run_attempt, run_step};
+use vush_core::runner::{AttemptResult, StepPolicy, StepResult, Timer, run_attempt, run_step};
 
 /// Polls a future once. The fake never waits, so one poll finishes it.
 fn block_on<F: Future>(future: F) -> F::Output {
@@ -26,9 +26,40 @@ fn block_on<F: Future>(future: F) -> F::Output {
 
 fn assert_send<T: Send>(_: &T) {}
 
+/// A simulated clock: a fixed start, plus the time the fakes let pass.
+#[derive(Clone)]
+struct Clock {
+    start: Instant,
+    passed: Arc<Mutex<Duration>>,
+}
+
+impl Clock {
+    fn new() -> Self {
+        Self {
+            start: Instant::now(),
+            passed: Arc::default(),
+        }
+    }
+
+    fn now(&self) -> Instant {
+        self.start + *self.passed.lock().unwrap()
+    }
+
+    fn advance(&self, by: Duration) {
+        *self.passed.lock().unwrap() += by;
+    }
+}
+
+/// Gives each `send` its scripted hop, and each `follow` its scripted answer.
+/// Its clock moves only when a fake moves it: by each hop's `timing.total`
+/// as the hop is sent, by each scripted follow time as `follow` answers, and
+/// by each wait of a timer from [`ScriptedExecutor::timer`].
 struct ScriptedExecutor {
     hops: Mutex<VecDeque<HttpHop>>,
     follows: Mutex<VecDeque<Result<Option<HttpRequest>, Failure>>>,
+    /// How long each `follow` takes, in order, and no time once they run out.
+    follow_times: Mutex<VecDeque<Duration>>,
+    clock: Clock,
     timeouts: Mutex<Vec<Duration>>,
     urls: Mutex<Vec<RequestUrl>>,
     follow_calls: AtomicUsize,
@@ -39,9 +70,25 @@ impl ScriptedExecutor {
         Self {
             hops: Mutex::new(hops.into()),
             follows: Mutex::new(follows.into()),
+            follow_times: Mutex::new(VecDeque::new()),
+            clock: Clock::new(),
             timeouts: Mutex::new(Vec::new()),
             urls: Mutex::new(Vec::new()),
             follow_calls: AtomicUsize::new(0),
+        }
+    }
+
+    /// The same, where the `follow` calls take `times`, in order.
+    fn with_follow_times(self, times: Vec<Duration>) -> Self {
+        *self.follow_times.lock().unwrap() = times.into();
+        self
+    }
+
+    /// A timer on this executor's clock.
+    fn timer(&self) -> RecordingTimer {
+        RecordingTimer {
+            clock: self.clock.clone(),
+            sleeps: Mutex::new(Vec::new()),
         }
     }
 
@@ -66,11 +113,14 @@ impl HttpExecutor for ScriptedExecutor {
     async fn send(&self, _session: &mut (), request: &HttpRequest, timeout: Duration) -> HttpHop {
         self.urls.lock().unwrap().push(request.url.clone());
         self.timeouts.lock().unwrap().push(timeout);
-        self.hops
+        let hop = self
+            .hops
             .lock()
             .unwrap()
             .pop_front()
-            .expect("a hop is scripted for every send")
+            .expect("a hop is scripted for every send");
+        self.clock.advance(hop.timing.total);
+        hop
     }
 
     fn follow(
@@ -79,6 +129,9 @@ impl HttpExecutor for ScriptedExecutor {
         _response: &HttpResponse,
     ) -> Result<Option<HttpRequest>, Failure> {
         self.follow_calls.fetch_add(1, Ordering::SeqCst);
+        if let Some(time) = self.follow_times.lock().unwrap().pop_front() {
+            self.clock.advance(time);
+        }
         self.follows
             .lock()
             .unwrap()
@@ -143,11 +196,28 @@ fn next() -> Result<Option<HttpRequest>, Failure> {
     Ok(Some(request()))
 }
 
+fn secs(n: u64) -> Duration {
+    Duration::from_secs(n)
+}
+
+/// Runs one attempt of `request()` on `fake`, timed on its clock.
+fn attempt(fake: &ScriptedExecutor, timeout: Duration, redirects: u32) -> AttemptResult {
+    block_on(run_attempt(
+        fake,
+        &fake.timer(),
+        &mut (),
+        request(),
+        timeout,
+        redirects,
+    ))
+}
+
 #[test]
 fn one_hop_without_a_redirect_returns_its_response() {
     let fake = ScriptedExecutor::new(vec![answered(200, 1)], vec![Ok(None)]);
+    let timer = fake.timer();
     let mut session = ();
-    let future = run_attempt(&fake, &mut session, request(), THIRTY, 5);
+    let future = run_attempt(&fake, &timer, &mut session, request(), THIRTY, 5);
     assert_send(&future);
     let result = block_on(future);
     assert_eq!(result.record.hops().len(), 1);
@@ -167,7 +237,7 @@ fn a_followed_chain_records_every_hop() {
         vec![answered(302, 1), answered(302, 1), answered(200, 1)],
         vec![next(), next(), Ok(None)],
     );
-    let result = block_on(run_attempt(&fake, &mut (), request(), THIRTY, 5));
+    let result = attempt(&fake, THIRTY, 5);
     assert_eq!(result.record.hops().len(), 3);
     assert_eq!(fake.follow_calls(), 3);
     assert_eq!(result.response.unwrap().status, 200);
@@ -176,7 +246,7 @@ fn a_followed_chain_records_every_hop() {
 #[test]
 fn redirects_zero_returns_the_3xx_without_calling_follow() {
     let fake = ScriptedExecutor::new(vec![answered(302, 1)], vec![]);
-    let result = block_on(run_attempt(&fake, &mut (), request(), THIRTY, 0));
+    let result = attempt(&fake, THIRTY, 0);
     assert_eq!(result.record.hops().len(), 1);
     assert_eq!(result.response.unwrap().status, 302);
     assert_eq!(fake.follow_calls(), 0);
@@ -188,7 +258,7 @@ fn an_exhausted_limit_ends_with_too_many_redirects() {
         vec![answered(302, 1), answered(302, 1), answered(302, 1)],
         vec![next(), next(), next()],
     );
-    let result = block_on(run_attempt(&fake, &mut (), request(), THIRTY, 2));
+    let result = attempt(&fake, THIRTY, 2);
     assert_eq!(result.record.hops().len(), 3);
     assert_eq!(
         result.record.outcome(),
@@ -209,7 +279,7 @@ fn a_rejected_redirect_ends_the_attempt() {
             FailureStage::Prepare,
         ))],
     );
-    let result = block_on(run_attempt(&fake, &mut (), request(), THIRTY, 5));
+    let result = attempt(&fake, THIRTY, 5);
     assert_eq!(result.record.hops().len(), 1);
     assert_eq!(
         result.record.outcome(),
@@ -227,7 +297,7 @@ fn a_failed_hop_ends_the_attempt_without_follow() {
         vec![failed(FailureKind::Connect, FailureStage::Connect, 1)],
         vec![],
     );
-    let result = block_on(run_attempt(&fake, &mut (), request(), THIRTY, 5));
+    let result = attempt(&fake, THIRTY, 5);
     assert_eq!(result.record.hops().len(), 1);
     assert_eq!(
         result.record.outcome(),
@@ -246,9 +316,7 @@ fn each_hop_gets_the_time_left() {
         vec![answered(302, 3), answered(302, 4), answered(200, 1)],
         vec![next(), next(), Ok(None)],
     );
-    let ten = Duration::from_secs(10);
-    block_on(run_attempt(&fake, &mut (), request(), ten, 5));
-    let secs = |n| Duration::from_secs(n);
+    attempt(&fake, secs(10), 5);
     assert_eq!(fake.timeouts(), [secs(10), secs(7), secs(3)]);
 }
 
@@ -258,8 +326,7 @@ fn no_time_left_ends_with_timeout_before_another_hop() {
         vec![answered(302, 3), answered(302, 4)],
         vec![next(), next()],
     );
-    let seven = Duration::from_secs(7);
-    let result = block_on(run_attempt(&fake, &mut (), request(), seven, 5));
+    let result = attempt(&fake, secs(7), 5);
     assert_eq!(result.record.hops().len(), 2);
     assert_eq!(
         result.record.outcome(),
@@ -268,24 +335,78 @@ fn no_time_left_ends_with_timeout_before_another_hop() {
             stage: FailureStage::Prepare
         }
     );
+    assert_eq!(fake.timeouts(), [secs(7), secs(4)]);
+    assert!(result.response.is_none());
+}
+
+/// The caller's clock times the whole attempt, so time that passes outside
+/// every hop, here in `follow`, is charged too.
+#[test]
+fn time_between_hops_is_charged() {
+    let fake = ScriptedExecutor::new(
+        vec![answered(302, 3), answered(302, 2), answered(200, 1)],
+        vec![next(), next(), Ok(None)],
+    )
+    .with_follow_times(vec![secs(1), secs(4)]);
+    let result = attempt(&fake, secs(10), 5);
+    // 3 s in the first hop and 1 s in its `follow` leave 6 s. The second
+    // hop's 2 s and its `follow`'s 4 s use up the rest, so the third hop is
+    // never sent.
+    assert_eq!(fake.timeouts(), [secs(10), secs(6)]);
+    assert_eq!(result.record.hops().len(), 2);
     assert_eq!(
-        fake.timeouts(),
-        [Duration::from_secs(7), Duration::from_secs(4)]
+        result.record.outcome(),
+        Outcome::Failed {
+            kind: FailureKind::Timeout,
+            stage: FailureStage::Prepare
+        }
     );
     assert!(result.response.is_none());
 }
 
+/// A timeout too long to add to the clock's now sets no deadline, so every
+/// hop gets all of it.
+#[test]
+fn a_timeout_past_the_clock_gives_every_hop_all_of_it() {
+    let fake = ScriptedExecutor::new(
+        vec![answered(302, 3), answered(200, 1)],
+        vec![next(), Ok(None)],
+    );
+    let result = attempt(&fake, Duration::MAX, 5);
+    assert_eq!(fake.timeouts(), [Duration::MAX, Duration::MAX]);
+    assert_eq!(result.response.unwrap().status, 200);
+}
+
+/// The plan's checks keep a limit over 20 out of a plan, but `run_attempt`
+/// holds one passed to it directly to the cap too. One more hop is scripted
+/// than the cap allows, so an attempt past it shows.
+#[test]
+fn a_hand_built_redirect_limit_is_held_to_the_cap() {
+    let fake = ScriptedExecutor::new(
+        vec![answered(302, 0); 22],
+        (0..22).map(|_| next()).collect(),
+    );
+    let result = attempt(&fake, THIRTY, 21);
+    assert_eq!(result.record.hops().len(), 21);
+    assert_eq!(fake.follow_calls(), 21);
+    assert_eq!(
+        result.record.outcome(),
+        Outcome::Failed {
+            kind: FailureKind::TooManyRedirects,
+            stage: FailureStage::Prepare
+        }
+    );
+    assert!(result.response.is_none());
+}
+
+/// A timer on a fake's clock. It records each wait, and lets the wait's time
+/// pass at once.
 struct RecordingTimer {
+    clock: Clock,
     sleeps: Mutex<Vec<Duration>>,
 }
 
 impl RecordingTimer {
-    fn new() -> Self {
-        Self {
-            sleeps: Mutex::new(Vec::new()),
-        }
-    }
-
     fn sleeps(&self) -> Vec<Duration> {
         self.sleeps.lock().unwrap().clone()
     }
@@ -294,6 +415,11 @@ impl RecordingTimer {
 impl Timer for RecordingTimer {
     async fn sleep(&self, duration: Duration) {
         self.sleeps.lock().unwrap().push(duration);
+        self.clock.advance(duration);
+    }
+
+    fn now(&self) -> Instant {
+        self.clock.now()
     }
 }
 
@@ -359,7 +485,7 @@ fn step(
 #[test]
 fn without_retry_a_5xx_is_the_response() {
     let fake = ScriptedExecutor::new(vec![answered(503, 1)], vec![Ok(None)]);
-    let timer = RecordingTimer::new();
+    let timer = fake.timer();
     let result = step(&fake, &timer, request(), &once());
     assert_eq!(outcomes(&result), [status(503)]);
     assert_eq!(result.response.unwrap().status, 503);
@@ -372,7 +498,7 @@ fn a_5xx_then_a_2xx_takes_two_attempts() {
         vec![answered(503, 1), answered(200, 1)],
         vec![Ok(None), Ok(None)],
     );
-    let timer = RecordingTimer::new();
+    let timer = fake.timer();
     let result = step(&fake, &timer, request(), &retrying(2, 250, false));
     assert_eq!(outcomes(&result), [status(503), status(200)]);
     assert_eq!(result.response.unwrap().status, 200);
@@ -394,7 +520,7 @@ fn transport_failures_are_retried() {
             vec![failed(kind, FailureStage::Connect, 0), answered(200, 0)],
             vec![Ok(None)],
         );
-        let timer = RecordingTimer::new();
+        let timer = fake.timer();
         let result = step(&fake, &timer, request(), &retrying(2, 0, false));
         assert_eq!(result.record.attempts().len(), 2, "{kind:?}");
         assert_eq!(result.response.unwrap().status, 200, "{kind:?}");
@@ -403,7 +529,6 @@ fn transport_failures_are_retried() {
 
 #[test]
 fn request_and_redirect_errors_are_not_retried() {
-    let timer = RecordingTimer::new();
     let one = |kind| Outcome::Failed {
         kind,
         stage: FailureStage::Prepare,
@@ -417,8 +542,10 @@ fn request_and_redirect_errors_are_not_retried() {
         )],
         vec![],
     );
+    let timer = fake.timer();
     let result = step(&fake, &timer, request(), &retrying(3, 0, false));
     assert_eq!(outcomes(&result), [one(FailureKind::InvalidRequest)]);
+    assert!(timer.sleeps().is_empty());
 
     let fake = ScriptedExecutor::new(
         vec![answered(302, 0)],
@@ -427,8 +554,10 @@ fn request_and_redirect_errors_are_not_retried() {
             FailureStage::Prepare,
         ))],
     );
+    let timer = fake.timer();
     let result = step(&fake, &timer, request(), &retrying(3, 0, false));
     assert_eq!(outcomes(&result), [one(FailureKind::InvalidRedirect)]);
+    assert!(timer.sleeps().is_empty());
 
     let fake = ScriptedExecutor::new(
         vec![answered(302, 0), answered(302, 0)],
@@ -436,6 +565,7 @@ fn request_and_redirect_errors_are_not_retried() {
     );
     let mut policy = retrying(3, 0, false);
     policy.redirects = 1;
+    let timer = fake.timer();
     let result = step(&fake, &timer, request(), &policy);
     assert_eq!(outcomes(&result), [one(FailureKind::TooManyRedirects)]);
     assert!(timer.sleeps().is_empty());
@@ -443,24 +573,22 @@ fn request_and_redirect_errors_are_not_retried() {
 
 #[test]
 fn client_errors_and_redirect_responses_are_not_retried() {
-    let timer = RecordingTimer::new();
-
     let fake = ScriptedExecutor::new(vec![answered(404, 0)], vec![Ok(None)]);
-    let result = step(&fake, &timer, request(), &retrying(3, 0, false));
+    let result = step(&fake, &fake.timer(), request(), &retrying(3, 0, false));
     assert_eq!(result.record.attempts().len(), 1);
     assert_eq!(result.response.unwrap().status, 404);
 
     let fake = ScriptedExecutor::new(vec![answered(302, 0)], vec![]);
     let mut policy = retrying(3, 0, false);
     policy.redirects = 0;
-    let result = step(&fake, &timer, request(), &policy);
+    let result = step(&fake, &fake.timer(), request(), &policy);
     assert_eq!(result.record.attempts().len(), 1);
     assert_eq!(result.response.unwrap().status, 302);
 
     let mut truncated = answered(200, 0);
     truncated.outcome.as_mut().unwrap().truncated = true;
     let fake = ScriptedExecutor::new(vec![truncated], vec![Ok(None)]);
-    let result = step(&fake, &timer, request(), &retrying(3, 0, false));
+    let result = step(&fake, &fake.timer(), request(), &retrying(3, 0, false));
     assert_eq!(result.record.attempts().len(), 1);
     assert!(result.response.unwrap().truncated);
 }
@@ -471,7 +599,7 @@ fn every_attempt_is_made_and_the_last_5xx_is_the_response() {
         vec![answered(503, 0), answered(503, 0), answered(503, 0)],
         vec![Ok(None), Ok(None), Ok(None)],
     );
-    let timer = RecordingTimer::new();
+    let timer = fake.timer();
     let result = step(&fake, &timer, request(), &retrying(3, 100, false));
     assert_eq!(result.record.attempts().len(), 3);
     assert_eq!(timer.sleeps(), [Duration::from_millis(100); 2]);
@@ -480,16 +608,15 @@ fn every_attempt_is_made_and_the_last_5xx_is_the_response() {
 
 #[test]
 fn non_idempotent_methods_retry_only_with_the_opt_in() {
-    let timer = RecordingTimer::new();
     let fake = ScriptedExecutor::new(vec![answered(503, 0)], vec![Ok(None)]);
-    let result = step(&fake, &timer, post(), &retrying(2, 0, false));
+    let result = step(&fake, &fake.timer(), post(), &retrying(2, 0, false));
     assert_eq!(result.record.attempts().len(), 1);
 
     let fake = ScriptedExecutor::new(
         vec![answered(503, 0), answered(200, 0)],
         vec![Ok(None), Ok(None)],
     );
-    let result = step(&fake, &timer, post(), &retrying(2, 0, true));
+    let result = step(&fake, &fake.timer(), post(), &retrying(2, 0, true));
     assert_eq!(outcomes(&result), [status(503), status(200)]);
 }
 
@@ -499,7 +626,7 @@ fn the_original_method_decides() {
         vec![answered(303, 0), answered(503, 0)],
         vec![Ok(Some(to("http://127.0.0.1/next"))), Ok(None)],
     );
-    let timer = RecordingTimer::new();
+    let timer = fake.timer();
     let result = step(&fake, &timer, post(), &retrying(2, 0, false));
     assert_eq!(result.record.attempts().len(), 1);
     assert_eq!(result.record.attempts()[0].hops().len(), 2);
@@ -512,11 +639,10 @@ fn each_attempt_restarts_with_the_full_timeout() {
         vec![answered(302, 3), answered(503, 4), answered(200, 1)],
         vec![Ok(Some(to("http://127.0.0.1/next"))), Ok(None), Ok(None)],
     );
-    let timer = RecordingTimer::new();
+    let timer = fake.timer();
     let mut policy = retrying(2, 0, false);
     policy.timeout = Duration::from_secs(10);
     let result = step(&fake, &timer, request(), &policy);
-    let secs = Duration::from_secs;
     assert_eq!(fake.timeouts(), [secs(10), secs(7), secs(10)]);
     let absolute = |url: &str| RequestUrl::Absolute(url.to_string());
     assert_eq!(
@@ -534,7 +660,7 @@ fn each_attempt_restarts_with_the_full_timeout() {
 fn fewer_than_two_attempts_make_one() {
     for attempts in [1, 0] {
         let fake = ScriptedExecutor::new(vec![answered(503, 0)], vec![Ok(None)]);
-        let timer = RecordingTimer::new();
+        let timer = fake.timer();
         let result = step(&fake, &timer, request(), &retrying(attempts, 0, false));
         assert_eq!(result.record.attempts().len(), 1);
         assert!(timer.sleeps().is_empty());
@@ -547,7 +673,7 @@ fn a_zero_backoff_still_sleeps() {
         vec![answered(503, 0), answered(200, 0)],
         vec![Ok(None), Ok(None)],
     );
-    let timer = RecordingTimer::new();
+    let timer = fake.timer();
     step(&fake, &timer, request(), &retrying(2, 0, false));
     assert_eq!(timer.sleeps(), [Duration::ZERO]);
 }
@@ -565,7 +691,7 @@ fn the_largest_step_records_210_hops() {
         follows.push(Ok(None));
     }
     let fake = ScriptedExecutor::new(hops, follows);
-    let timer = RecordingTimer::new();
+    let timer = fake.timer();
     let mut policy = retrying(10, 0, false);
     policy.redirects = 20;
     let result = step(&fake, &timer, request(), &policy);
@@ -592,7 +718,7 @@ fn the_largest_step_records_210_hops() {
 #[test]
 fn a_hand_built_policy_is_held_to_the_caps() {
     let fake = ScriptedExecutor::new(vec![answered(503, 0); 11], vec![Ok(None); 11]);
-    let timer = RecordingTimer::new();
+    let timer = fake.timer();
     let result = step(&fake, &timer, request(), &retrying(11, 0, false));
     assert_eq!(outcomes(&result), [status(503); 10]);
     assert_eq!(timer.sleeps().len(), 9);
@@ -603,7 +729,7 @@ fn a_hand_built_policy_is_held_to_the_caps() {
     );
     let mut policy = once();
     policy.redirects = 21;
-    let result = step(&fake, &timer, request(), &policy);
+    let result = step(&fake, &fake.timer(), request(), &policy);
     assert_eq!(
         outcomes(&result),
         [Outcome::Failed {
@@ -618,6 +744,6 @@ fn a_hand_built_policy_is_held_to_the_caps() {
 #[test]
 fn a_step_future_is_send() {
     let fake = ScriptedExecutor::new(vec![], vec![]);
-    let timer = RecordingTimer::new();
+    let timer = fake.timer();
     assert_send(&run_step(&fake, &timer, &mut (), request(), &once()));
 }
