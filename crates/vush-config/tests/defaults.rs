@@ -862,11 +862,10 @@ fn caps_match_the_constants() {
         "the header-cap bullet is missing or out of date"
     );
     assert!(
-        DOC.contains(&format!(
-            "A header name is at most {MAX_HEADER_NAME_BYTES} bytes long"
-        )),
+        DOC.contains("A header name is at most 65,535 bytes long"),
         "the header-name length rule is missing or out of date"
     );
+    assert_eq!(MAX_HEADER_NAME_BYTES, 65_535);
     let attempts = type_cell("`retry`", "`attempts`");
     assert!(
         attempts.starts_with(&format!("integer, 2 to {MAX_RETRY_ATTEMPTS}.")),
