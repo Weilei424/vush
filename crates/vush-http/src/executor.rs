@@ -13,7 +13,7 @@ use http::header::{COOKIE, SET_COOKIE};
 use http::{HeaderValue, Request, Response, Version};
 use http_body_util::BodyExt;
 use rustls::RootCertStore;
-use vush_core::plan::{HttpSettings, HttpVersion, ResourceLimits};
+use vush_core::plan::{HttpSettings, HttpVersion, MAX_COOKIES, MAX_RESPONSE_SIZE, ResourceLimits};
 use vush_core::protocol::http::{HttpExecutor, HttpHop, HttpRequest, HttpResponse, WireVersion};
 use vush_core::protocol::{BodySizes, Failure, FailureKind, FailureStage, HopTiming};
 
@@ -203,9 +203,9 @@ pub(crate) enum Transport {
 ///     answers every new connection with `GOAWAY`, can't keep it
 ///     reconnecting. A connection that sent `GOAWAY` after it had opened a
 ///     stream sends every hop on, fresh or not.
-/// - `max_response_size` is the body limit. A longer body is read to the end,
-///   its start kept up to the limit, and marked `truncated`. Its connection
-///   is reused.
+/// - `max_response_size` is the body limit, at most [`MAX_RESPONSE_SIZE`].
+///   A longer body is read to the end, its start kept up to the limit, and
+///   marked `truncated`. Its connection is reused.
 /// - `decompress` asks for gzip and br bodies and decodes them. A request
 ///   with no `Accept-Encoding` of its own gets `Accept-Encoding: gzip, br`. A
 ///   response whose one `Content-Encoding` is `gzip`, `x-gzip` or `br` is
@@ -236,10 +236,10 @@ pub(crate) enum Transport {
 ///   connection. A connection still writing a request the server answered
 ///   early goes back only once that write is done.
 /// - `cookies`, with the limits' `max_cookies`, sets whether each session
-///   has a cookie jar and its size: none under `cookies: false` or
-///   `max_cookies: 0`. A session reads every `Set-Cookie` of a response
-///   when its head arrives, on every status, and stores those the cookie
-///   rules accept. It sends its cookies with each
+///   has a cookie jar and its size, at most [`MAX_COOKIES`]: none under
+///   `cookies: false` or `max_cookies: 0`. A session reads every
+///   `Set-Cookie` of a response when its head arrives, on every status, and
+///   stores those the cookie rules accept. It sends its cookies with each
 ///   request they match. `cookies` and `max_cookies` don't change pool
 ///   sharing, because sharing a pool never shares cookies.
 /// - `timeout` and `redirects` are core's. Core passes the time left to each
@@ -265,13 +265,21 @@ pub struct Executor {
 
 /// The size of each session's jar under `settings` and `limits`, or `None`
 /// when sessions keep no cookies: under `cookies: false` or
-/// `max_cookies: 0`.
+/// `max_cookies: 0`. A `max_cookies` over [`MAX_COOKIES`] is lowered to it,
+/// so limits that never went through `WorkloadPlan::new` keep its cap.
 pub(crate) fn jar_limit(settings: &HttpSettings, limits: &ResourceLimits) -> Option<NonZeroU32> {
     if settings.cookies {
-        NonZeroU32::new(limits.max_cookies)
+        NonZeroU32::new(limits.max_cookies.min(MAX_COOKIES))
     } else {
         None
     }
+}
+
+/// The body limit under `settings`: `max_response_size`, lowered to
+/// [`MAX_RESPONSE_SIZE`] when it is over, so settings that never went through
+/// `WorkloadPlan::new` keep its cap.
+pub(crate) fn body_limit(settings: &HttpSettings) -> u64 {
+    settings.max_response_size.0.min(MAX_RESPONSE_SIZE.0)
 }
 
 impl Executor {
@@ -282,10 +290,24 @@ impl Executor {
     /// and any HTTP/1.1 write that stalls, are bounded by `timeout`. Its jar
     /// limit is `limits.max_cookies`, and nothing else in `limits` is read.
     ///
+    /// `settings` and `limits` don't go through [`WorkloadPlan::new`], so
+    /// a value over one of the plan's caps is lowered to that cap, in the
+    /// build steps [`Executors`] runs too: `max_response_size` to
+    /// [`MAX_RESPONSE_SIZE`] (64 MiB), `max_cookies` to [`MAX_COOKIES`]
+    /// (3000), and the `timeout` that bounds background connects and stalled
+    /// writes to [`MAX_DURATION`] (30 days). No other setting it reads has a
+    /// cap in the plan. `redirects` isn't read here: [`run_attempt`] lowers
+    /// it itself.
+    ///
     /// Building fails with [`BuildError::CaFile`] at [`Scope::File`] when
     /// `tls.ca_file` can't be used, and with [`BuildError::NoTrustedRoots`]
     /// when no root is left. Under `tls.insecure`, neither the system's roots
     /// nor `tls.ca_file` are read.
+    ///
+    /// [`WorkloadPlan::new`]: vush_core::plan::WorkloadPlan::new
+    /// [`Executors`]: crate::Executors
+    /// [`MAX_DURATION`]: vush_core::plan::MAX_DURATION
+    /// [`run_attempt`]: vush_core::runner::run_attempt
     pub fn new(
         settings: &HttpSettings,
         limits: &ResourceLimits,
@@ -726,9 +748,9 @@ mod tests {
     use rustls::pki_types::PrivatePkcs8KeyDer;
     use tokio::net::TcpListener;
     use tokio_rustls::TlsAcceptor;
-    use vush_core::plan::PoolScope;
+    use vush_core::plan::{ByteSize, PoolScope};
     use vush_core::protocol::http::RequestUrl;
-    use vush_core::runner::run_attempt;
+    use vush_core::runner::{Timer, run_attempt};
 
     use super::*;
     use crate::connector::Resolver;
@@ -921,6 +943,19 @@ mod tests {
         );
     }
 
+    /// The real clock for `run_attempt`, which never waits.
+    struct RealClock;
+
+    impl Timer for RealClock {
+        async fn sleep(&self, _duration: Duration) {
+            unreachable!("run_attempt never waits")
+        }
+
+        fn now(&self) -> Instant {
+            Instant::now()
+        }
+    }
+
     /// Keeps every response its executor gets, so a test sees the hops that
     /// `run_attempt` drops.
     struct Recording {
@@ -986,7 +1021,15 @@ mod tests {
             format!("http://a.vush.test:{port}/start"),
             &[("Cookie", "mine=1"), ("Authorization", "Bearer t")],
         );
-        let attempt = run_attempt(&executor, &mut session, request, NAMED_TIMEOUT, 5).await;
+        let attempt = run_attempt(
+            &executor,
+            &RealClock,
+            &mut session,
+            request,
+            NAMED_TIMEOUT,
+            5,
+        )
+        .await;
         assert_eq!(
             attempt.response.expect("the chain ends at /end").status,
             200
@@ -1218,6 +1261,45 @@ mod tests {
             Err(protocol),
             "err, no deadline"
         );
+    }
+
+    /// The plan's checks keep these out of a plan, but settings and limits
+    /// built by hand, as a lone executor's are, are held to the caps too.
+    #[test]
+    fn the_body_and_jar_limits_are_held_to_the_plan_caps() {
+        let size = |bytes| HttpSettings {
+            max_response_size: ByteSize(bytes),
+            ..HttpSettings::default()
+        };
+        let cap = MAX_RESPONSE_SIZE.0;
+        for (bytes, kept) in [(cap + 1, cap), (u64::MAX, cap), (cap, cap), (1, 1)] {
+            assert_eq!(body_limit(&size(bytes)), kept, "{bytes}");
+        }
+        let cookies = |max_cookies| ResourceLimits {
+            max_cookies,
+            ..ResourceLimits::default()
+        };
+        let settings = HttpSettings::default();
+        for (max, held) in [
+            (MAX_COOKIES + 1, MAX_COOKIES),
+            (u32::MAX, MAX_COOKIES),
+            (MAX_COOKIES, MAX_COOKIES),
+            (1, 1),
+        ] {
+            let jar = jar_limit(&settings, &cookies(max));
+            assert_eq!(jar, NonZeroU32::new(held), "{max}");
+        }
+        assert_eq!(jar_limit(&settings, &cookies(0)), None);
+
+        let executor = Executor::with_roots(
+            &size(cap + 1),
+            &cookies(MAX_COOKIES + 1),
+            Path::new("."),
+            RootCertStore::empty(),
+        )
+        .unwrap();
+        assert_eq!(executor.limit, cap);
+        assert_eq!(executor.cookies, NonZeroU32::new(MAX_COOKIES));
     }
 
     #[test]
