@@ -12,9 +12,9 @@ use std::time::Duration;
 
 use vush_config::{Format, MAX_DEPTH, MAX_FILE_BYTES, MAX_TEXT_BYTES, MAX_VALUES, parse};
 use vush_core::plan::{
-    ByteSize, Expect, HttpSettings, MAX_COOKIES, MAX_DURATION, MAX_REDIRECTS, MAX_REQUEST_HEADERS,
-    MAX_RESPONSE_SIZE, MAX_RETRY_ATTEMPTS, RequestStep, ResourceLimits, StatusMatch, Step,
-    WorkloadPlan, parse_duration,
+    ByteSize, Expect, HttpSettings, MAX_COOKIES, MAX_DURATION, MAX_HEADER_NAME_BYTES,
+    MAX_REDIRECTS, MAX_REQUEST_HEADERS, MAX_RESPONSE_SIZE, MAX_RETRY_ATTEMPTS, RequestStep,
+    ResourceLimits, StatusMatch, Step, WorkloadPlan, parse_duration,
 };
 
 use Check::{Holds, Same};
@@ -860,6 +860,12 @@ fn caps_match_the_constants() {
             "A request sets at most {MAX_REQUEST_HEADERS} header names of its own."
         )),
         "the header-cap bullet is missing or out of date"
+    );
+    assert!(
+        DOC.contains(&format!(
+            "A header name is at most {MAX_HEADER_NAME_BYTES} bytes long"
+        )),
+        "the header-name length rule is missing or out of date"
     );
     let attempts = type_cell("`retry`", "`attempts`");
     assert!(
