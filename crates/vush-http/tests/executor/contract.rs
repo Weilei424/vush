@@ -14,8 +14,8 @@ use vush_core::runner::run_attempt;
 use vush_http::Executor;
 
 use crate::common::{
-    BODY_DELAY, CountingServer, DropAt, Dropper, HEAD_DELAY, LOCALHOST, MIB, NO_DIR, TIMEOUT,
-    TestCa, after_two_arrivals, bad_content_length, both_framings, close_after_head,
+    BODY_DELAY, CountingServer, DropAt, Dropper, HEAD_DELAY, LOCALHOST, MIB, NO_DIR, RealClock,
+    TIMEOUT, TestCa, after_two_arrivals, bad_content_length, both_framings, close_after_head,
     early_hints_then_ok, echo, executor, failure, garbage_status, get, h2_data_on_stream_zero,
     h2_goaway_before_response, http_reply_to_tls, method, pairs, poll_once, redirecting,
     refused_port, response, send, send_within, settings, short_body_then_close, silent_after_head,
@@ -325,6 +325,7 @@ async fn every_failure_kind_has_a_real_cause() {
     let mut session = executor.new_session();
     let result = run_attempt(
         &executor,
+        &RealClock,
         &mut session,
         get(format!("http://{addr}/loop")),
         TIMEOUT,
