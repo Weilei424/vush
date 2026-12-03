@@ -52,7 +52,11 @@
 //!   connection, and fails as `timeout` in `connect`: its HTTP/1.1
 //!   connection, unused, goes back to the pool, and its HTTP/2 slot to the
 //!   next hop at the gate. So a hop whose timer would fire in the poll that
-//!   gives it a connection or a slot never sends its request.
+//!   gives it a connection or a slot never sends its request. The copy of
+//!   the request that hyper or h2 is handed is built before the check, and
+//!   under HTTP/2 before the wait at the gate, so a deadline that passes
+//!   while the copy is made stops the request too: only the hand-over
+//!   follows the check.
 //! - **Unsent requests.** A request that never reached its connection, because
 //!   the connection closed, died, or was retired by a `GOAWAY`, goes to
 //!   another connection, or fails the hop as `connection_closed` in
@@ -104,7 +108,7 @@ use vush_core::plan::HttpVersion;
 use vush_core::protocol::{ConnectionSetup, Failure, FailureKind, FailureStage};
 
 use self::gate::Take;
-use self::h2::{Exchange, H2Body, H2Conn};
+use self::h2::{Exchange, H2Body, H2Conn, h2_request};
 use self::origin::{H1Conn, Key, Lent, State, close_h2};
 use crate::body::CountingBody;
 use crate::classify::{classify, timeout};
@@ -326,13 +330,14 @@ impl Pool {
     }
 
     /// Sends `request` on the HTTP/2 connection `conn` and waits for the
-    /// head. The hop waits at the connection's gate for `take`, in `connect`,
-    /// and hands h2 the request in the poll that gives it a slot. A hop whose
-    /// deadline has passed by then hands h2 nothing and fails as `timeout` in
-    /// `connect`, and its slot goes to the next hop. The body goes out inside
-    /// the hop, counted into `hop.sent`. It gives `None` when the request
-    /// never reached h2 and [`after_unsent`] sends the hop on to another
-    /// connection.
+    /// head. The hop builds the head h2 is handed (see [`h2_request`]) first,
+    /// then waits at the connection's gate for `take`, in `connect`, and
+    /// hands h2 the head in the poll that gives it a slot. A hop whose
+    /// deadline has passed by then, while the head was built or while it
+    /// waited, hands h2 nothing and fails as `timeout` in `connect`, and its
+    /// slot goes to the next hop. The body goes out inside the hop, counted
+    /// into `hop.sent`. It gives `None` when the request never reached h2 and
+    /// [`after_unsent`] sends the hop on to another connection.
     async fn try_h2(
         &self,
         key: &Key,
@@ -341,6 +346,12 @@ impl Pool {
         request: &Request<Bytes>,
         hop: &mut Hop<'_>,
     ) -> Result<Option<Response<ResponseBody>>, Failure> {
+        // Built before the deadline check, so time spent copying the
+        // request's headers counts against the deadline. Each call builds
+        // its own, because h2 takes the head, and a hop sent on to another
+        // connection calls this again.
+        let head = h2_request(request);
+        let end_of_stream = request.body().is_empty();
         let Ok(slot) = take.await else {
             // The connection was retired while the hop waited.
             return conn.link.unsent(fresh).await.map_or(Ok(None), Err);
@@ -352,7 +363,7 @@ impl Pool {
             drop(slot);
             return Err(timeout(FailureStage::Connect));
         }
-        let opened = match conn.open(request) {
+        let opened = match conn.open(head, end_of_stream) {
             Ok(opened) => opened,
             Err(refused) => {
                 // Closed first, so the slot goes to no other hop.
@@ -622,7 +633,8 @@ mod tests {
     use hyper::service::service_fn;
     use hyper_util::rt::{TokioExecutor, TokioIo};
     use rustls::RootCertStore;
-    use tokio::net::TcpListener;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
     use vush_core::plan::HttpVersion;
     use vush_core::protocol::{Failure, FailureKind, FailureStage};
 
@@ -737,9 +749,19 @@ mod tests {
         deadline: Option<Instant>,
         marker: &Arc<StageMarker>,
     ) -> (Result<(), Failure>, Option<Handed>) {
+        let request = Request::get(url).body(Bytes::new()).unwrap();
+        try_request(pool, request, deadline, marker).await
+    }
+
+    /// [`try_hop_marked`], sending `request` as it is.
+    async fn try_request(
+        pool: &Pool,
+        request: Request<Bytes>,
+        deadline: Option<Instant>,
+        marker: &Arc<StageMarker>,
+    ) -> (Result<(), Failure>, Option<Handed>) {
         let sent = Arc::new(AtomicU64::new(0));
         let mut handed = None;
-        let request = Request::get(url).body(Bytes::new()).unwrap();
         let hop = Hop {
             marker,
             sent: &sent,
@@ -817,6 +839,139 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn an_expired_hop_hands_an_http2_stream_nothing() {
         an_expired_hop_hands_nothing_over(HttpVersion::Http2).await;
+    }
+
+    /// An HTTP/2 server with prior knowledge on 127.0.0.1, spoken frame by
+    /// frame, that answers every request `200` with no body. It records the
+    /// stream ID of each request's `HEADERS` frame as it arrives, so no
+    /// head, however large, can reach it uncounted. Its `SETTINGS` are
+    /// empty: no limit on streams or on a header list.
+    async fn spawn_h2_frames() -> (SocketAddr, Arc<Mutex<Vec<u32>>>) {
+        let listener = TcpListener::bind((IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let streams = Arc::new(Mutex::new(Vec::new()));
+        let seen = streams.clone();
+        tokio::spawn(async move {
+            while let Ok((tcp, _)) = listener.accept().await {
+                tokio::spawn(serve_frames(tcp, seen.clone()));
+            }
+        });
+        (addr, streams)
+    }
+
+    /// One connection of [`spawn_h2_frames`]'s.
+    async fn serve_frames(mut tcp: TcpStream, seen: Arc<Mutex<Vec<u32>>>) {
+        const HEADERS: u8 = 0x1;
+        const SETTINGS: u8 = 0x4;
+        const CONTINUATION: u8 = 0x9;
+        const ACK: u8 = 0x1;
+        const END_HEADERS: u8 = 0x4;
+        let mut preface = [0; 24];
+        if tcp.read_exact(&mut preface).await.is_err() {
+            return;
+        }
+        // SETTINGS, empty
+        if tcp
+            .write_all(&[0, 0, 0, SETTINGS, 0, 0, 0, 0, 0])
+            .await
+            .is_err()
+        {
+            return;
+        }
+        loop {
+            let mut header = [0; 9];
+            if tcp.read_exact(&mut header).await.is_err() {
+                return;
+            }
+            let len =
+                usize::from(header[0]) << 16 | usize::from(header[1]) << 8 | usize::from(header[2]);
+            let mut payload = vec![0; len];
+            if tcp.read_exact(&mut payload).await.is_err() {
+                return;
+            }
+            let (kind, flags) = (header[3], header[4]);
+            let id = [header[5] & 0x7f, header[6], header[7], header[8]];
+            if kind == HEADERS {
+                seen.lock().unwrap().push(u32::from_be_bytes(id));
+            }
+            let reply: &[u8] = match kind {
+                SETTINGS if flags & ACK == 0 => &[0, 0, 0, SETTINGS, ACK, 0, 0, 0, 0],
+                // HEADERS on the request's stream with END_STREAM and
+                // END_HEADERS: `:status: 200` (HPACK index 8).
+                HEADERS | CONTINUATION if flags & END_HEADERS != 0 => {
+                    &[0, 0, 1, HEADERS, 0x5, id[0], id[1], id[2], id[3], 0x88]
+                }
+                _ => continue,
+            };
+            if tcp.write_all(reply).await.is_err() {
+                return;
+            }
+        }
+    }
+
+    /// How many values the request's one header holds in
+    /// [`a_deadline_that_passes_while_the_http2_head_is_built_sends_nothing`],
+    /// so that copying them takes a few milliseconds.
+    const VALUES: usize = 100_000;
+
+    /// Codex's case. A hop builds the head h2 is handed, a copy of its
+    /// request, before it checks its deadline, so a deadline that passes
+    /// while the copy is made stops the request. The copy of a header with
+    /// [`VALUES`] values takes about `copy`, measured here, and the hop's
+    /// deadline is a quarter of that after it starts, on a connection whose
+    /// gate is open. It fails as `timeout` in `connect` and names no
+    /// connection, and the server never sees its stream: the next hop's
+    /// request is the connection's second.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_deadline_that_passes_while_the_http2_head_is_built_sends_nothing() {
+        let (addr, streams) = spawn_h2_frames().await;
+        let pool = pool(HttpVersion::Http2);
+        // The connection is made and its gate open, so the hop never waits.
+        hop(&pool, addr).await;
+
+        let mut request = Request::get(format!("http://{addr}/"))
+            .body(Bytes::new())
+            .unwrap();
+        let name = http::HeaderName::from_static("x-many");
+        for _ in 0..VALUES {
+            request
+                .headers_mut()
+                .append(&name, http::HeaderValue::from_static("v"));
+        }
+        let copy = (0..5)
+            .map(|_| {
+                let start = Instant::now();
+                let head = h2_request(&request);
+                let took = start.elapsed();
+                drop(head);
+                took
+            })
+            .min()
+            .unwrap();
+
+        let marker = Arc::new(StageMarker::new());
+        marker.set(FailureStage::Connect);
+        let deadline = Instant::now() + copy / 4;
+        let (outcome, handed) = try_request(&pool, request, Some(deadline), &marker).await;
+        assert_eq!(
+            outcome,
+            Err(Failure {
+                kind: FailureKind::Timeout,
+                stage: FailureStage::Connect,
+                message: "the hop ran out of time",
+            })
+        );
+        assert!(handed.is_none(), "no connection is named");
+        assert_eq!(marker.get(), FailureStage::Connect);
+
+        hop(&pool, addr).await;
+        assert_eq!(
+            *streams.lock().unwrap(),
+            [1, 3],
+            "the expired hop's request never reached the server"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
