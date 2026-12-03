@@ -1,0 +1,5 @@
+error: a request can set Host only once
+  --> repeated-host-header.yaml:13:13
+   = at scenarios[0].steps[0].request.headers.host
+
+repeated-host-header.yaml: not valid, 1 problem
