@@ -1341,6 +1341,113 @@ pub fn h2_data_on_stream_zero(stream: TcpStream) -> BoxFuture {
     })
 }
 
+/// Sends `SETTINGS` and reads like [`h2_reset_after_one_frame`] up to the
+/// request's `HEADERS`, then writes `frames`, in order on the socket, and
+/// holds the connection.
+async fn answer_h2(stream: TcpStream, frames: &'static [u8]) {
+    if !settings_to_request_headers(&stream).await {
+        return;
+    }
+    write_all(&stream, frames).await;
+    pending::<()>().await;
+}
+
+/// Answers over HTTP/2 (prior knowledge) `204` with no `content-length`,
+/// then a `DATA` frame `hello` that ends the stream.
+pub fn h2_204_with_data(stream: TcpStream) -> BoxFuture {
+    #[rustfmt::skip]
+    const FRAMES: &[u8] = &[
+        // SETTINGS with ACK, for the client's
+        0, 0, 0, 0x4, 0x1, 0, 0, 0, 0,
+        // HEADERS on stream 1 with END_HEADERS: `:status: 204` (HPACK index 9)
+        0, 0, 1, 0x1, 0x4, 0, 0, 0, 1, 0x89,
+        // DATA on stream 1 with END_STREAM: "hello"
+        0, 0, 5, 0x0, 0x1, 0, 0, 0, 1, b'h', b'e', b'l', b'l', b'o',
+    ];
+    Box::pin(answer_h2(stream, FRAMES))
+}
+
+/// [`h2_204_with_data`], with `304`.
+pub fn h2_304_with_data(stream: TcpStream) -> BoxFuture {
+    #[rustfmt::skip]
+    const FRAMES: &[u8] = &[
+        // SETTINGS with ACK, for the client's
+        0, 0, 0, 0x4, 0x1, 0, 0, 0, 0,
+        // HEADERS on stream 1 with END_HEADERS: `:status: 304` (HPACK index 11)
+        0, 0, 1, 0x1, 0x4, 0, 0, 0, 1, 0x8b,
+        // DATA on stream 1 with END_STREAM: "hello"
+        0, 0, 5, 0x0, 0x1, 0, 0, 0, 1, b'h', b'e', b'l', b'l', b'o',
+    ];
+    Box::pin(answer_h2(stream, FRAMES))
+}
+
+/// Answers over HTTP/2 (prior knowledge) `204` with `content-length: 0`,
+/// then a `DATA` frame `hello` that ends the stream.
+pub fn h2_204_of_length_0_with_data(stream: TcpStream) -> BoxFuture {
+    #[rustfmt::skip]
+    const FRAMES: &[u8] = &[
+        // SETTINGS with ACK, for the client's
+        0, 0, 0, 0x4, 0x1, 0, 0, 0, 0,
+        // HEADERS on stream 1 with END_HEADERS: `:status: 204` (HPACK index
+        // 9), then `content-length: 0`, a literal without indexing on
+        // HPACK name index 28
+        0, 0, 5, 0x1, 0x4, 0, 0, 0, 1, 0x89, 0x0f, 0x0d, 1, b'0',
+        // DATA on stream 1 with END_STREAM: "hello"
+        0, 0, 5, 0x0, 0x1, 0, 0, 0, 1, b'h', b'e', b'l', b'l', b'o',
+    ];
+    Box::pin(answer_h2(stream, FRAMES))
+}
+
+/// Answers over HTTP/2 (prior knowledge) `304` with `content-length: 80`,
+/// the length a `200` would have had, then an empty `DATA` frame that ends
+/// the stream.
+pub fn h2_304_of_length_80_then_empty_data(stream: TcpStream) -> BoxFuture {
+    #[rustfmt::skip]
+    const FRAMES: &[u8] = &[
+        // SETTINGS with ACK, for the client's
+        0, 0, 0, 0x4, 0x1, 0, 0, 0, 0,
+        // HEADERS on stream 1 with END_HEADERS: `:status: 304` (HPACK index
+        // 11), then `content-length: 80`, a literal without indexing on
+        // HPACK name index 28
+        0, 0, 6, 0x1, 0x4, 0, 0, 0, 1, 0x8b, 0x0f, 0x0d, 2, b'8', b'0',
+        // DATA on stream 1 with END_STREAM, empty
+        0, 0, 0, 0x0, 0x1, 0, 0, 0, 1,
+    ];
+    Box::pin(answer_h2(stream, FRAMES))
+}
+
+/// Answers over HTTP/2 (prior knowledge) `304` with `content-length: 80`,
+/// with `END_STREAM` on its `HEADERS` frame.
+pub fn h2_304_of_length_80_ended_by_its_head(stream: TcpStream) -> BoxFuture {
+    #[rustfmt::skip]
+    const FRAMES: &[u8] = &[
+        // SETTINGS with ACK, for the client's
+        0, 0, 0, 0x4, 0x1, 0, 0, 0, 0,
+        // HEADERS on stream 1 with END_HEADERS and END_STREAM: `:status: 304`
+        // (HPACK index 11), then `content-length: 80`, a literal without
+        // indexing on HPACK name index 28
+        0, 0, 6, 0x1, 0x5, 0, 0, 0, 1, 0x8b, 0x0f, 0x0d, 2, b'8', b'0',
+    ];
+    Box::pin(answer_h2(stream, FRAMES))
+}
+
+/// Answers over HTTP/2 (prior knowledge) `304` with `content-length: 80`,
+/// then resets the stream itself with `PROTOCOL_ERROR`.
+pub fn h2_304_of_length_80_then_protocol_reset(stream: TcpStream) -> BoxFuture {
+    #[rustfmt::skip]
+    const FRAMES: &[u8] = &[
+        // SETTINGS with ACK, for the client's
+        0, 0, 0, 0x4, 0x1, 0, 0, 0, 0,
+        // HEADERS on stream 1 with END_HEADERS: `:status: 304` (HPACK index
+        // 11), then `content-length: 80`, a literal without indexing on
+        // HPACK name index 28
+        0, 0, 6, 0x1, 0x4, 0, 0, 0, 1, 0x8b, 0x0f, 0x0d, 2, b'8', b'0',
+        // RST_STREAM on stream 1: PROTOCOL_ERROR
+        0, 0, 4, 0x3, 0x0, 0, 0, 0, 1, 0, 0, 0, 0x1,
+    ];
+    Box::pin(answer_h2(stream, FRAMES))
+}
+
 // ---- Droppers ----
 //
 // A hop is cancelled by dropping its future. A dropper tells a test when the
