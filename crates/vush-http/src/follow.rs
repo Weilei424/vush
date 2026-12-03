@@ -11,6 +11,20 @@ use crate::text;
 /// Headers dropped when a redirect changes the origin, in lowercase.
 const CROSS_ORIGIN_DROPPED: [&str; 4] = ["authorization", "proxy-authorization", "cookie", "host"];
 
+/// Whether `name` is a header about the request's body, dropped with the
+/// body when a redirect drops it (RFC 9110 §15.4, whose list is "including
+/// but not limited to"): every name that starts with `content-`, and
+/// `digest`, `repr-digest` and `last-modified`, in any letter case.
+fn about_the_body(name: &str) -> bool {
+    const PREFIX: &str = "content-";
+    const NAMES: [&str; 3] = ["digest", "repr-digest", "last-modified"];
+    name.get(..PREFIX.len())
+        .is_some_and(|start| start.eq_ignore_ascii_case(PREFIX))
+        || NAMES
+            .iter()
+            .any(|dropped| name.eq_ignore_ascii_case(dropped))
+}
+
 fn invalid(message: &'static str) -> Failure {
     Failure {
         kind: FailureKind::InvalidRedirect,
@@ -74,7 +88,7 @@ pub(crate) fn follow(
     };
     let mut headers = request.headers.clone();
     if drop_body {
-        headers.retain(|(name, _)| !name.eq_ignore_ascii_case("content-type"));
+        headers.retain(|(name, _)| !about_the_body(name));
     }
     if target.origin() != sent.origin() {
         headers.retain(|(name, _)| {
@@ -195,6 +209,52 @@ mod tests {
             } else {
                 assert_eq!(names(&got), ["X-Keep"], "{status} {method}");
             }
+        }
+    }
+
+    /// Codex's case. RFC 9110 §15.4: a redirect that drops the body drops
+    /// the headers about it too, in any letter case, and keeps the rest,
+    /// on the same origin. One that keeps the body keeps them all.
+    #[test]
+    fn headers_about_a_dropped_body_drop_with_it() {
+        let headers = pairs(&[
+            ("Content-Encoding", "gzip"),
+            ("content-language", "en"),
+            ("CONTENT-LOCATION", "/doc"),
+            ("Content-type", "application/json"),
+            ("DIGEST", "sha-256=x"),
+            ("Repr-Digest", "sha-256=:x:"),
+            ("last-Modified", "Tue, 01 Dec 2026 00:00:00 GMT"),
+            ("X-Other", "1"),
+            ("Accept", "*/*"),
+            ("Authorization", "a"),
+            ("X-Content-Type-Options", "nosniff"),
+        ]);
+        let kept = [
+            "X-Other",
+            "Accept",
+            "Authorization",
+            "X-Content-Type-Options",
+        ];
+        for (status, method) in [
+            (303, "POST"),
+            (303, "PUT"),
+            (303, "HEAD"),
+            (301, "POST"),
+            (302, "POST"),
+        ] {
+            let mut request = base(method);
+            request.headers = headers.clone();
+            let got = next(&request, &located(status, "/next"));
+            assert_eq!(got.body, None, "{status} {method}");
+            assert_eq!(names(&got), kept, "{status} {method}");
+        }
+        for status in [307, 308] {
+            let mut request = base("POST");
+            request.headers = headers.clone();
+            let got = next(&request, &located(status, "/next"));
+            assert!(got.body.is_some(), "{status}");
+            assert_eq!(got.headers, headers, "{status}");
         }
     }
 
