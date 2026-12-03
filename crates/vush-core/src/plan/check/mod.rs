@@ -411,7 +411,9 @@ fn check_request(
     check_pairs(&request.query, &at.key("query"), scope, errors);
     let headers = at.key("headers");
     values::request_headers(&request.headers, &headers, errors);
+    let mut host_seen = false;
     for (name, value) in &request.headers {
+        values::repeated_host(name, &mut host_seen, &headers.key(name), errors);
         values::header(name, value, &headers.key(name), errors);
         check_template(value, &headers.key(name), scope, errors);
     }
@@ -1972,15 +1974,57 @@ mod tests {
             errors(&d),
             [
                 at(
-                    "setup[0].request.headers.host",
-                    PlanErrorKind::RepeatedHostHeader
-                ),
-                at(
                     "setup[0].request.headers.Host",
                     PlanErrorKind::InvalidHostHeader
                 ),
+                at(
+                    "setup[0].request.headers.host",
+                    PlanErrorKind::RepeatedHostHeader
+                ),
             ]
         );
+    }
+
+    /// A repeated `Host` is reported where it stands among the other
+    /// headers' problems, so the plan's first problems are the ones kept.
+    #[test]
+    fn a_repeated_host_keeps_plan_order() {
+        assert_eq!(
+            errors(&with_header_pairs(&[
+                ("Host", "a.test"),
+                ("a b", "v"),
+                ("host", "a.test"),
+            ])),
+            [
+                at(
+                    &format!("{REQ}.headers.a b"),
+                    PlanErrorKind::InvalidHeaderName
+                ),
+                at(
+                    &format!("{REQ}.headers.host"),
+                    PlanErrorKind::RepeatedHostHeader
+                ),
+            ]
+        );
+
+        // With as many bad names before it as are kept, the repeat is past
+        // the limit and pushes none of them out.
+        let bad: Vec<String> = (0..MAX_PLAN_ERRORS).map(|i| format!("a b{i}")).collect();
+        let mut pairs = vec![("Host", "a.test")];
+        pairs.extend(bad.iter().map(|name| (name.as_str(), "v")));
+        pairs.push(("host", "a.test"));
+        let found = errors(&with_header_pairs(&pairs));
+        assert_eq!(found.len(), MAX_PLAN_ERRORS + 1);
+        for (error, name) in found.iter().zip(&bad) {
+            assert_eq!(
+                error,
+                &at(
+                    &format!("{REQ}.headers.{name}"),
+                    PlanErrorKind::InvalidHeaderName
+                )
+            );
+        }
+        assert_eq!(found[MAX_PLAN_ERRORS].1, PlanErrorKind::TooManyErrors);
     }
 
     #[test]
