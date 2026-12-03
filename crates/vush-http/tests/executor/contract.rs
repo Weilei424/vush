@@ -472,6 +472,36 @@ async fn a_bad_or_repeated_host_fails_in_prepare_on_every_version() {
     assert_eq!(listener.accepted().await, 0);
 }
 
+/// Codex's case. Under HTTP/2 a `Host` is the URI's authority, in place of
+/// the URL's host and port, so on every version the URL is counted with the
+/// `Host` there, and must still fit in 65,534 bytes. A URL of exactly that
+/// with a `Host` one byte longer than its authority fails as
+/// `invalid_request` in `prepare`, with the text an over-long URL gets, and
+/// no connection is made.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_host_that_makes_the_url_too_long_fails_in_prepare_on_every_version() {
+    let listener = CountingListener::bind().await;
+    let origin = format!("http://{}/", listener.addr);
+    let url = format!("{origin}{}", "p".repeat(65_534 - origin.len()));
+    let host = "h".repeat(listener.addr.to_string().len() + 1);
+    for version in [HttpVersion::Http1, HttpVersion::Http2, HttpVersion::Auto] {
+        let mut request = get(url.clone());
+        request.headers = pairs(&[("Host", &host)]);
+        let hop = send(&executor(version), &request).await;
+        assert_eq!(
+            failed(&hop),
+            &Failure {
+                kind: FailureKind::InvalidRequest,
+                stage: FailureStage::Prepare,
+                message: "the URL can't be parsed",
+            },
+            "{version:?}"
+        );
+        assert_eq!(hop.connection, None, "{version:?}");
+    }
+    assert_eq!(listener.accepted().await, 0);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn hostile_responses_get_a_kind_that_fits() {
     const PROTOCOL: (FailureKind, FailureStage, &str) = (
