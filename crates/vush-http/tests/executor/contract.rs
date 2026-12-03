@@ -14,13 +14,15 @@ use vush_core::runner::run_attempt;
 use vush_http::Executor;
 
 use crate::common::{
-    BODY_DELAY, CountingListener, CountingServer, DropAt, Dropper, HEAD_DELAY, LOCALHOST, MIB,
-    NO_DIR, RealClock, TIMEOUT, TestCa, after_two_arrivals, bad_content_length, both_framings,
+    BODY_DELAY, CountingListener, CountingServer, DropAt, Dropper, Echo, HEAD_DELAY, LOCALHOST,
+    MIB, NO_DIR, RealClock, TIMEOUT, TestCa, after_two_arrivals, bad_content_length, both_framings,
     close_after_head, early_hints_then_ok, echo, executor, failure, garbage_status, get,
-    h2_data_on_stream_zero, h2_goaway_before_response, http_reply_to_tls, method, pairs, poll_once,
-    redirecting, refused_port, response, send, send_within, settings, short_body_then_close,
-    silent_after_head, slow_reply, spawn_h1, spawn_h1_dropper, spawn_h2_dropper, spawn_h2_mover,
-    spawn_h2_mover_tls, spawn_raw, spawn_tls, spawn_upload_staller, trusting, two_content_lengths,
+    h2_101_alone, h2_101_then_200, h2_data_on_stream_zero, h2_goaway_before_response,
+    http_reply_to_tls, method, pairs, poll_once, redirecting, refused_port, response, send,
+    send_within, settings, short_body_then_close, silent_after_head, slow_reply, spawn_h1,
+    spawn_h1_dropper, spawn_h2_dropper, spawn_h2_mover, spawn_h2_mover_tls, spawn_raw, spawn_tls,
+    spawn_upload_staller, switching_protocols, switching_protocols_bare, trusting,
+    two_content_lengths,
 };
 
 // ---- Point 1: one hop per call ----
@@ -53,6 +55,84 @@ async fn an_informational_response_is_not_the_hops_response() {
     let got = response(&hop);
     assert_eq!(got.status, 200);
     assert_eq!(got.body, b"ok");
+}
+
+/// Codex's case. A server switches protocols only when the request asks,
+/// with `Upgrade`, which `prepare` refuses (RFC 9110 §7.8 and §15.2.2). So
+/// a `101` is never the hop's response: it fails as `protocol` in
+/// `headers`, whether or not it names a protocol, and the jar keeps no
+/// cookie from it. hyper takes a `101` as the end of HTTP/1.1 on its
+/// connection, which is never handed out again: the next hop to the server
+/// gets a new connection, and its answer.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unasked_switch_of_protocols_fails_in_headers() {
+    let cookies = spawn_h1(echo).await;
+    for version in [HttpVersion::Http1, HttpVersion::Auto] {
+        for (name, fixture) in [
+            ("named", switching_protocols as fn(_) -> _),
+            ("bare", switching_protocols_bare),
+        ] {
+            let addr = spawn_raw(fixture).await;
+            let executor = executor(version);
+            let mut session = executor.new_session();
+            let switched = executor
+                .send(&mut session, &get(format!("http://{addr}/switch")), TIMEOUT)
+                .await;
+            assert_eq!(
+                failed(&switched),
+                &Failure {
+                    kind: FailureKind::Protocol,
+                    stage: FailureStage::Headers,
+                    message: "the response broke HTTP rules",
+                },
+                "{version:?} {name}"
+            );
+            assert!(switched.connection.is_some(), "{version:?} {name}");
+
+            let next = executor
+                .send(&mut session, &get(format!("http://{addr}/")), TIMEOUT)
+                .await;
+            let got = response(&next);
+            assert_eq!(got.status, 200, "{version:?} {name}");
+            assert_eq!(got.body, b"ok", "{version:?} {name}");
+            assert_ne!(next.connection, switched.connection, "{version:?} {name}");
+
+            let seen = executor
+                .send(&mut session, &get(format!("http://{cookies}/")), TIMEOUT)
+                .await;
+            assert_eq!(
+                Echo::of(&seen).values("cookie"),
+                Vec::<&str>::new(),
+                "{version:?} {name}"
+            );
+        }
+    }
+}
+
+/// Codex's case, over HTTP/2, which has no `101` (RFC 9113 §8.6). h2 skips
+/// one as an interim response, so the hop's response is the final one
+/// after it. A `101` that ends the stream leaves no final response: h2
+/// resets the stream itself, and the hop fails as `protocol` in `headers`.
+/// Either way, a `101` is never the hop's response.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_http2_101_is_never_the_hops_response() {
+    let executor = executor(HttpVersion::Http2);
+    let addr = spawn_raw(h2_101_then_200).await;
+    let hop = send(&executor, &get(format!("http://{addr}/"))).await;
+    let got = response(&hop);
+    assert_eq!(got.status, 200);
+    assert!(got.body.is_empty());
+
+    let addr = spawn_raw(h2_101_alone).await;
+    let hop = send(&executor, &get(format!("http://{addr}/"))).await;
+    assert_eq!(
+        failed(&hop),
+        &Failure {
+            kind: FailureKind::Protocol,
+            stage: FailureStage::Headers,
+            message: "the response broke HTTP rules",
+        }
+    );
 }
 
 // ---- Point 2: finite time ----
