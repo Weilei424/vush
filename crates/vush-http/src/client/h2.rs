@@ -32,6 +32,12 @@
 //!   that answers before reading the whole request ends its response with
 //!   `END_STREAM`, then resets the stream with `NO_ERROR` (RFC 9113 §8.1):
 //!   h2 keeps that end through the reset, so the body ends cleanly.
+//! - **A `204` or `304`** has no content (RFC 9110 §6.4.1), so a `DATA`
+//!   payload on one fails its body as `protocol` (RFC 9113 §8.1.1). It may
+//!   declare a `content-length` above 0, though, and h2 resets its stream
+//!   when the `END_STREAM` on an empty `DATA` frame leaves that length
+//!   unread, so that reset ends such a body cleanly (see
+//!   [`Streaming::poll_frame`]).
 //!
 //! Each stream's handles drop before its slot, so the slot of a stream that
 //! ended normally never frees while h2 still counts that stream. h2 counts
@@ -48,10 +54,10 @@ use std::task::{Context, Poll, Waker, ready};
 
 use bytes::Bytes;
 use h2::client::{Builder, Connection, ResponseFuture, SendRequest};
-use h2::{RecvStream, SendStream};
+use h2::{Reason, RecvStream, SendStream};
 use http::header::{CONTENT_LENGTH, HOST};
 use http::uri::Authority;
-use http::{HeaderValue, Method, Request, Response, Uri};
+use http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode, Uri};
 use hyper::body::Frame;
 use hyper_util::rt::TokioIo;
 
@@ -467,11 +473,13 @@ impl Future for Exchange {
             .take()
             .expect("an exchange is polled until its head");
         let upload = this.upload.take();
+        let no_content = NoContent::of(&head);
         Poll::Ready(Ok(head.map(|recv| H2Body {
             stream: Some(Streaming {
                 recv,
                 upload,
                 data_done: false,
+                no_content,
                 _slot: slot,
             }),
         })))
@@ -524,7 +532,47 @@ struct Streaming {
     recv: RecvStream,
     upload: Option<Upload>,
     data_done: bool,
+    /// `Some` for a response that has no content.
+    no_content: Option<NoContent>,
     _slot: Slot,
+}
+
+/// A `204` or `304` response, which has no content (RFC 9110 §6.4.1).
+#[derive(Clone, Copy)]
+struct NoContent {
+    /// Whether its `content-length` parses as above 0, which RFC 9113
+    /// §8.1.1 allows: the length the content would have had.
+    declared: bool,
+}
+
+impl NoContent {
+    /// `Some` for a `204` or `304` head.
+    fn of<T>(head: &Response<T>) -> Option<Self> {
+        matches!(
+            head.status(),
+            StatusCode::NO_CONTENT | StatusCode::NOT_MODIFIED
+        )
+        .then(|| Self {
+            declared: declares_content(head.headers()),
+        })
+    }
+}
+
+/// Whether `headers` hold a `content-length` that parses as above 0. h2 has
+/// checked every value before it gives the head: each is digits only, and
+/// they all agree.
+fn declares_content(headers: &HeaderMap) -> bool {
+    headers
+        .get(CONTENT_LENGTH)
+        .and_then(|length| length.to_str().ok())
+        .and_then(|length| length.parse::<u64>().ok())
+        .is_some_and(|length| length > 0)
+}
+
+/// Whether h2 itself reset the stream with `PROTOCOL_ERROR`, rather than
+/// the server.
+fn is_own_protocol_reset(error: &h2::Error) -> bool {
+    error.is_reset() && error.is_library() && error.reason() == Some(Reason::PROTOCOL_ERROR)
 }
 
 impl H2Body {
@@ -546,10 +594,48 @@ impl H2Body {
 }
 
 impl Streaming {
+    /// The body's next frame, from [`Streaming::poll_h2`], with the rules
+    /// for a response that has no content ([`NoContent`]):
+    ///
+    /// - **A payload fails it.** A `DATA` frame that isn't empty is malformed
+    ///   on it (RFC 9113 §8.1.1), so it fails the body as `protocol`, and
+    ///   its bytes are never handed on.
+    /// - **h2's own reset can end it.** RFC 9113 §8.1.1 lets it declare a
+    ///   `content-length` above 0. h2 checks that length when `END_STREAM`
+    ///   comes on a `DATA` frame, and resets the stream with
+    ///   `PROTOCOL_ERROR` before the reader sees anything, though it lets the
+    ///   length go when `END_STREAM` comes on the head. So a reset h2 raised
+    ///   itself, with `PROTOCOL_ERROR`, on a response that declared a length
+    ///   above 0, ends its empty body cleanly. No payload has reached the
+    ///   reader then, since the first one fails the body, and a failed body
+    ///   is never read again. Any other error fails it as before.
+    ///
+    /// The residual, accepted: h2 can't say which rule its reset was for. So
+    /// on such a response, a stray `DATA` payload that h2 itself refuses
+    /// before it reaches the reader, because it runs past the declared
+    /// length or ends the stream short of it, ends the body cleanly too, as
+    /// does any other reset h2 raises there with `PROTOCOL_ERROR`, such as
+    /// one for trailers that leave the length unread. The response then
+    /// reads as a complete, empty `204` or `304`.
     fn poll_frame(
         &mut self,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, h2::Error>>> {
+        let polled = ready!(self.poll_h2(cx));
+        let Some(no_content) = self.no_content else {
+            return Poll::Ready(polled);
+        };
+        Poll::Ready(match polled {
+            Some(Ok(frame)) if frame.data_ref().is_some_and(|data| !data.is_empty()) => {
+                Some(Err(h2::Error::from(Reason::PROTOCOL_ERROR)))
+            }
+            Some(Err(error)) if no_content.declared && is_own_protocol_reset(&error) => None,
+            polled => polled,
+        })
+    }
+
+    /// The body's next frame as h2 gives it.
+    fn poll_h2(&mut self, cx: &mut Context<'_>) -> Poll<Option<Result<Frame<Bytes>, h2::Error>>> {
         if let Some(upload) = &mut self.upload
             && upload.poll(cx).is_ready()
         {
