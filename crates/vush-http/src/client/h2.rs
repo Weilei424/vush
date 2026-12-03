@@ -24,8 +24,11 @@
 //!   alongside the wait for the head, then inside the response body. A hop
 //!   that ends stops its upload.
 //! - **The response body** gives each data frame's capacity back to h2 as it
-//!   is read. A reset with `NO_ERROR` ends it, as hyper ends it: the server
-//!   answered before reading the whole request (RFC 9113 §8.1).
+//!   is read. Every error h2 gives while it is read fails it, a reset with
+//!   `NO_ERROR` too, so a body cut short never counts as complete. A server
+//!   that answers before reading the whole request ends its response with
+//!   `END_STREAM`, then resets the stream with `NO_ERROR` (RFC 9113 §8.1):
+//!   h2 keeps that end through the reset, so the body ends cleanly.
 //!
 //! Each stream's handles drop before its slot, so the slot of a stream that
 //! ended normally never frees while h2 still counts that stream. h2 counts
@@ -42,7 +45,7 @@ use std::task::{Context, Poll, Waker, ready};
 
 use bytes::Bytes;
 use h2::client::{Builder, Connection, ResponseFuture, SendRequest};
-use h2::{Reason, RecvStream, SendStream};
+use h2::{RecvStream, SendStream};
 use http::header::CONTENT_LENGTH;
 use http::{HeaderValue, Method, Request, Response};
 use hyper::body::Frame;
@@ -533,21 +536,15 @@ impl Streaming {
                     let _ = self.recv.flow_control().release_capacity(data.len());
                     return Poll::Ready(Some(Ok(Frame::data(data))));
                 }
-                Some(Err(error)) => return Poll::Ready(failed(error)),
+                Some(Err(error)) => return Poll::Ready(Some(Err(error))),
                 None => self.data_done = true,
             }
         }
         Poll::Ready(match ready!(self.recv.poll_trailers(cx)) {
             Ok(trailers) => trailers.map(|trailers| Ok(Frame::trailers(trailers))),
-            Err(error) => failed(error),
+            Err(error) => Some(Err(error)),
         })
     }
-}
-
-/// How a body ends on `error`: a `NO_ERROR` reset ends it, as hyper ends it,
-/// and any other error fails it.
-fn failed(error: h2::Error) -> Option<Result<Frame<Bytes>, h2::Error>> {
-    (error.reason() != Some(Reason::NO_ERROR)).then_some(Err(error))
 }
 
 #[cfg(test)]
