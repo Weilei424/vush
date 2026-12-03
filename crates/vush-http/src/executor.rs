@@ -245,7 +245,9 @@ pub(crate) enum Transport {
 /// - `timeout` and `redirects` are core's. Core passes the time left to each
 ///   `send`, and follows redirects itself. A hop that ends at or after its
 ///   deadline fails as `timeout`, even when its body was all read or it
-///   failed another way on the way.
+///   failed another way on the way. A request that fails its own checks is
+///   the exception: it fails as `invalid_request` in `prepare`, however long
+///   the checks took, so a step's `retry` never retries it.
 /// - `tls.ca_file` names a PEM file, resolved against the test file's
 ///   directory, whose certificates are trusted as well as the system's
 ///   roots. It is read once, while building. `tls.insecure` accepts any
