@@ -262,11 +262,12 @@ pub(super) struct Refused {
 }
 
 impl H2Conn {
-    /// Hands h2 `request` on a fresh clone of the connection's sender. An
-    /// empty body ends the stream with the head.
-    pub(super) fn open(&self, request: &Request<Bytes>) -> Result<Opened, Refused> {
-        let end_of_stream = request.body().is_empty();
-        let head = h2_request(request);
+    /// Hands h2 `head`, which [`h2_request`] built, on a fresh clone of the
+    /// connection's sender. `end_of_stream`, for an empty body, ends the
+    /// stream with the head. The hop built the head before its deadline
+    /// check, so between that check and h2 taking the request there is only
+    /// the sender's clone and the open's count, never a copy of the request.
+    pub(super) fn open(&self, head: Request<()>, end_of_stream: bool) -> Result<Opened, Refused> {
         match self
             .link
             .record_open(|| self.sender.clone().send_request(head, end_of_stream))
