@@ -395,25 +395,39 @@ async fn a_prepare_that_uses_up_the_timeout_fails_in_prepare() {
     assert_eq!(hop.connection, None);
 
     // A request that fails its checks says so, however long they took. The
-    // JSON body's NaN is found only after its 4 MiB string is encoded, far
-    // past the microsecond allowed.
-    let ftp = get(format!("ftp://{}/", listener.addr));
+    // JSON body's NaN is found only after its 4 MiB string is encoded, so
+    // its check fails only once the microsecond allowed is used up.
     let mut late = get(format!("http://{}/", listener.addr));
     late.method = method("POST");
     late.body = Some(HttpBody::Json(JsonValue::Array(vec![
         JsonValue::String("x".repeat(4 * MIB as usize)),
         JsonValue::Number(JsonNumber::Float(f64::NAN)),
     ])));
-    for request in [ftp, late] {
-        let hop = send_within(&executor, &request, Duration::from_micros(1)).await;
-        assert_eq!(
-            failure(&hop),
-            (FailureKind::InvalidRequest, FailureStage::Prepare),
-            "{}",
-            request.method.as_str()
-        );
-        assert_eq!(hop.sizes.sent, 0);
-    }
+    let hop = send_within(&executor, &late, Duration::from_micros(1)).await;
+    assert_eq!(
+        failure(&hop),
+        (FailureKind::InvalidRequest, FailureStage::Prepare)
+    );
+    let message = hop.outcome.as_ref().err().map(|failure| failure.message);
+    assert_eq!(
+        message,
+        Some("the JSON body holds a number that isn't finite")
+    );
+    assert!(
+        hop.timing.total >= Duration::from_micros(1),
+        "{:?}",
+        hop.timing.total
+    );
+    assert_eq!(hop.sizes.sent, 0);
+
+    // So does one whose checks fail at once.
+    let ftp = get(format!("ftp://{}/", listener.addr));
+    let hop = send_within(&executor, &ftp, Duration::from_micros(1)).await;
+    assert_eq!(
+        failure(&hop),
+        (FailureKind::InvalidRequest, FailureStage::Prepare)
+    );
+    assert_eq!(hop.sizes.sent, 0);
     assert_eq!(listener.accepted().await, 0);
 }
 
