@@ -75,19 +75,25 @@ pub(crate) fn wire_uri(url: &Url) -> Option<Uri> {
 /// holds, which [`wire_uri`] checks.
 const URL_MAX_BYTES: usize = 65_534;
 
-/// The length of `url`, whose URI is `uri`, with `host` as its authority in
-/// place of its own host and port. Under HTTP/2, `client::h2::h2_request`
-/// sends a request's `Host` as its authority, keeping the URL's scheme,
-/// path and query, and this is that URI's length. With no user name or
-/// password and no fragment, the URL is its scheme, `://`, its authority,
-/// path and query, so the length is the URL's, less its authority's, plus
-/// the `Host`'s. A `Host` no longer than the URL's authority gives no more
-/// than the URL's own length.
-fn len_with_host(url: &Url, uri: &Uri, host: &HeaderValue) -> usize {
+/// Whether `url`, whose URI is `uri`, still fits in [`URL_MAX_BYTES`] with
+/// the `Host` value `host` as its authority, in place of its own host and
+/// port. `host` counts as it is sent, without its outer spaces and tabs.
+/// `prepare` checks a request's `Host` through it, and `follow` the `Host`
+/// a same-origin redirect keeps, so a target too long with it fails as an
+/// invalid redirect, not as the next request.
+///
+/// Under HTTP/2, `client::h2::h2_request` sends a request's `Host` as its
+/// authority, keeping the URL's scheme, path and query, and the length
+/// checked is that URI's. With no user name or password and no fragment,
+/// the URL is its scheme, `://`, its authority, path and query, so the
+/// length is the URL's, less its authority's, plus the `Host`'s. A `Host`
+/// no longer than the URL's authority gives no more than the URL's own
+/// length.
+pub(crate) fn fits_with_host(url: &Url, uri: &Uri, host: &str) -> bool {
     let own = uri
         .authority()
         .map_or(0, |authority| authority.as_str().len());
-    url.as_str().len() - own + host.len()
+    url.as_str().len() - own + trim_ows(host).len() <= URL_MAX_BYTES
 }
 
 /// The URL that is sent: joined or parsed, checked, without its fragment, and
@@ -178,6 +184,7 @@ pub(crate) fn prepare(request: &HttpRequest) -> Result<Prepared, Failure> {
         .map_err(|_| invalid(text::METHOD_INVALID))?;
 
     let mut headers = HeaderMap::new();
+    let mut host = None;
     for (name, value) in &request.headers {
         let name = HeaderName::from_bytes(name.as_bytes())
             .map_err(|_| invalid(text::HEADER_NAME_INVALID))?;
@@ -190,6 +197,7 @@ pub(crate) fn prepare(request: &HttpRequest) -> Result<Prepared, Failure> {
             .map_err(|_| invalid(text::HEADER_VALUE_CONTROL))?;
         if name == HOST {
             check_host(&headers, trimmed)?;
+            host = Some(trimmed);
         }
         // The pool's `client::h1::shape` adds `Host`, and hyper adds
         // `Content-Length`, with calls that panic if the map would have to
@@ -239,9 +247,7 @@ pub(crate) fn prepare(request: &HttpRequest) -> Result<Prepared, Failure> {
     // A `Host` is the URI's authority under HTTP/2, so the URL must fit with
     // it too. This holds on every version, so a request behaves the same
     // whichever ALPN picks.
-    if let Some(host) = headers.get(HOST)
-        && len_with_host(&url, &uri, host) > URL_MAX_BYTES
-    {
+    if host.is_some_and(|host| !fits_with_host(&url, &uri, host)) {
         return Err(invalid(text::URL_UNPARSABLE));
     }
     Ok(Prepared {
