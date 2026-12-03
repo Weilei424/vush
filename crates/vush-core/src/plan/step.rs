@@ -1,5 +1,6 @@
 //! Steps: what one iteration, hook or `repeat` body does.
 
+use std::net::Ipv6Addr;
 use std::num::NonZeroU32;
 use std::str::FromStr;
 use std::time::Duration;
@@ -23,6 +24,58 @@ pub const MAX_REQUEST_HEADERS: usize = 256;
 /// The longest header name, in bytes. It is the HTTP library's own limit, so
 /// a name `vush validate` passes can be sent.
 pub const MAX_HEADER_NAME_BYTES: usize = 65_535;
+
+/// Whether `value` is a host with an optional port, as a request's `Host`
+/// header must be. `value` is already trimmed of leading and trailing spaces
+/// and tabs. `vush validate` and the HTTP client both check a `Host` with
+/// this, so they agree on every value.
+///
+/// The host follows RFC 3986 §3.2.2. It is either `[`, an IPv6 address that
+/// [`std::net::Ipv6Addr`] parses, and `]`, so a zone ID or an IPvFuture
+/// literal is refused; or a non-empty reg-name of unreserved bytes
+/// (`A-Z a-z 0-9 - . _ ~`) and sub-delims (`! $ & ' ( ) * + , ; =`). An IPv4
+/// address is such a reg-name. RFC 3986 also lets a reg-name hold `%` and two
+/// hex digits, but `%` is refused here: the HTTP client can't send it as an
+/// HTTP/2 `:authority`, and a `Host` must work on every version. With no `@`,
+/// a `Host` can't hold a user name or password.
+///
+/// The host is followed by nothing, or by `:` and one or more ASCII digits
+/// whose value is at most 65,535.
+pub fn is_host_and_port(value: &str) -> bool {
+    let rest = match value.strip_prefix('[') {
+        Some(literal) => {
+            let Some((address, rest)) = literal.split_once(']') else {
+                return false;
+            };
+            if address.parse::<Ipv6Addr>().is_err() {
+                return false;
+            }
+            rest
+        }
+        None => {
+            let (host, rest) = value.split_at(value.find(':').unwrap_or(value.len()));
+            if host.is_empty() || !host.bytes().all(is_reg_name_byte) {
+                return false;
+            }
+            rest
+        }
+    };
+    match rest.strip_prefix(':') {
+        None => rest.is_empty(),
+        // Digits only: `u16`'s parse alone takes a leading `+`.
+        Some(port) => {
+            !port.is_empty()
+                && port.bytes().all(|byte| byte.is_ascii_digit())
+                && port.parse::<u16>().is_ok()
+        }
+    }
+}
+
+/// Whether a byte may appear in a [`is_host_and_port`] reg-name: an RFC 3986
+/// unreserved byte or sub-delim.
+fn is_reg_name_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || b"-._~!$&'()*+,;=".contains(&byte)
+}
 
 const METHOD_EXPECTED: &str = "an HTTP method such as GET, POST or M-SEARCH (uppercase A-Z, 0-9 and -, starting with a letter)";
 
@@ -275,6 +328,119 @@ mod tests {
     fn invalid_http_methods_are_rejected() {
         for text in ["", "get", "Get", "G T", "1GET", "-GET", "GÉT"] {
             assert!(text.parse::<HttpMethod>().is_err(), "{text}");
+        }
+    }
+
+    /// Hosts with an optional port: names, IPv4 and bracketed IPv6.
+    const VALID_HOSTS: [&str; 16] = [
+        "[::1]",
+        "[::1]:8080",
+        "[::ffff:1.2.3.4]",
+        "[1:2:3:4:5:6:7::]:80",
+        "[FE80::1]",
+        "127.0.0.1:80",
+        "example.test",
+        "Example.TEST:8443",
+        "h:0",
+        "h:65535",
+        "h:00080",
+        "*",
+        "a,b",
+        "a-b.c_d~e",
+        "!$&'()*+,;=",
+        "0",
+    ];
+
+    #[test]
+    fn hosts_with_an_optional_port_pass() {
+        for host in VALID_HOSTS {
+            assert!(is_host_and_port(host), "{host:?}");
+        }
+    }
+
+    #[test]
+    fn malformed_hosts_are_refused() {
+        for host in [
+            // Brackets hold exactly one IPv6 address and sit only at the ends.
+            "[]",
+            "[example.test]",
+            "[1.2.3.4]",
+            "a[bc]",
+            "[::1",
+            "::1]",
+            "[::1]x",
+            "[::1]]",
+            "[[::1]]",
+            "[::1]:",
+            "[::1]:abc",
+            "x[::1]",
+            // No zone ID, and no IPvFuture.
+            "[fe80::1%25eth0]",
+            "[fe80::1%eth0]",
+            "[v1.x]",
+            // `%` is refused, even with two hex digits.
+            "a%2",
+            "a%zz",
+            "a%2Fb",
+            "a%20b",
+            "%41",
+            // Other bytes a reg-name can't hold.
+            "a b",
+            "a/b",
+            "h?q",
+            "h#f",
+            "user@host",
+            "u:p@h",
+            "é",
+            "a\"b",
+            // The host is never empty.
+            ":80",
+            "",
+            // The port is digits only, and fits a u16.
+            "h:",
+            "h:abc",
+            "h:99999",
+            "h:65536",
+            "h:-1",
+            "h:+80",
+            "h:8 0",
+            "h:80:80",
+            "h::80",
+        ] {
+            assert!(!is_host_and_port(host), "{host:?}");
+        }
+    }
+
+    /// Every ASCII byte, between two letters, passes exactly when it is an
+    /// RFC 3986 unreserved byte or sub-delim.
+    #[test]
+    fn reg_names_hold_unreserved_bytes_and_sub_delims_only() {
+        let allowed = |byte: u8| {
+            byte.is_ascii_alphanumeric()
+                || b"-._~".contains(&byte)
+                || b"!$&'()*+,;=".contains(&byte)
+        };
+        for byte in 0u8..=0x7f {
+            let host = format!("a{}b", char::from(byte));
+            assert_eq!(is_host_and_port(&host), allowed(byte), "byte {byte:#04x}");
+            let alone = char::from(byte).to_string();
+            assert_eq!(is_host_and_port(&alone), allowed(byte), "byte {byte:#04x}");
+        }
+        for byte in 0x80u8..=0xff {
+            let host = format!("a{}b", char::from(byte));
+            assert!(!is_host_and_port(&host), "byte {byte:#04x}");
+        }
+    }
+
+    #[test]
+    fn ports_run_from_0_to_65535() {
+        for port in [0u32, 1, 80, 8443, 65_535] {
+            assert!(is_host_and_port(&format!("h:{port}")), "{port}");
+            assert!(is_host_and_port(&format!("[::1]:{port}")), "{port}");
+        }
+        for port in [65_536u32, 99_999, 1_000_000] {
+            assert!(!is_host_and_port(&format!("h:{port}")), "{port}");
+            assert!(!is_host_and_port(&format!("[::1]:{port}")), "{port}");
         }
     }
 }
