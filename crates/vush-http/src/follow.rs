@@ -5,7 +5,7 @@ use url::Url;
 use vush_core::protocol::http::{HttpRequest, HttpResponse, RequestUrl};
 use vush_core::protocol::{Failure, FailureKind, FailureStage};
 
-use crate::prepare::{request_url, wire_uri};
+use crate::prepare::{fits_with_host, request_url, wire_uri};
 use crate::text;
 
 /// Headers dropped when a redirect changes the origin, in lowercase.
@@ -74,10 +74,11 @@ pub(crate) fn follow(
     target.set_fragment(None);
     // The next hop sends the target as an `http::Uri`. One it can't hold, such
     // as one past its length limit, fails here, so the attempt ends on this
-    // hop instead of recording a next one that fails in `prepare`.
-    if wire_uri(&target).is_none() {
+    // hop instead of recording a next one that fails in `prepare`. So does
+    // one too long with the `Host` it keeps, below.
+    let Some(uri) = wire_uri(&target) else {
         return Err(invalid(text::REDIRECT_UNPARSABLE));
-    }
+    };
 
     let method = request.method.as_str();
     let (method, drop_body) = match response.status {
@@ -96,6 +97,15 @@ pub(crate) fn follow(
                 .iter()
                 .any(|dropped| name.eq_ignore_ascii_case(dropped))
         });
+    }
+    // The next hop sends a `Host` it keeps as its HTTP/2 authority, so
+    // `prepare` counts the target with it, and this counts it the same way.
+    if let Some((_, host)) = headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("host"))
+        && !fits_with_host(&target, &uri, host)
+    {
+        return Err(invalid(text::REDIRECT_UNPARSABLE));
     }
     Ok(Some(HttpRequest {
         method: method
@@ -320,6 +330,50 @@ mod tests {
             assert_eq!(failure.kind, FailureKind::InvalidRedirect);
             assert_eq!(failure.stage, FailureStage::Prepare);
             assert_eq!(failure.message, "the redirect's Location can't be parsed");
+        }
+    }
+
+    /// Codex's case. A same-origin redirect keeps `Host`, which the next hop
+    /// sends as its HTTP/2 authority, so the target counts with the `Host`
+    /// in place of its host and port, without the `Host`'s outer spaces and
+    /// tabs, as `prepare` counts it. A target that fits alone but not with
+    /// the `Host` is an invalid redirect here, not a next hop that fails in
+    /// `prepare`. A `Host` no longer than the target's authority, or one
+    /// dropped for another origin, changes nothing.
+    #[test]
+    fn a_kept_host_counts_toward_the_targets_length() {
+        // 65,534 bytes, which fits alone.
+        let target = |origin: &str| format!("{origin}{}", "a".repeat(65_534 - origin.len()));
+        // `api.test`, 8 bytes, is the authority of both the sent URL and
+        // `same`, and `other.test`, 10 bytes, of `other`.
+        let same = target("https://api.test/");
+        let other = target("https://other.test/");
+        let too_long = Failure {
+            kind: FailureKind::InvalidRedirect,
+            stage: FailureStage::Prepare,
+            message: "the redirect's Location can't be parsed",
+        };
+        // (name, `Host`, target, whether the next request keeps the `Host`)
+        let cases = [
+            ("one byte longer", "api.test9", &same, None),
+            ("as long", "hhhhhhhh", &same, Some(true)),
+            ("as long once trimmed", "\t hhhhhhhh \t", &same, Some(true)),
+            ("shorter", "h", &same, Some(true)),
+            ("another origin", "other.test9", &other, Some(false)),
+        ];
+        for (name, host, location, kept) in cases {
+            let mut request = base("GET");
+            request.headers = pairs(&[("Host", host)]);
+            request.body = None;
+            let got = follow(&request, &located(307, location));
+            match kept {
+                None => assert_eq!(got.err(), Some(too_long), "{name}"),
+                Some(kept) => {
+                    let next = got.ok().flatten().expect(name);
+                    assert_eq!(url_of(&next).len(), 65_534, "{name}");
+                    assert_eq!(next.headers.len(), usize::from(kept), "{name}");
+                }
+            }
         }
     }
 
