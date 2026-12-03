@@ -1,6 +1,7 @@
 //! Hops that fail, each from a real cause, with the exact kind and stage.
 //! None of them may land on `other`.
 
+use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -12,11 +13,11 @@ use vush_http::Executor;
 
 use crate::common::{
     CountingListener, HEAD_BUFFER_BYTES, LOCALHOST, MIB, NO_DIR, TestCa, close_after_head, echo,
-    executor, failure, garbage_status, get, h2_reset_after_one_frame, head_of_1_mb, head_of_len,
-    head_of_the_buffer, hold, http10_to_close, hundred_and_one_headers, hundred_headers, limited,
-    malformed_chunk, method, pairs, poll_once, refused_port, reply, send, send_within,
-    silent_after_head, spawn_auto, spawn_raw, spawn_tls, stalled_body, trusting,
-    two_mib_promised_then_stall,
+    executor, failure, garbage_status, get, h2_no_error_reset_after_one_frame,
+    h2_reset_after_one_frame, head_of_1_mb, head_of_len, head_of_the_buffer, hold, http10_to_close,
+    hundred_and_one_headers, hundred_headers, limited, malformed_chunk, method, pairs, poll_once,
+    refused_port, reply, send, send_within, silent_after_head, spawn_auto, spawn_raw, spawn_tls,
+    stalled_body, trusting, two_mib_promised_then_stall,
 };
 
 #[tokio::test(flavor = "multi_thread")]
@@ -269,9 +270,10 @@ async fn an_early_close_is_connection_closed() {
     assert!(hop.connection.is_some());
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn an_http2_reset_mid_body_is_connection_closed() {
-    let addr = spawn_raw(h2_reset_after_one_frame).await;
+/// A hop to `addr`, whose server resets the stream after a head and 5 body
+/// bytes, fails as `connection_closed` in `body`, with the head's time and
+/// the 5 bytes it read.
+async fn a_reset_mid_body_is_connection_closed(addr: SocketAddr) {
     let hop = send(
         &executor(HttpVersion::Http2),
         &get(format!("http://{addr}/")),
@@ -283,6 +285,19 @@ async fn an_http2_reset_mid_body_is_connection_closed() {
     );
     assert!(hop.timing.to_headers.is_some());
     assert_eq!(hop.sizes.received, 5);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_http2_reset_mid_body_is_connection_closed() {
+    a_reset_mid_body_is_connection_closed(spawn_raw(h2_reset_after_one_frame).await).await;
+}
+
+/// Codex's case. A reset with `NO_ERROR` before the body's `END_STREAM` cuts
+/// the body short as any other reset does, so the hop fails rather than
+/// ending as a complete `200`.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_http2_no_error_reset_mid_body_is_connection_closed() {
+    a_reset_mid_body_is_connection_closed(spawn_raw(h2_no_error_reset_after_one_frame).await).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
