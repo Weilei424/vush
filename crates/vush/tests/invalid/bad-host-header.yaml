@@ -1,0 +1,13 @@
+# a literal Host that is not a host with an optional port
+schema_version: 1
+name: broken
+scenarios:
+  - name: ping
+    load: { model: closed_vus, vus: 1, iterations: 1 }
+    steps:
+      - request:
+          method: GET
+          url: "http://localhost:8080/"
+          headers:
+            X-A: v
+            Host: "example.test:abc"
