@@ -1206,6 +1206,11 @@ pub fn no_content(stream: TcpStream) -> BoxFuture {
     answer(stream, b"HTTP/1.1 204 No Content\r\n\r\n")
 }
 
+/// The `RST_STREAM` error code `NO_ERROR`.
+const NO_ERROR: u8 = 0x0;
+/// The `RST_STREAM` error code `INTERNAL_ERROR`.
+const INTERNAL_ERROR: u8 = 0x2;
+
 /// Speaks just enough HTTP/2 (prior knowledge) to answer stream 1 with a
 /// head and one `DATA` frame, then reset the stream with `INTERNAL_ERROR`.
 ///
@@ -1213,6 +1218,47 @@ pub fn no_content(stream: TcpStream) -> BoxFuture {
 /// promise that: h2 drops a stream's queued frames when the stream is reset,
 /// so its head could be lost and the reset land before it.
 pub fn h2_reset_after_one_frame(stream: TcpStream) -> BoxFuture {
+    Box::pin(reset_after_one_frame(stream, INTERNAL_ERROR))
+}
+
+/// Like [`h2_reset_after_one_frame`], but the reset says `NO_ERROR`. The
+/// body never ended, so the reset cuts it short all the same.
+pub fn h2_no_error_reset_after_one_frame(stream: TcpStream) -> BoxFuture {
+    Box::pin(reset_after_one_frame(stream, NO_ERROR))
+}
+
+/// [`h2_reset_after_one_frame`], resetting with the error code `reason`.
+async fn reset_after_one_frame(stream: TcpStream, reason: u8) {
+    if !settings_to_request_headers(&stream).await {
+        return;
+    }
+    #[rustfmt::skip]
+    let frames: &[u8] = &[
+        // SETTINGS with ACK, for the client's
+        0, 0, 0, 0x4, 0x1, 0, 0, 0, 0,
+        // HEADERS on stream 1 with END_HEADERS: `:status: 200` (HPACK index 8)
+        0, 0, 1, 0x1, 0x4, 0, 0, 0, 1, 0x88,
+        // DATA on stream 1: "first"
+        0, 0, 5, 0x0, 0x0, 0, 0, 0, 1, b'f', b'i', b'r', b's', b't',
+        // RST_STREAM on stream 1: `reason`
+        0, 0, 4, 0x3, 0x0, 0, 0, 0, 1, 0, 0, 0, reason,
+    ];
+    write_all(&stream, frames).await;
+    pending::<()>().await;
+}
+
+/// Speaks just enough HTTP/2 (prior knowledge) to answer stream 1 before
+/// reading the request body, as RFC 9113 §8.1 allows: once the request's
+/// `HEADERS` arrive, it sends a head, a `DATA` frame `hello` that ends the
+/// stream, and then a reset with `NO_ERROR`. Its `SETTINGS` are empty and it
+/// sends no `WINDOW_UPDATE`, so a body larger than the initial window,
+/// 65,535 bytes, is still uploading, blocked on flow control. It then reads
+/// whatever the client sends until the client closes, so no write of the
+/// client's waits on it.
+///
+/// The frames are written in order on the socket, as
+/// [`h2_reset_after_one_frame`] says.
+pub fn h2_answer_then_no_error_reset(stream: TcpStream) -> BoxFuture {
     Box::pin(async move {
         if !settings_to_request_headers(&stream).await {
             return;
@@ -1223,13 +1269,14 @@ pub fn h2_reset_after_one_frame(stream: TcpStream) -> BoxFuture {
             0, 0, 0, 0x4, 0x1, 0, 0, 0, 0,
             // HEADERS on stream 1 with END_HEADERS: `:status: 200` (HPACK index 8)
             0, 0, 1, 0x1, 0x4, 0, 0, 0, 1, 0x88,
-            // DATA on stream 1: "first"
-            0, 0, 5, 0x0, 0x0, 0, 0, 0, 1, b'f', b'i', b'r', b's', b't',
-            // RST_STREAM on stream 1: INTERNAL_ERROR
-            0, 0, 4, 0x3, 0x0, 0, 0, 0, 1, 0, 0, 0, 0x2,
+            // DATA on stream 1 with END_STREAM: "hello"
+            0, 0, 5, 0x0, 0x1, 0, 0, 0, 1, b'h', b'e', b'l', b'l', b'o',
+            // RST_STREAM on stream 1: NO_ERROR
+            0, 0, 4, 0x3, 0x0, 0, 0, 0, 1, 0, 0, 0, NO_ERROR,
         ];
         write_all(&stream, frames).await;
-        pending::<()>().await;
+        let mut buf = vec![0; 64 * 1024];
+        while read_some(&stream, &mut buf).await > 0 {}
     })
 }
 
