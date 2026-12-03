@@ -29,7 +29,7 @@ pub use step::{
     Body, Comparison, Condition, DEFAULT_REPEAT_DEADLINE, DEFAULT_RETRY_BACKOFF, Expect,
     ExtractSource, Extraction, HttpMethod, IfStep, JsonAssertion, JsonTemplate,
     MAX_HEADER_NAME_BYTES, MAX_REQUEST_HEADERS, MAX_RETRY_ATTEMPTS, RepeatStep, RequestStep,
-    RequestTarget, RetryPolicy, Scalar, StatusMatch, Step,
+    RequestTarget, RetryPolicy, Scalar, StatusMatch, Step, is_host_and_port,
 };
 pub use template::{Template, TemplatePart, VarRef};
 pub use threshold::{Bound, BoundOp, PercentileStat, Threshold, ThresholdCheck};
