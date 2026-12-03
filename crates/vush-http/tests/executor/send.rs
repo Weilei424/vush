@@ -11,10 +11,10 @@ use vush_core::protocol::{FailureKind, FailureStage};
 use vush_http::Executor;
 
 use crate::common::{
-    Echo, LOCALHOST, MIB, NO_DIR, TestCa, echo, executor, failure, get, head_with_length,
-    header_values, json_a_1, limited, method, no_content, pairs, raw_headers, redirecting,
-    response, send, send_within, settings, sized, spawn_auto, spawn_gated_h1, spawn_h1, spawn_raw,
-    spawn_tls, trusting,
+    Echo, LOCALHOST, MIB, NO_DIR, TestCa, echo, executor, failure, get,
+    h2_answer_then_no_error_reset, head_with_length, header_values, json_a_1, limited, method,
+    no_content, pairs, raw_headers, redirecting, response, send, send_within, settings, sized,
+    spawn_auto, spawn_gated_h1, spawn_h1, spawn_raw, spawn_tls, trusting,
 };
 
 const H2_AND_H1: &[&[u8]] = &[b"h2", b"http/1.1"];
@@ -346,6 +346,31 @@ async fn sent_sizes_count_the_encoded_body() {
     let hop = send(&executor, &get(format!("http://{addr}/"))).await;
     assert_eq!(response(&hop).status, 200);
     assert_eq!(hop.sizes.sent, 0);
+}
+
+/// RFC 9113 §8.1: a server may answer before it has read the whole request,
+/// ending its response with `END_STREAM` and then resetting the stream with
+/// `NO_ERROR`. The upload, larger than the 65,535-byte initial window and
+/// never given more, is still waiting on flow control then. The hop is the
+/// whole `200`, not a failure, and its upload stops at the reset.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_http2_answer_before_the_upload_ends_is_complete() {
+    const BODY: usize = 100_000;
+    let addr = spawn_raw(h2_answer_then_no_error_reset).await;
+    let mut post = get(format!("http://{addr}/"));
+    post.method = method("POST");
+    post.body = Some(HttpBody::Text("x".repeat(BODY)));
+    let hop = send(&executor(HttpVersion::Http2), &post).await;
+    let got = response(&hop);
+    assert_eq!(got.status, 200);
+    assert_eq!(got.body, b"hello");
+    assert!(!got.truncated);
+    assert_eq!(hop.sizes.received, 5);
+    assert!(
+        hop.sizes.sent <= 65_535,
+        "only the initial window went out: {}",
+        hop.sizes.sent
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
