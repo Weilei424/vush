@@ -167,7 +167,10 @@ pub(crate) enum Transport {
 ///   only HTTP/2, with prior knowledge in plaintext. Every connect runs on a
 ///   task of its own, so it ends even when the hop that started it is
 ///   dropped, and its connection then joins the pool. A hop that waited on a
-///   connect reports that connect's own failure.
+///   connect reports that connect's own failure. Under HTTP/2, a request's
+///   own `Host` goes as its `:authority`, in place of the URL's, and not as
+///   a header. The connection, its TLS name and the pool it is in still
+///   follow the URL.
 ///   - **Getting a connection.** A hop takes its origin's HTTP/2 connection
 ///     if it has one, or else the idle HTTP/1.1 connection returned last.
 ///     Under `http2`, one hop per origin connects at a time and the others
