@@ -10,7 +10,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use bytes::Bytes;
 use http::header::{COOKIE, SET_COOKIE};
-use http::{HeaderValue, Request, Response, Version};
+use http::{HeaderValue, Request, Response, StatusCode, Version};
 use http_body_util::BodyExt;
 use rustls::RootCertStore;
 use vush_core::plan::{HttpSettings, HttpVersion, MAX_COOKIES, MAX_RESPONSE_SIZE, ResourceLimits};
@@ -476,6 +476,16 @@ impl Executor {
         B::Error: Into<BoxError>,
     {
         progress.to_headers = Some(progress.start.elapsed());
+        // A server switches protocols only when the request asks, and
+        // `prepare` refuses `Upgrade`, so a `101` is never the hop's response
+        // (RFC 9110 §7.8 and §15.2.2). It fails before the jar is touched: a
+        // hop refused at its head stores nothing. hyper takes a `101` as the
+        // end of HTTP/1.1 on its connection, which drops here with the unread
+        // body and never goes back to the pool. h2 skips a `101` as an
+        // interim response, so none reaches here over HTTP/2.
+        if head.status() == StatusCode::SWITCHING_PROTOCOLS {
+            return Err(failure(FailureKind::Protocol, FailureStage::Headers));
+        }
         // Stored before the body is read, on every status, so a hop whose
         // body fails or runs out of time keeps them. The response keeps its
         // `Set-Cookie` headers.
