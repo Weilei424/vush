@@ -14,11 +14,14 @@
 //!   which nothing else would see. When the last handle the pool and its
 //!   hops hold is gone, the task drops its sender, so h2 closes the
 //!   connection once its streams end.
-//! - **A request** is handed to h2 as hyper's HTTP/2 client handed it: the URI
-//!   stays absolute, for h2 to turn into the pseudo-headers, the headers go as
-//!   `prepare` made them, `content-length` follows hyper's rule, and an empty
-//!   body ends the stream with the head. Each request goes on a fresh clone of
-//!   the connection's sender, so h2's rule of one waiting stream per sender
+//! - **A request** is handed to h2 as hyper's HTTP/2 client handed it, but
+//!   for its `Host`: the URI stays absolute, for h2 to turn into the
+//!   pseudo-headers, the headers go as `prepare` made them, `content-length`
+//!   follows hyper's rule, and an empty body ends the stream with the head.
+//!   A `Host` the request sets is the URI's authority instead of the URL's,
+//!   and isn't sent as a header (RFC 9113 §8.3.1). The hop builds this head
+//!   before it waits at the gate. Each request goes on a fresh clone of the
+//!   connection's sender, so h2's rule of one waiting stream per sender
 //!   never turns one down.
 //! - **The body** goes in chunks of the capacity h2 assigns, inside the hop:
 //!   alongside the wait for the head, then inside the response body. A hop
@@ -46,8 +49,9 @@ use std::task::{Context, Poll, Waker, ready};
 use bytes::Bytes;
 use h2::client::{Builder, Connection, ResponseFuture, SendRequest};
 use h2::{RecvStream, SendStream};
-use http::header::CONTENT_LENGTH;
-use http::{HeaderValue, Method, Request, Response};
+use http::header::{CONTENT_LENGTH, HOST};
+use http::uri::Authority;
+use http::{HeaderValue, Method, Request, Response, Uri};
 use hyper::body::Frame;
 use hyper_util::rt::TokioIo;
 
@@ -96,14 +100,25 @@ pub(super) async fn handshake(conn: Conn) -> Result<(SendRequest<Bytes>, H2Conne
     builder.handshake(TokioIo::new(conn)).await
 }
 
-/// The head h2 is handed for `request`. It sets `content-length` when the
-/// request has none and either the body isn't empty or the method defines
-/// a body, which `GET`, `HEAD`, `DELETE` and `CONNECT` don't: hyper's rule.
+/// The head h2 is handed for `request`. A `Host` the request sets becomes
+/// the head's authority, which h2 sends as `:authority`, in place of the
+/// URL's, and isn't sent as a header: RFC 9113 §8.3.1 forbids a `Host` that
+/// differs from `:authority`. Only the head changes: the connection, and
+/// everything else that follows the URL, keep the URL's authority. It sets
+/// `content-length` when the request has none and either the body isn't
+/// empty or the method defines a body, which `GET`, `HEAD`, `DELETE` and
+/// `CONNECT` don't: hyper's rule.
 pub(super) fn h2_request(request: &Request<Bytes>) -> Request<()> {
     let mut head = Request::new(());
     *head.method_mut() = request.method().clone();
     *head.uri_mut() = request.uri().clone();
     *head.headers_mut() = request.headers().clone();
+    // `prepare` lets a request hold one `Host` at most.
+    if let Some(host) = head.headers_mut().remove(HOST)
+        && let Some(uri) = with_authority(head.uri(), &host)
+    {
+        *head.uri_mut() = uri;
+    }
     let len = request.body().len();
     let defines_a_body = !matches!(
         *request.method(),
@@ -117,6 +132,16 @@ pub(super) fn h2_request(request: &Request<Bytes>) -> Request<()> {
             .try_insert(CONTENT_LENGTH, HeaderValue::from(len));
     }
     head
+}
+
+/// `uri` with `host` as its authority, keeping its scheme, path and query.
+/// `prepare` refuses a `Host` that isn't an authority with no user name or
+/// password, so it gives `None` only for a request that skipped `prepare`,
+/// which then keeps the URL's authority and still sends no `Host`.
+fn with_authority(uri: &Uri, host: &HeaderValue) -> Option<Uri> {
+    let mut parts = uri.clone().into_parts();
+    parts.authority = Some(Authority::try_from(host.as_bytes()).ok()?);
+    Uri::from_parts(parts).ok()
 }
 
 /// What an HTTP/2 connection's task shares with the pool and its hops.
@@ -587,6 +612,48 @@ mod tests {
         assert_eq!(content_length("POST", b"{\"a\":1}"), Some("7".to_owned()));
         assert_eq!(content_length("DELETE", b""), None);
         assert_eq!(content_length("DELETE", b"abc"), Some("3".to_owned()));
+    }
+
+    /// The URI and the `host` values of the head h2 is handed for a `GET` to
+    /// `uri` with the `Host` values `hosts`.
+    fn authority(uri: &str, hosts: &[&str]) -> (String, Vec<String>) {
+        let mut request = Request::get(uri);
+        for host in hosts {
+            request = request.header(HOST, *host);
+        }
+        let head = h2_request(&request.body(Bytes::new()).unwrap());
+        let hosts = head
+            .headers()
+            .get_all(HOST)
+            .iter()
+            .map(|host| host.to_str().unwrap().to_owned())
+            .collect();
+        (head.uri().to_string(), hosts)
+    }
+
+    /// RFC 9113 §8.3.1: a `Host` the request sets becomes the authority, in
+    /// place of the URL's, with the URL's scheme, path and query, and goes
+    /// as no header. With none, the URL's authority stays.
+    #[test]
+    fn a_host_becomes_the_authority() {
+        let none = Vec::<String>::new();
+        assert_eq!(
+            authority("https://a.test:8443/p?q=1", &["b.test:9000"]),
+            ("https://b.test:9000/p?q=1".to_owned(), none.clone())
+        );
+        assert_eq!(
+            authority("http://127.0.0.1:8080/", &["[::1]"]),
+            ("http://[::1]/".to_owned(), none.clone())
+        );
+        assert_eq!(
+            authority("http://a.test/p", &[]),
+            ("http://a.test/p".to_owned(), none.clone())
+        );
+        // Only a request that skipped `prepare` can hold one of these.
+        assert_eq!(
+            authority("http://a.test/p", &["a b"]),
+            ("http://a.test/p".to_owned(), none)
+        );
     }
 
     /// An HTTP/2 server with prior knowledge on 127.0.0.1 that answers every
