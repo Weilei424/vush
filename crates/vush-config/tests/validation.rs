@@ -232,6 +232,30 @@ fn rows() -> Vec<Row> {
             "control characters",
         ),
         row(
+            "InvalidHostHeader",
+            file(
+                BASE,
+                LOAD,
+                &get(
+                    "          headers:\n            X-A: v\n            Host: \"example.test:abc\"\n",
+                ),
+            ),
+            "scenarios[0].steps[0].request.headers.Host",
+            "example.test:abc",
+            "must be a host with an optional port",
+        ),
+        row(
+            "RepeatedHostHeader",
+            file(
+                BASE,
+                LOAD,
+                &get("          headers:\n            Host: a.test\n            host: b.test\n"),
+            ),
+            "scenarios[0].steps[0].request.headers.host",
+            "host: b.test",
+            "can set Host only once",
+        ),
+        row(
             "UnsupportedScheme",
             file(
                 BASE,
@@ -413,6 +437,17 @@ fn json_files_report_the_same_rules() {
             vec![BASE_URL],
             LOAD,
             r#"{"method": "GET", "path": "/", "headers": {"X-A": "a\r\nb"}}"#.to_owned(),
+        ),
+        (
+            vec![BASE_URL],
+            LOAD,
+            r#"{"method": "GET", "path": "/", "headers": {"Host": "example.test:abc"}}"#.to_owned(),
+        ),
+        (
+            vec![BASE_URL],
+            LOAD,
+            r#"{"method": "GET", "path": "/", "headers": {"Host": "a.test", "host": "b.test"}}"#
+                .to_owned(),
         ),
         (
             vec![BASE_URL],
