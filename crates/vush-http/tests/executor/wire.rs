@@ -2,7 +2,12 @@
 //! version, the URI, and every header in arrival order.
 //!
 //! These tests were recorded from the executor before its own connection
-//! pool replaced hyper-util's client, so they prove the wire didn't change.
+//! pool replaced hyper-util's client, so they prove the wire didn't change,
+//! but for one change made on purpose since. Under HTTP/2, the request that
+//! sets `Host: example.test` now sends it as its `:authority`, which the
+//! server shows in the URI, and sends no `host` header: the old client sent
+//! the URL's authority with a `host` that differed from it, which RFC 9113
+//! §8.3.1 forbids. HTTP/1.1 is unchanged.
 
 use vush_core::plan::HttpVersion;
 use vush_core::protocol::http::{HttpBody, HttpRequest};
@@ -125,8 +130,8 @@ async fn http2_requests_arrive_as_today() {
         Wire {
             version: "HTTP/2.0".to_owned(),
             method: "GET".to_owned(),
-            uri: "http://127.0.0.1:PORT/p".to_owned(),
-            headers: strings(&["host: example.test", USER_AGENT]),
+            uri: "http://example.test/p".to_owned(),
+            headers: strings(&[USER_AGENT]),
             body: b"".to_vec(),
         },
     ];
@@ -171,8 +176,8 @@ async fn auto_over_tls_requests_arrive_as_today() {
         Wire {
             version: "HTTP/2.0".to_owned(),
             method: "GET".to_owned(),
-            uri: "https://127.0.0.1:PORT/p".to_owned(),
-            headers: strings(&["host: example.test", USER_AGENT]),
+            uri: "https://example.test/p".to_owned(),
+            headers: strings(&[USER_AGENT]),
             body: b"".to_vec(),
         },
     ];
