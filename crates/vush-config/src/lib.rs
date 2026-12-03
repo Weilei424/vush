@@ -119,6 +119,7 @@ pub fn parse(text: &str, format: Format) -> Result<WorkloadPlan, Vec<ConfigError
                         | PlanErrorKind::UnknownScenario
                         | PlanErrorKind::NonFiniteNumber
                         | PlanErrorKind::ControlCharacterInHeader
+                        | PlanErrorKind::InvalidHostHeader
                         | PlanErrorKind::UnsupportedScheme
                         | PlanErrorKind::CredentialsInUrl
                         | PlanErrorKind::QueryInBaseUrl
@@ -129,7 +130,8 @@ pub fn parse(text: &str, format: Format) -> Result<WorkloadPlan, Vec<ConfigError
                         | PlanErrorKind::ReservedVariableName
                         | PlanErrorKind::InvalidHeaderName
                         | PlanErrorKind::HeaderNameTooLong
-                        | PlanErrorKind::ForbiddenHeader) => (kind.to_string(), true),
+                        | PlanErrorKind::ForbiddenHeader
+                        | PlanErrorKind::RepeatedHostHeader) => (kind.to_string(), true),
                         // Core dropped the rest, so the list gets the closing note.
                         PlanErrorKind::TooManyErrors => {
                             errors.mark_overflowed();
