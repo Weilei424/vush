@@ -59,9 +59,7 @@ pub(super) fn max_response_size(value: ByteSize, at: &At<'_>, errors: &mut Vec<P
 }
 
 /// Checks how many distinct header names, ignoring ASCII case, a request
-/// sets, and that it sets `Host` once at most. `at` is the `headers` place.
-/// Every `Host` key after the first, in any letter case and whatever its
-/// value, is reported at its own place, `...headers.<name>`.
+/// sets. `at` is the `headers` place.
 pub(super) fn request_headers(
     names: &[(String, Template)],
     at: &At<'_>,
@@ -74,10 +72,20 @@ pub(super) fn request_headers(
     if distinct.len() > MAX_REQUEST_HEADERS {
         push(errors, at, PlanErrorKind::TooManyHeaders);
     }
-    let mut hosts = names.iter().filter(|(name, _)| is_host(name));
-    hosts.next();
-    for (name, _) in hosts {
-        push(errors, &at.key(name), PlanErrorKind::RepeatedHostHeader);
+}
+
+/// Reports a `Host` key after the first, in any letter case and whatever
+/// its value, at its own place, `...headers.<name>`. `seen` says whether an
+/// earlier key of the request was `Host`. The caller checks a request's
+/// headers in order with one `seen`, so a repeat is reported where it
+/// stands among the other headers' problems, and the first
+/// [`MAX_PLAN_ERRORS`](crate::plan::MAX_PLAN_ERRORS) kept are the plan's first.
+pub(super) fn repeated_host(name: &str, seen: &mut bool, at: &At<'_>, errors: &mut Vec<PlanError>) {
+    if is_host(name) {
+        if *seen {
+            push(errors, at, PlanErrorKind::RepeatedHostHeader);
+        }
+        *seen = true;
     }
 }
 
