@@ -15,6 +15,8 @@ pub(crate) const METHOD_INVALID: &str = "the method is invalid";
 pub(crate) const HEADER_NAME_INVALID: &str = "a header name is invalid";
 pub(crate) const HEADER_FORBIDDEN: &str = "this header can't be set by a request";
 pub(crate) const HEADER_VALUE_CONTROL: &str = "a header value holds a control character";
+pub(crate) const HOST_INVALID: &str = "the Host header isn't a host with an optional port";
+pub(crate) const HOST_REPEATED: &str = "a request can hold only one Host header";
 pub(crate) const TOO_MANY_HEADERS: &str = "the request has too many headers";
 pub(crate) const JSON_NOT_FINITE: &str = "the JSON body holds a number that isn't finite";
 pub(crate) const FOREIGN_SESSION: &str = "the session belongs to another executor";
@@ -56,6 +58,8 @@ pub(crate) const ALL: &[&str] = &[
     HEADER_NAME_INVALID,
     HEADER_FORBIDDEN,
     HEADER_VALUE_CONTROL,
+    HOST_INVALID,
+    HOST_REPEATED,
     TOO_MANY_HEADERS,
     JSON_NOT_FINITE,
     FOREIGN_SESSION,
@@ -94,6 +98,6 @@ mod tests {
             assert!(seen.insert(*text), "duplicate: {text}");
         }
         // Update the count when a text is added to or removed from `ALL`.
-        assert_eq!(ALL.len(), 29);
+        assert_eq!(ALL.len(), 31);
     }
 }
