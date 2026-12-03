@@ -183,3 +183,33 @@ async fn auto_over_tls_requests_arrive_as_today() {
     ];
     assert_eq!(seen, expected);
 }
+
+/// What the server receives for a request whose header values have spaces
+/// and tabs around them, and inside one, from `executor` to `base`.
+async fn padded(executor: &Executor, base: &str) -> Vec<String> {
+    let mut request = get(format!("{base}/p"));
+    request.headers = vec![
+        ("x-padded".to_owned(), "\t sample \t".to_owned()),
+        ("x-inner".to_owned(), " a \t b ".to_owned()),
+    ];
+    Wire::of(&send(executor, &request).await).headers
+}
+
+/// A header value's leading and trailing spaces and tabs are dropped before
+/// it is sent, on every version, and inner ones stay. RFC 9110 §5.5 says
+/// they aren't part of the value, and RFC 9113 §8.2.1 forbids them under
+/// HTTP/2.
+#[tokio::test(flavor = "multi_thread")]
+async fn header_values_arrive_without_outer_spaces_and_tabs() {
+    let http1 = spawn_h1(wire).await;
+    let http2 = spawn_auto(wire).await;
+    for (version, addr) in [(HttpVersion::Http1, http1), (HttpVersion::Http2, http2)] {
+        let headers = padded(&executor(version), &format!("http://{addr}")).await;
+        for line in ["x-padded: sample", "x-inner: a \t b"] {
+            assert!(
+                headers.iter().any(|header| header == line),
+                "{version:?}: {line:?} in {headers:?}"
+            );
+        }
+    }
+}
