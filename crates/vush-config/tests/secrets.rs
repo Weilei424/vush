@@ -359,6 +359,20 @@ fn validation_errors_never_quote_the_file() {
             BASE.into(),
             "",
             "",
+            request(r#"method: GET, path: /, headers: {Host: "@:abc"}"#),
+            "must be a host with an optional port",
+        ),
+        (
+            BASE.into(),
+            "",
+            "",
+            request(r#"method: GET, path: /, headers: {Host: "@.test", host: "@.test"}"#),
+            "can set Host only once",
+        ),
+        (
+            BASE.into(),
+            "",
+            "",
             request(&format!(
                 "method: POST, path: /, {header}, json: [{}]",
                 vec![r#""@ ${nope}""#; 150].join(", ")
