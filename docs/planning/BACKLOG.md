@@ -390,6 +390,7 @@
     - The schema now says which errors win over `timeout`, and a core test pins that a retrying step with a 10 s timeout stops after one attempt when `invalid_redirect` or `too_many_redirects` comes at 11 s.
     - The 65,535-byte header-name bullet had landed under the third review's item. It is back under the second review's.
   - [x] Fix from Codex's fifth review of Phase 2 (2026-12-02, on `a60b570`): the `HttpExecutor` contract and the `Executor` docs said a hop whose preparation ends past the deadline fails as `timeout`, but `vush-http` keeps `invalid_request` when the request fails its checks, however long they took, as the schema says. An executor that followed the trait could have returned `timeout`, and a `retry` block would then have retried an invalid request. Both passages now state the exception. The executor test that charges a slow preparation now adds a JSON body whose NaN is found only after a 4 MiB string, so the request's checks surely run past the 1 µs timeout and still fail as `invalid_request`.
+  - [x] Fix from Codex's sixth review of Phase 2 (2026-12-03, on `bdba61e`): the JSON case shared its assertions with the `ftp://` case, so a request refused by an earlier check would have passed too. It now has assertions of its own: its failure names the non-finite JSON number, and the hop's total time reached the 1 µs timeout.
   - [ ] CI green on all four runners after the user pushes, and Phase 2 marked complete (plan Task 7).
 
 ## Phase 3 Execution Checklist — Scenario interpreter
