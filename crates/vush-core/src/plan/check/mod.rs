@@ -1782,6 +1782,207 @@ mod tests {
         }
     }
 
+    fn with_header_pairs(pairs: &[(&str, &str)]) -> PlanDraft {
+        let mut r = request("GET", url());
+        r.headers = pairs
+            .iter()
+            .map(|(name, value)| (name.to_string(), tpl(value)))
+            .collect();
+        one_request(r)
+    }
+
+    #[test]
+    fn host_texts_are_fixed() {
+        assert_eq!(
+            PlanErrorKind::InvalidHostHeader.to_string(),
+            "the Host header must be a host with an optional port"
+        );
+        assert_eq!(
+            PlanErrorKind::RepeatedHostHeader.to_string(),
+            "a request can set Host only once"
+        );
+    }
+
+    #[test]
+    fn a_literal_host_must_be_a_host_with_an_optional_port() {
+        for bad in [
+            "example.test:abc",
+            "[]",
+            "[example.test]",
+            "a[bc]",
+            "[fe80::1%25eth0]",
+            "a%2Fb",
+            "a b",
+            "user@host",
+            "a/b",
+            ":80",
+            "h:65536",
+            "",
+            // `$${` is a literal `${`, and `{` is no host byte.
+            "a$${b}",
+        ] {
+            for name in ["Host", "host", "HOST"] {
+                assert_eq!(
+                    errors(&with_header(name, bad)),
+                    [at(
+                        &format!("{REQ}.headers.{name}"),
+                        PlanErrorKind::InvalidHostHeader
+                    )],
+                    "{name}: {bad:?}"
+                );
+            }
+        }
+        for ok in [
+            "example.test",
+            "example.test:8443",
+            "[::1]:8080",
+            "[::ffff:1.2.3.4]",
+            "127.0.0.1:80",
+            "*",
+            "a,b",
+            "h:0",
+            "h:65535",
+        ] {
+            assert!(errors(&with_header("Host", ok)).is_empty(), "{ok:?}");
+        }
+        // Only `Host` is checked as a host.
+        for name in ["X-Host", "Hosts", "Authorization"] {
+            assert!(errors(&with_header(name, "a b")).is_empty(), "{name}");
+        }
+    }
+
+    /// The HTTP client drops leading and trailing spaces and tabs before it
+    /// checks a `Host`, so validation does too. Inner ones stay.
+    #[test]
+    fn a_literal_host_is_checked_without_outer_spaces_and_tabs() {
+        for ok in [" example.test ", "\texample.test:80\t", " \t[::1] \t"] {
+            assert!(errors(&with_header("Host", ok)).is_empty(), "{ok:?}");
+        }
+        for bad in [" ", "\t \t", " example .test ", "example.test :80"] {
+            assert_eq!(
+                errors(&with_header("Host", bad)),
+                [at(
+                    &format!("{REQ}.headers.Host"),
+                    PlanErrorKind::InvalidHostHeader
+                )],
+                "{bad:?}"
+            );
+        }
+    }
+
+    /// A `Host` holding a reference is checked when the request is sent,
+    /// even when its literal text could never be a host.
+    #[test]
+    fn a_host_holding_a_reference_is_left_to_the_send_time_check() {
+        for value in ["${vu.id}", "${vu.id}:abc", "a b ${vu.id}", "[${vu.id}]"] {
+            assert!(errors(&with_header("Host", value)).is_empty(), "{value:?}");
+        }
+    }
+
+    /// A control character is the one problem reported for a `Host` value.
+    #[test]
+    fn a_host_with_a_control_character_reports_only_that() {
+        assert_eq!(
+            errors(&with_header("Host", "a\r\nb")),
+            [at(
+                &format!("{REQ}.headers.Host"),
+                PlanErrorKind::ControlCharacterInHeader
+            )]
+        );
+    }
+
+    #[test]
+    fn a_request_sets_host_once() {
+        // Whatever the values, each `Host` after the first is reported at
+        // its own key, in any letter case.
+        for values in [
+            ["a.test", "a.test"],
+            ["a.test", "b.test"],
+            ["${vu.id}", "${vu.id}"],
+        ] {
+            assert_eq!(
+                errors(&with_header_pairs(&[
+                    ("Host", values[0]),
+                    ("host", values[1])
+                ])),
+                [at(
+                    &format!("{REQ}.headers.host"),
+                    PlanErrorKind::RepeatedHostHeader
+                )],
+                "{values:?}"
+            );
+        }
+        assert_eq!(
+            errors(&with_header_pairs(&[
+                ("HOST", "a.test"),
+                ("X-A", "v"),
+                ("Host", "a.test"),
+                ("host", "a.test"),
+            ])),
+            [
+                at(
+                    &format!("{REQ}.headers.Host"),
+                    PlanErrorKind::RepeatedHostHeader
+                ),
+                at(
+                    &format!("{REQ}.headers.host"),
+                    PlanErrorKind::RepeatedHostHeader
+                ),
+            ]
+        );
+        // A bad value on the second `Host` is reported too.
+        assert_eq!(
+            errors(&with_header_pairs(&[
+                ("Host", "a.test"),
+                ("host", "example.test:abc")
+            ])),
+            [
+                at(
+                    &format!("{REQ}.headers.host"),
+                    PlanErrorKind::RepeatedHostHeader
+                ),
+                at(
+                    &format!("{REQ}.headers.host"),
+                    PlanErrorKind::InvalidHostHeader
+                ),
+            ]
+        );
+        // One `Host`, among other headers, is fine.
+        assert!(
+            errors(&with_header_pairs(&[
+                ("X-A", "v"),
+                ("Host", "a.test"),
+                ("X-B", "v")
+            ]))
+            .is_empty()
+        );
+    }
+
+    /// Hooks run requests too, so their `Host` headers are checked alike.
+    #[test]
+    fn hosts_in_hooks_are_checked() {
+        let mut r = request("GET", url());
+        r.headers = vec![
+            ("Host".to_string(), tpl("[]")),
+            ("host".to_string(), tpl("a.test")),
+        ];
+        let mut d = draft(vec![scenario("a")]);
+        d.setup = vec![Step::Request(Box::new(r))];
+        assert_eq!(
+            errors(&d),
+            [
+                at(
+                    "setup[0].request.headers.host",
+                    PlanErrorKind::RepeatedHostHeader
+                ),
+                at(
+                    "setup[0].request.headers.Host",
+                    PlanErrorKind::InvalidHostHeader
+                ),
+            ]
+        );
+    }
+
     #[test]
     fn urls_must_be_http_or_https() {
         for bad in ["ftp://h/x", "localhost:8080/x", "example.com/x"] {
