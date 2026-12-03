@@ -1,6 +1,8 @@
 //! Checking and encoding a request before it is sent.
 
 use bytes::Bytes;
+use http::header::HOST;
+use http::uri::Authority;
 use http::{HeaderMap, HeaderName, HeaderValue, Method, Uri};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use url::Url;
@@ -116,6 +118,24 @@ pub(crate) fn request_url(request: &HttpRequest) -> Result<Url, Failure> {
     Ok(url)
 }
 
+/// Checks a request's `Host` value, `value`, against `headers`, the headers
+/// the request set before it. A request holds at most one `Host`, and its
+/// value is a host with an optional port, as `http::uri::Authority` parses
+/// it, with no user name or password. Under HTTP/2 the value becomes the
+/// request's `:authority` (see `client::h2::h2_request`), so this holds on
+/// every version, and a request behaves the same whichever ALPN picks.
+fn check_host(headers: &HeaderMap, value: &HeaderValue) -> Result<(), Failure> {
+    if headers.contains_key(HOST) {
+        return Err(invalid(text::HOST_REPEATED));
+    }
+    // `try_from` refuses an empty value.
+    let host = value.as_bytes();
+    if host.contains(&b'@') || Authority::try_from(host).is_err() {
+        return Err(invalid(text::HOST_INVALID));
+    }
+    Ok(())
+}
+
 /// Checks `request` and encodes it. Nothing is sent.
 pub(crate) fn prepare(request: &HttpRequest) -> Result<Prepared, Failure> {
     let url = request_url(request)?;
@@ -135,6 +155,9 @@ pub(crate) fn prepare(request: &HttpRequest) -> Result<Prepared, Failure> {
         // `from_bytes` refuses 0x00-0x1F except tab, and 0x7F.
         let value = HeaderValue::from_bytes(value.as_bytes())
             .map_err(|_| invalid(text::HEADER_VALUE_CONTROL))?;
+        if name == HOST {
+            check_host(&headers, &value)?;
+        }
         // The pool's `client::h1::shape` adds `Host`, and hyper adds
         // `Content-Length`, with calls that panic if the map would have to
         // grow past its largest size. The cap keeps every request far below
@@ -477,6 +500,47 @@ mod tests {
         assert_eq!(p.headers.get("x-b").unwrap().as_bytes(), "é".as_bytes());
         for n in ["host", "authorization", "cookie"] {
             assert!(p.headers.contains_key(n), "{n}");
+        }
+    }
+
+    /// Under HTTP/2 a `Host` becomes the request's `:authority`, so on every
+    /// version it must be a host with an optional port, set once.
+    #[test]
+    fn a_host_is_one_host_with_an_optional_port() {
+        let bad = invalid("the Host header isn't a host with an optional port");
+        for host in [
+            "a b",
+            "user@host",
+            "u:p@h",
+            "",
+            "a/b",
+            "h?q",
+            "h#f",
+            "é",
+            "a%20b",
+        ] {
+            assert_eq!(
+                prepare(&with_headers(&[("Host", host)])).err().unwrap(),
+                bad,
+                "{host:?}"
+            );
+        }
+        let twice = invalid("a request can hold only one Host header");
+        for hosts in [["a.test", "b.test"], ["a.test", "a.test"]] {
+            let r = with_headers(&[("Host", hosts[0]), ("host", hosts[1])]);
+            assert_eq!(prepare(&r).err().unwrap(), twice, "{hosts:?}");
+        }
+        for host in [
+            "example.test",
+            "example.test:8080",
+            "[::1]:8080",
+            "[::1]",
+            "127.0.0.1:80",
+            "Example.TEST",
+        ] {
+            let p = prepare(&with_headers(&[("Host", host)])).unwrap();
+            let got: Vec<_> = p.headers.get_all(HOST).iter().collect();
+            assert_eq!(got, [host], "{host}");
         }
     }
 
