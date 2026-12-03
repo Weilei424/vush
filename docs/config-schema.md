@@ -414,7 +414,7 @@ This section says what a request becomes on the wire. It holds for every step.
 
 - A URL is parsed the way browsers parse it. The scheme and host are lowercased, a space in the path becomes `%20`, and a non-ASCII host becomes punycode.
 - The scheme must be `http` or `https`, the host can't be empty, and the URL can't hold a user name or password.
-- A whole URL as sent, from its scheme to its query, is at most 65,534 bytes. A longer one fails as `invalid_request`, and nothing is sent. This length is checked only when a request is sent, not by `vush validate`.
+- A whole URL as sent, from its scheme to its query, is at most 65,534 bytes. With `Host` set, the URL is counted with the `Host` value in place of its host and port, on every HTTP version, because HTTP/2 sends the `Host` as the request's authority. A longer one fails as `invalid_request`, and nothing is sent. This length is checked only when a request is sent, not by `vush validate`.
 - A fragment (`#...`) is removed, because it is never sent.
 - A `base_url` can't hold a query or a fragment.
 - A `path` is joined to `base_url` by removing any trailing `/` from the base, any leading `/` from the path, and putting one `/` between them. An empty `path` gives the base itself, and a `path` can carry its own `?query`.
