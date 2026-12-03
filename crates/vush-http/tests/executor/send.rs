@@ -12,6 +12,7 @@ use vush_http::Executor;
 
 use crate::common::{
     Echo, LOCALHOST, MIB, NO_DIR, TestCa, echo, executor, failure, get,
+    h2_304_of_length_80_ended_by_its_head, h2_304_of_length_80_then_empty_data,
     h2_answer_then_no_error_reset, head_with_length, header_values, json_a_1, limited, method,
     no_content, pairs, raw_headers, redirecting, response, send, send_within, settings, sized,
     spawn_auto, spawn_gated_h1, spawn_h1, spawn_raw, spawn_tls, trusting,
@@ -267,6 +268,35 @@ async fn head_and_204_responses_have_empty_bodies() {
     assert_eq!(got.status, 204);
     assert!(got.body.is_empty());
     assert!(!got.truncated);
+}
+
+/// Codex's case. RFC 9113 §8.1.1 lets a `304` over HTTP/2 declare a
+/// `content-length` above 0, the length a `200` would have had, and send no
+/// content. h2 resets the stream itself when an empty `DATA` frame ends it
+/// with that length unread, and that reset ends the empty body cleanly. With
+/// `END_STREAM` on the head, h2 lets the length go itself.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_http2_304_may_declare_a_length_it_never_sends() {
+    for (name, fixture) in [
+        (
+            "ended by empty data",
+            h2_304_of_length_80_then_empty_data as fn(_) -> _,
+        ),
+        ("ended by its head", h2_304_of_length_80_ended_by_its_head),
+    ] {
+        let addr = spawn_raw(fixture).await;
+        let hop = send(
+            &executor(HttpVersion::Http2),
+            &get(format!("http://{addr}/")),
+        )
+        .await;
+        let got = response(&hop);
+        assert_eq!(got.status, 304, "{name}");
+        assert_eq!(header_values(got, "content-length"), [b"80"], "{name}");
+        assert!(got.body.is_empty(), "{name}");
+        assert!(!got.truncated, "{name}");
+        assert_eq!(hop.sizes.received, 0, "{name}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
