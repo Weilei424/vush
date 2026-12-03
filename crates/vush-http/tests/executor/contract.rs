@@ -14,13 +14,13 @@ use vush_core::runner::run_attempt;
 use vush_http::Executor;
 
 use crate::common::{
-    BODY_DELAY, CountingServer, DropAt, Dropper, HEAD_DELAY, LOCALHOST, MIB, NO_DIR, RealClock,
-    TIMEOUT, TestCa, after_two_arrivals, bad_content_length, both_framings, close_after_head,
-    early_hints_then_ok, echo, executor, failure, garbage_status, get, h2_data_on_stream_zero,
-    h2_goaway_before_response, http_reply_to_tls, method, pairs, poll_once, redirecting,
-    refused_port, response, send, send_within, settings, short_body_then_close, silent_after_head,
-    slow_reply, spawn_h1, spawn_h1_dropper, spawn_h2_dropper, spawn_h2_mover, spawn_h2_mover_tls,
-    spawn_raw, spawn_tls, spawn_upload_staller, trusting, two_content_lengths,
+    BODY_DELAY, CountingListener, CountingServer, DropAt, Dropper, HEAD_DELAY, LOCALHOST, MIB,
+    NO_DIR, RealClock, TIMEOUT, TestCa, after_two_arrivals, bad_content_length, both_framings,
+    close_after_head, early_hints_then_ok, echo, executor, failure, garbage_status, get,
+    h2_data_on_stream_zero, h2_goaway_before_response, http_reply_to_tls, method, pairs, poll_once,
+    redirecting, refused_port, response, send, send_within, settings, short_body_then_close,
+    silent_after_head, slow_reply, spawn_h1, spawn_h1_dropper, spawn_h2_dropper, spawn_h2_mover,
+    spawn_h2_mover_tls, spawn_raw, spawn_tls, spawn_upload_staller, trusting, two_content_lengths,
 };
 
 // ---- Point 1: one hop per call ----
@@ -350,6 +350,46 @@ async fn every_failure_kind_has_a_real_cause() {
             assert!(covered.contains(&kind), "no row for {kind:?}");
         }
     }
+}
+
+/// A `Host` that isn't a host with an optional port, or a second `Host`,
+/// fails as `invalid_request` in `prepare` on every version, with a fixed
+/// text that never quotes the value, and no connection is made.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bad_or_repeated_host_fails_in_prepare_on_every_version() {
+    const MARK: &str = "vush-host-mark";
+    let listener = CountingListener::bind().await;
+    let url = format!("http://{}/", listener.addr);
+    let bad = format!("{MARK}@a.test");
+    let cases = [
+        (
+            pairs(&[("Host", &bad)]),
+            "the Host header isn't a host with an optional port",
+        ),
+        (
+            pairs(&[("Host", "a.test"), ("host", MARK)]),
+            "a request can hold only one Host header",
+        ),
+    ];
+    for version in [HttpVersion::Http1, HttpVersion::Http2, HttpVersion::Auto] {
+        for (headers, message) in &cases {
+            let mut request = get(url.clone());
+            request.headers = headers.clone();
+            let hop = send(&executor(version), &request).await;
+            assert_eq!(
+                failed(&hop),
+                &Failure {
+                    kind: FailureKind::InvalidRequest,
+                    stage: FailureStage::Prepare,
+                    message,
+                },
+                "{version:?}"
+            );
+            assert_eq!(hop.connection, None, "{version:?}");
+            assert!(!format!("{hop:?}").contains(MARK), "{version:?}");
+        }
+    }
+    assert_eq!(listener.accepted().await, 0);
 }
 
 #[tokio::test(flavor = "multi_thread")]
