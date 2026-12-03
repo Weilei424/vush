@@ -1004,6 +1004,43 @@ pub fn early_hints_then_ok(stream: TcpStream) -> BoxFuture {
     })
 }
 
+/// Answers each request on a connection in turn: a `GET /switch` with
+/// `101 Switching Protocols` to `websocket`, which sets the cookie
+/// `switched=1`, and any other with `200` and the body `ok`. After a `101`
+/// it holds the connection without another byte, as a server now speaking
+/// another protocol would.
+pub fn switching_protocols(stream: TcpStream) -> BoxFuture {
+    Box::pin(switch_or_ok(
+        stream,
+        b"HTTP/1.1 101 Switching Protocols\r\nconnection: upgrade\r\nupgrade: websocket\r\n\
+          set-cookie: switched=1\r\n\r\n",
+    ))
+}
+
+/// [`switching_protocols`], with a `101` that names no protocol: it has
+/// neither `Connection: upgrade` nor `Upgrade`.
+pub fn switching_protocols_bare(stream: TcpStream) -> BoxFuture {
+    Box::pin(switch_or_ok(
+        stream,
+        b"HTTP/1.1 101 Switching Protocols\r\nset-cookie: switched=1\r\n\r\n",
+    ))
+}
+
+/// [`switching_protocols`], answering `GET /switch` with `switch`.
+async fn switch_or_ok(stream: TcpStream, switch: &'static [u8]) {
+    loop {
+        let (head, _) = read_head_and_start(&stream).await;
+        if !head.ends_with(b"\r\n\r\n") {
+            return;
+        }
+        if head.starts_with(b"GET /switch ") {
+            write_all(&stream, switch).await;
+            pending::<()>().await;
+        }
+        write_all(&stream, b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok").await;
+    }
+}
+
 /// How long [`slow_reply`] waits before its head.
 pub const HEAD_DELAY: Duration = Duration::from_millis(150);
 /// How long [`slow_reply`] waits between the two halves of its body.
@@ -1444,6 +1481,36 @@ pub fn h2_304_of_length_80_then_protocol_reset(stream: TcpStream) -> BoxFuture {
         0, 0, 6, 0x1, 0x4, 0, 0, 0, 1, 0x8b, 0x0f, 0x0d, 2, b'8', b'0',
         // RST_STREAM on stream 1: PROTOCOL_ERROR
         0, 0, 4, 0x3, 0x0, 0, 0, 0, 1, 0, 0, 0, 0x1,
+    ];
+    Box::pin(answer_h2(stream, FRAMES))
+}
+
+/// Answers over HTTP/2 (prior knowledge) `101`, then `200` with no body.
+pub fn h2_101_then_200(stream: TcpStream) -> BoxFuture {
+    #[rustfmt::skip]
+    const FRAMES: &[u8] = &[
+        // SETTINGS with ACK, for the client's
+        0, 0, 0, 0x4, 0x1, 0, 0, 0, 0,
+        // HEADERS on stream 1 with END_HEADERS: `:status: 101`, a literal
+        // without indexing on HPACK name index 8
+        0, 0, 5, 0x1, 0x4, 0, 0, 0, 1, 0x08, 3, b'1', b'0', b'1',
+        // HEADERS on stream 1 with END_HEADERS and END_STREAM: `:status: 200`
+        // (HPACK index 8)
+        0, 0, 1, 0x1, 0x5, 0, 0, 0, 1, 0x88,
+    ];
+    Box::pin(answer_h2(stream, FRAMES))
+}
+
+/// Answers over HTTP/2 (prior knowledge) `101` alone, with `END_STREAM` on
+/// its `HEADERS` frame.
+pub fn h2_101_alone(stream: TcpStream) -> BoxFuture {
+    #[rustfmt::skip]
+    const FRAMES: &[u8] = &[
+        // SETTINGS with ACK, for the client's
+        0, 0, 0, 0x4, 0x1, 0, 0, 0, 0,
+        // HEADERS on stream 1 with END_HEADERS and END_STREAM: `:status:
+        // 101`, a literal without indexing on HPACK name index 8
+        0, 0, 5, 0x1, 0x5, 0, 0, 0, 1, 0x08, 3, b'1', b'0', b'1',
     ];
     Box::pin(answer_h2(stream, FRAMES))
 }
