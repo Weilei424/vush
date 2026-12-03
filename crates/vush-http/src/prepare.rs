@@ -65,10 +65,29 @@ fn parse(text: &str) -> Result<Url, Failure> {
 }
 
 /// `url` as the `http::Uri` that goes on the wire, or `None` when that type
-/// can't hold it, as when it is longer than its 65,534-byte limit. `prepare`
-/// and `follow` both check a URL through it.
+/// can't hold it, as when it is longer than its 65,534-byte limit
+/// ([`URL_MAX_BYTES`]). `prepare` and `follow` both check a URL through it.
 pub(crate) fn wire_uri(url: &Url) -> Option<Uri> {
     url.as_str().parse().ok()
+}
+
+/// The most bytes a URL as sent may hold: 65,534, the most an `http::Uri`
+/// holds, which [`wire_uri`] checks.
+const URL_MAX_BYTES: usize = 65_534;
+
+/// The length of `url`, whose URI is `uri`, with `host` as its authority in
+/// place of its own host and port. Under HTTP/2, `client::h2::h2_request`
+/// sends a request's `Host` as its authority, keeping the URL's scheme,
+/// path and query, and this is that URI's length. With no user name or
+/// password and no fragment, the URL is its scheme, `://`, its authority,
+/// path and query, so the length is the URL's, less its authority's, plus
+/// the `Host`'s. A `Host` no longer than the URL's authority gives no more
+/// than the URL's own length.
+fn len_with_host(url: &Url, uri: &Uri, host: &HeaderValue) -> usize {
+    let own = uri
+        .authority()
+        .map_or(0, |authority| authority.as_str().len());
+    url.as_str().len() - own + host.len()
 }
 
 /// The URL that is sent: joined or parsed, checked, without its fragment, and
@@ -217,6 +236,14 @@ pub(crate) fn prepare(request: &HttpRequest) -> Result<Prepared, Failure> {
     }
 
     let uri = wire_uri(&url).ok_or_else(|| invalid(text::URL_UNPARSABLE))?;
+    // A `Host` is the URI's authority under HTTP/2, so the URL must fit with
+    // it too. This holds on every version, so a request behaves the same
+    // whichever ALPN picks.
+    if let Some(host) = headers.get(HOST)
+        && len_with_host(&url, &uri, host) > URL_MAX_BYTES
+    {
+        return Err(invalid(text::URL_UNPARSABLE));
+    }
     Ok(Prepared {
         method,
         uri,
@@ -667,6 +694,58 @@ mod tests {
             }
         }
         assert!(passed > 0);
+    }
+
+    /// `http://a.test:8080/` with a path that makes it `len` bytes long.
+    fn url_of_len(len: usize) -> HttpRequest {
+        const ORIGIN: &str = "http://a.test:8080/";
+        absolute(&format!("{ORIGIN}{}", "p".repeat(len - ORIGIN.len())))
+    }
+
+    /// [`URL_MAX_BYTES`] is the limit of `http::Uri`, which `wire_uri`
+    /// checks a URL against.
+    #[test]
+    fn the_url_limit_is_the_uris() {
+        let fits =
+            url::Url::parse(&format!("http://a.test/{}", "p".repeat(URL_MAX_BYTES - 14))).unwrap();
+        assert_eq!(fits.as_str().len(), URL_MAX_BYTES);
+        assert!(wire_uri(&fits).is_some());
+        let over = url::Url::parse(&format!("{}p", fits.as_str())).unwrap();
+        assert!(wire_uri(&over).is_none());
+    }
+
+    /// Codex's case. Under HTTP/2 a `Host` is the URI's authority, in place
+    /// of the URL's host and port (`a.test:8080`, 11 bytes), so on every
+    /// version the URL is counted with the `Host` there, and that must fit
+    /// in 65,534 bytes as a URL with no `Host` must. A `Host` no longer than
+    /// the URL's authority changes nothing.
+    #[test]
+    fn a_host_counts_toward_the_url_length_in_place_of_its_authority() {
+        let too_long = invalid("the URL can't be parsed");
+        // (URL length, `Host` length, whether it fits)
+        let cases = [
+            (65_524, 21, true),
+            (65_524, 22, false),
+            (65_525, 21, false),
+            (65_534, 11, true),
+            (65_534, 12, false),
+            (65_534, 1, true),
+            (65_535, 1, false),
+        ];
+        for (url_len, host_len, fits) in cases {
+            let mut r = url_of_len(url_len);
+            r.headers = vec![("Host".to_owned(), "h".repeat(host_len))];
+            let got = prepare(&r);
+            if fits {
+                let p = got.expect("the URL fits with its Host");
+                assert_eq!(p.uri.to_string().len(), url_len, "{url_len} {host_len}");
+                assert_eq!(p.headers[HOST].len(), host_len, "{url_len} {host_len}");
+            } else {
+                assert_eq!(got.err(), Some(too_long), "{url_len} {host_len}");
+            }
+        }
+        // With no `Host`, only the URL counts.
+        assert!(prepare(&url_of_len(65_534)).is_ok());
     }
 
     fn with_names<S: AsRef<str>>(names: &[S]) -> HttpRequest {
