@@ -742,6 +742,26 @@ mod tests {
         );
     }
 
+    /// The URI h2 is handed with a `Host` as its authority is as long as
+    /// `prepare` counts it: the URL's length, less its authority's
+    /// (`a.test:8080`, 11 bytes), plus the `Host`'s. At 65,534 bytes, the
+    /// most `prepare` lets through, it is still a URI `http` can parse.
+    #[test]
+    fn a_host_authority_makes_the_uri_as_long_as_prepare_counts() {
+        let origin = "http://a.test:8080/";
+        for (url_len, host_len) in [(65_524, 21), (65_534, 11), (65_534, 1)] {
+            let url = format!("{origin}{}", "p".repeat(url_len - origin.len()));
+            let host = "h".repeat(host_len);
+            let request = Request::get(url.as_str())
+                .header(HOST, host.as_str())
+                .body(Bytes::new())
+                .unwrap();
+            let uri = h2_request(&request).uri().to_string();
+            assert_eq!(uri.len(), url_len - 11 + host_len, "{url_len} {host_len}");
+            assert!(uri.parse::<Uri>().is_ok(), "{url_len} {host_len}");
+        }
+    }
+
     /// An HTTP/2 server with prior knowledge on 127.0.0.1 that answers every
     /// request `200`.
     async fn spawn_h2c() -> SocketAddr {
