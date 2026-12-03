@@ -118,6 +118,14 @@ pub(crate) fn request_url(request: &HttpRequest) -> Result<Url, Failure> {
     Ok(url)
 }
 
+/// `value` without its leading and trailing spaces and tabs. RFC 9110 §5.5
+/// says they aren't part of a field value, so an HTTP/1.1 recipient sees the
+/// same value either way, and RFC 9113 §8.2.1 forbids them in an HTTP/2 one.
+/// Inner ones stay, and a value of only spaces and tabs becomes empty.
+fn trim_ows(value: &str) -> &str {
+    value.trim_matches([' ', '\t'])
+}
+
 /// Checks a request's `Host` value, `value`, against `headers`, the headers
 /// the request set before it. A request holds at most one `Host`, and its
 /// value is a host with an optional port, as `http::uri::Authority` parses
@@ -153,7 +161,7 @@ pub(crate) fn prepare(request: &HttpRequest) -> Result<Prepared, Failure> {
             return Err(invalid(text::HEADER_FORBIDDEN));
         }
         // `from_bytes` refuses 0x00-0x1F except tab, and 0x7F.
-        let value = HeaderValue::from_bytes(value.as_bytes())
+        let value = HeaderValue::from_bytes(trim_ows(value).as_bytes())
             .map_err(|_| invalid(text::HEADER_VALUE_CONTROL))?;
         if name == HOST {
             check_host(&headers, &value)?;
@@ -500,6 +508,41 @@ mod tests {
         assert_eq!(p.headers.get("x-b").unwrap().as_bytes(), "é".as_bytes());
         for n in ["host", "authorization", "cookie"] {
             assert!(p.headers.contains_key(n), "{n}");
+        }
+    }
+
+    /// Leading and trailing spaces and tabs leave every header value, on
+    /// every version. Inner ones, and other bytes at the ends, stay.
+    #[test]
+    fn header_values_lose_outer_spaces_and_tabs() {
+        let p = prepare(&with_headers(&[
+            ("x-a", " sample "),
+            ("x-b", "\t sample \t"),
+            ("x-c", " a \t b "),
+            ("x-d", " \t "),
+            ("x-e", ""),
+            ("x-f", "\u{a0}a\u{a0}"),
+            ("Host", "\t a.test:8080 "),
+        ]))
+        .unwrap();
+        let value = |name: &str| p.headers.get(name).unwrap().as_bytes();
+        assert_eq!(value("x-a"), b"sample");
+        assert_eq!(value("x-b"), b"sample");
+        assert_eq!(value("x-c"), b"a \t b");
+        assert_eq!(value("x-d"), b"");
+        assert_eq!(value("x-e"), b"");
+        assert_eq!(value("x-f"), "\u{a0}a\u{a0}".as_bytes());
+        assert_eq!(value("host"), b"a.test:8080");
+
+        // A control character at an end is no space or tab, so it stays and
+        // fails the request.
+        let control = invalid("a header value holds a control character");
+        for bad in [" a\r\n", "\n a ", " a \x0b"] {
+            assert_eq!(
+                prepare(&with_headers(&[("x-a", bad)])).err().unwrap(),
+                control,
+                "{bad:?}"
+            );
         }
     }
 
