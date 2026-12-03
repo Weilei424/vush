@@ -6,7 +6,7 @@ use http::uri::Authority;
 use http::{HeaderMap, HeaderName, HeaderValue, Method, Uri};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use url::Url;
-use vush_core::plan::MAX_REQUEST_HEADERS;
+use vush_core::plan::{MAX_REQUEST_HEADERS, is_host_and_port};
 use vush_core::protocol::http::{HttpBody, HttpRequest, RequestUrl};
 use vush_core::protocol::{Failure, FailureKind, FailureStage};
 
@@ -126,53 +126,27 @@ fn trim_ows(value: &str) -> &str {
     value.trim_matches([' ', '\t'])
 }
 
-/// Checks a request's `Host` value, `value`, against `headers`, the headers
-/// the request set before it. A request holds at most one `Host`, and its
-/// value is a host with an optional port. Exactly these pass: a value that
-/// `http::uri::Authority` parses, that holds no `@`, so no user name or
-/// password, whose host isn't empty, and in which the host, brackets
-/// included for an IPv6 literal, is followed by nothing, or by `:` and one
-/// or more ASCII digits whose value is at most 65,535. A host can hold what
-/// RFC 3986's reg-name allows, sub-delims such as `*` and `,` among them.
-/// Under HTTP/2 the value becomes the request's `:authority` (see
-/// `client::h2::h2_request`), so this holds on every version, and a request
-/// behaves the same whichever ALPN picks.
-fn check_host(headers: &HeaderMap, value: &HeaderValue) -> Result<(), Failure> {
+/// Checks a request's `Host` value, `value`, already trimmed of outer
+/// spaces and tabs, against `headers`, the headers the request set before
+/// it. A request holds at most one `Host`, and its value is a host with an
+/// optional port: exactly the values that pass `vush_core`'s
+/// [`is_host_and_port`], which `vush validate` checks a literal `Host` with
+/// too. That is a name, an IPv4 address, or an IPv6 address in brackets,
+/// then nothing or `:` and a port of at most 65,535. It holds no `@`, so no
+/// user name or password, and no `%`. A value must also parse as an
+/// `http::uri::Authority`, so `client::h2::h2_request` can always build the
+/// request's URI from it; every value the grammar passes does (see the
+/// tests). Under HTTP/2 the value becomes the request's `:authority`, so
+/// this holds on every version, and a request behaves the same whichever
+/// ALPN picks.
+fn check_host(headers: &HeaderMap, value: &str) -> Result<(), Failure> {
     if headers.contains_key(HOST) {
         return Err(invalid(text::HOST_REPEATED));
     }
-    if !is_host_and_port(value.as_bytes()) {
+    if !is_host_and_port(value) || Authority::try_from(value).is_err() {
         return Err(invalid(text::HOST_INVALID));
     }
     Ok(())
-}
-
-/// Whether `value` is a host with an optional port, as [`check_host`] says.
-fn is_host_and_port(value: &[u8]) -> bool {
-    if value.contains(&b'@') {
-        return false;
-    }
-    // `try_from` refuses an empty value.
-    let Ok(authority) = Authority::try_from(value) else {
-        return false;
-    };
-    let host = authority.host();
-    if host.is_empty() {
-        return false;
-    }
-    // With no `@`, the host is the value's start.
-    let Some(rest) = authority.as_str().strip_prefix(host) else {
-        return false;
-    };
-    match rest.strip_prefix(':') {
-        None => rest.is_empty(),
-        // Digits only: `u16`'s parse alone takes a leading `+`.
-        Some(port) => {
-            !port.is_empty()
-                && port.bytes().all(|byte| byte.is_ascii_digit())
-                && port.parse::<u16>().is_ok()
-        }
-    }
 }
 
 /// Checks `request` and encodes it. Nothing is sent.
@@ -191,11 +165,12 @@ pub(crate) fn prepare(request: &HttpRequest) -> Result<Prepared, Failure> {
         if FORBIDDEN.contains(&name.as_str()) {
             return Err(invalid(text::HEADER_FORBIDDEN));
         }
+        let trimmed = trim_ows(value);
         // `from_bytes` refuses 0x00-0x1F except tab, and 0x7F.
-        let value = HeaderValue::from_bytes(trim_ows(value).as_bytes())
+        let value = HeaderValue::from_bytes(trimmed.as_bytes())
             .map_err(|_| invalid(text::HEADER_VALUE_CONTROL))?;
         if name == HOST {
-            check_host(&headers, &value)?;
+            check_host(&headers, trimmed)?;
         }
         // The pool's `client::h1::shape` adds `Host`, and hyper adds
         // `Content-Length`, with calls that panic if the map would have to
@@ -611,22 +586,87 @@ mod tests {
             let r = with_headers(&[("Host", hosts[0]), ("host", hosts[1])]);
             assert_eq!(prepare(&r).err().unwrap(), twice, "{hosts:?}");
         }
-        for host in [
-            "example.test",
-            "example.test:8080",
-            "[::1]:8080",
-            "[::1]",
-            "127.0.0.1:80",
-            "Example.TEST",
-            "h:0",
-            "h:65535",
-            "*",
-            "a,b",
-        ] {
+        for host in VALID_HOSTS {
             let p = prepare(&with_headers(&[("Host", host)])).unwrap();
             let got: Vec<_> = p.headers.get_all(HOST).iter().collect();
             assert_eq!(got, [host], "{host}");
         }
+    }
+
+    /// Hosts that pass `vush_core::plan::is_host_and_port`, so `vush
+    /// validate` passes them too when they are literal.
+    const VALID_HOSTS: [&str; 13] = [
+        "example.test",
+        "example.test:8080",
+        "[::1]:8080",
+        "[::1]",
+        "[::ffff:1.2.3.4]",
+        "[1:2:3:4:5:6:7::]:80",
+        "127.0.0.1:80",
+        "Example.TEST",
+        "h:0",
+        "h:65535",
+        "*",
+        "a,b",
+        "!$&'()*+,;=",
+    ];
+
+    /// Brackets hold exactly one IPv6 address, with no zone ID, and sit only
+    /// at the ends of the host. Anything else fails in `prepare`, as
+    /// `vush validate` fails a literal one, and nothing is sent.
+    #[test]
+    fn a_host_with_malformed_brackets_fails_in_prepare() {
+        let bad = invalid("the Host header isn't a host with an optional port");
+        for host in [
+            "[]",
+            "[example.test]",
+            "[1.2.3.4]",
+            "a[bc]",
+            "[::1",
+            "::1]",
+            "[::1]x",
+            "[::1]]",
+            "x[::1]",
+            "[fe80::1%25eth0]",
+            "[v1.x]",
+            "a%2",
+            "a%zz",
+            "a%2Fb",
+        ] {
+            assert!(!is_host_and_port(host), "{host:?}");
+            assert_eq!(
+                prepare(&with_headers(&[("Host", host)])).err(),
+                Some(bad),
+                "{host:?}"
+            );
+        }
+    }
+
+    /// Every host the grammar passes parses as an `Authority`, so
+    /// `client::h2::h2_request` can always make it the `:authority`, and
+    /// the `Authority` check never refuses a `Host` that `vush validate`
+    /// passed.
+    #[test]
+    fn every_host_the_grammar_passes_is_an_authority() {
+        for host in VALID_HOSTS {
+            assert!(is_host_and_port(host), "{host:?}");
+            assert!(Authority::try_from(host).is_ok(), "{host:?}");
+        }
+        // Every one- and two-byte ASCII value, alone, after a name and
+        // before a port.
+        let mut passed = 0;
+        for a in 0u8..0x80 {
+            for b in 0u8..0x80 {
+                let pair = [char::from(a), char::from(b)].iter().collect::<String>();
+                for host in [pair.clone(), format!("h{pair}:80"), format!("[::1{pair}]")] {
+                    if is_host_and_port(&host) {
+                        passed += 1;
+                        assert!(Authority::try_from(host.as_str()).is_ok(), "{host:?}");
+                    }
+                }
+            }
+        }
+        assert!(passed > 0);
     }
 
     fn with_names<S: AsRef<str>>(names: &[S]) -> HttpRequest {
