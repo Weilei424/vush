@@ -128,20 +128,51 @@ fn trim_ows(value: &str) -> &str {
 
 /// Checks a request's `Host` value, `value`, against `headers`, the headers
 /// the request set before it. A request holds at most one `Host`, and its
-/// value is a host with an optional port, as `http::uri::Authority` parses
-/// it, with no user name or password. Under HTTP/2 the value becomes the
-/// request's `:authority` (see `client::h2::h2_request`), so this holds on
-/// every version, and a request behaves the same whichever ALPN picks.
+/// value is a host with an optional port. Exactly these pass: a value that
+/// `http::uri::Authority` parses, that holds no `@`, so no user name or
+/// password, whose host isn't empty, and in which the host, brackets
+/// included for an IPv6 literal, is followed by nothing, or by `:` and one
+/// or more ASCII digits whose value is at most 65,535. A host can hold what
+/// RFC 3986's reg-name allows, sub-delims such as `*` and `,` among them.
+/// Under HTTP/2 the value becomes the request's `:authority` (see
+/// `client::h2::h2_request`), so this holds on every version, and a request
+/// behaves the same whichever ALPN picks.
 fn check_host(headers: &HeaderMap, value: &HeaderValue) -> Result<(), Failure> {
     if headers.contains_key(HOST) {
         return Err(invalid(text::HOST_REPEATED));
     }
-    // `try_from` refuses an empty value.
-    let host = value.as_bytes();
-    if host.contains(&b'@') || Authority::try_from(host).is_err() {
+    if !is_host_and_port(value.as_bytes()) {
         return Err(invalid(text::HOST_INVALID));
     }
     Ok(())
+}
+
+/// Whether `value` is a host with an optional port, as [`check_host`] says.
+fn is_host_and_port(value: &[u8]) -> bool {
+    if value.contains(&b'@') {
+        return false;
+    }
+    // `try_from` refuses an empty value.
+    let Ok(authority) = Authority::try_from(value) else {
+        return false;
+    };
+    let host = authority.host();
+    if host.is_empty() {
+        return false;
+    }
+    // With no `@`, the host is the value's start.
+    let Some(rest) = authority.as_str().strip_prefix(host) else {
+        return false;
+    };
+    match rest.strip_prefix(':') {
+        None => rest.is_empty(),
+        // Digits only: `u16`'s parse alone takes a leading `+`.
+        Some(port) => {
+            !port.is_empty()
+                && port.bytes().all(|byte| byte.is_ascii_digit())
+                && port.parse::<u16>().is_ok()
+        }
+    }
 }
 
 /// Checks `request` and encodes it. Nothing is sent.
@@ -561,10 +592,17 @@ mod tests {
             "h#f",
             "é",
             "a%20b",
+            ":80",
+            "h:",
+            "h:abc",
+            "h:99999",
+            "h:-1",
+            "h:+80",
+            "[::1]x",
         ] {
             assert_eq!(
-                prepare(&with_headers(&[("Host", host)])).err().unwrap(),
-                bad,
+                prepare(&with_headers(&[("Host", host)])).err(),
+                Some(bad),
                 "{host:?}"
             );
         }
@@ -580,6 +618,10 @@ mod tests {
             "[::1]",
             "127.0.0.1:80",
             "Example.TEST",
+            "h:0",
+            "h:65535",
+            "*",
+            "a,b",
         ] {
             let p = prepare(&with_headers(&[("Host", host)])).unwrap();
             let got: Vec<_> = p.headers.get_all(HOST).iter().collect();
