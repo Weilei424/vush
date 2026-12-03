@@ -1,0 +1,5 @@
+error: the Host header must be a host with an optional port
+  --> bad-host-header.yaml:13:19
+   = at scenarios[0].steps[0].request.headers.Host
+
+bad-host-header.yaml: not valid, 1 problem
