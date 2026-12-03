@@ -208,6 +208,11 @@ pub enum PlanErrorKind {
     /// The literal text of a header value holds a control character other
     /// than tab.
     ControlCharacterInHeader,
+    /// A wholly literal `Host` value, trimmed of outer spaces and tabs, isn't
+    /// a host with an optional port (see `is_host_and_port`).
+    InvalidHostHeader,
+    /// A request sets `Host` again, in any letter case.
+    RepeatedHostHeader,
     /// A URL doesn't start with `http://` or `https://`.
     UnsupportedScheme,
     /// A URL holds a user name or password.
@@ -326,6 +331,10 @@ impl fmt::Display for PlanErrorKind {
             Self::ControlCharacterInHeader => {
                 f.write_str("a header value can't hold control characters, except tab")
             }
+            Self::InvalidHostHeader => {
+                f.write_str("the Host header must be a host with an optional port")
+            }
+            Self::RepeatedHostHeader => f.write_str("a request can set Host only once"),
             Self::UnsupportedScheme => f.write_str("the URL must start with http:// or https://"),
             Self::CredentialsInUrl => f.write_str(
                 "a URL can't hold a user name or password; send credentials in a header instead",
