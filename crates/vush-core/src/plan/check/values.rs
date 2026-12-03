@@ -8,7 +8,7 @@ use super::super::load::{ClosedStop, ClosedVusLoad, LoadModel, RateSchedule, Sta
 use super::super::settings::{MAX_COOKIES, MAX_REDIRECTS, MAX_RESPONSE_SIZE};
 use super::super::step::{
     Condition, HttpMethod, MAX_HEADER_NAME_BYTES, MAX_REQUEST_HEADERS, MAX_RETRY_ATTEMPTS,
-    RequestTarget, RetryPolicy, StatusMatch,
+    RequestTarget, RetryPolicy, StatusMatch, is_host_and_port,
 };
 use super::super::template::{Template, TemplatePart};
 use super::super::value::{ByteSize, JsonNumber, MAX_DURATION, Rate};
@@ -58,8 +58,10 @@ pub(super) fn max_response_size(value: ByteSize, at: &At<'_>, errors: &mut Vec<P
     }
 }
 
-/// Checks how many distinct header names, ignoring ASCII case, a request sets.
-/// `at` is the `headers` place.
+/// Checks how many distinct header names, ignoring ASCII case, a request
+/// sets, and that it sets `Host` once at most. `at` is the `headers` place.
+/// Every `Host` key after the first, in any letter case and whatever its
+/// value, is reported at its own place, `...headers.<name>`.
 pub(super) fn request_headers(
     names: &[(String, Template)],
     at: &At<'_>,
@@ -71,6 +73,26 @@ pub(super) fn request_headers(
         .collect();
     if distinct.len() > MAX_REQUEST_HEADERS {
         push(errors, at, PlanErrorKind::TooManyHeaders);
+    }
+    let mut hosts = names.iter().filter(|(name, _)| is_host(name));
+    hosts.next();
+    for (name, _) in hosts {
+        push(errors, &at.key(name), PlanErrorKind::RepeatedHostHeader);
+    }
+}
+
+/// Whether a header name is `Host`, in any letter case.
+fn is_host(name: &str) -> bool {
+    name.eq_ignore_ascii_case("host")
+}
+
+/// The text of a template with no `${...}`, or `None` when it holds one. An
+/// empty template has no parts, and is the empty text.
+fn whole_literal(template: &Template) -> Option<&str> {
+    match template.parts() {
+        [] => Some(""),
+        [TemplatePart::Text(text)] => Some(text),
+        _ => None,
     }
 }
 
@@ -198,7 +220,12 @@ fn is_token_byte(byte: u8) -> bool {
 /// Checks one header. `at` is the header's own place, `...headers.<name>`:
 /// a bad name is reported there and so is a bad literal value. A name is
 /// checked for its bytes, then its length, then whether the client sets it,
-/// and only the first problem is reported.
+/// and only the first problem is reported. A value is checked for control
+/// characters in its literal text. Then a `Host` value with no `${...}`,
+/// trimmed of leading and trailing spaces and tabs as the HTTP client trims
+/// it, must pass [`is_host_and_port`]. A `Host` value holding `${...}` is
+/// checked when the request is sent. Only the first problem of a value is
+/// reported.
 pub(super) fn header(name: &str, value: &Template, at: &At<'_>, errors: &mut Vec<PlanError>) {
     if name.is_empty() || !name.bytes().all(is_token_byte) {
         push(errors, at, PlanErrorKind::InvalidHeaderName);
@@ -218,6 +245,11 @@ pub(super) fn header(name: &str, value: &Template, at: &At<'_>, errors: &mut Vec
     });
     if control {
         push(errors, at, PlanErrorKind::ControlCharacterInHeader);
+    } else if is_host(name)
+        && let Some(text) = whole_literal(value)
+        && !is_host_and_port(text.trim_matches([' ', '\t']))
+    {
+        push(errors, at, PlanErrorKind::InvalidHostHeader);
     }
 }
 
