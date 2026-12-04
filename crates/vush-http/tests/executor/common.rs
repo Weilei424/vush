@@ -1514,6 +1514,48 @@ pub fn h2_304_with_data(stream: TcpStream) -> BoxFuture {
     Box::pin(answer_h2(stream, FRAMES))
 }
 
+/// The 16 bytes [`h2_204_gzip_of_16_bytes`] and [`h2_304_gzip_of_16_bytes`]
+/// send, which aren't gzip.
+pub const NOT_GZIP: &[u8; 16] = b"not a gzip body!";
+
+/// Answers over HTTP/2 (prior knowledge) with the status at HPACK index
+/// `status`, `content-encoding: gzip` and no `content-length`, then a `DATA`
+/// frame of [`NOT_GZIP`] that ends the stream, written in order on the
+/// socket, and holds the connection.
+async fn gzip_label_then_16_bytes(stream: TcpStream, status: u8) {
+    if !settings_to_request_headers(&stream).await {
+        return;
+    }
+    #[rustfmt::skip]
+    let head: &[u8] = &[
+        // SETTINGS with ACK, for the client's
+        0, 0, 0, 0x4, 0x1, 0, 0, 0, 0,
+        // HEADERS on stream 1 with END_HEADERS: `:status` (HPACK index
+        // `status`), then `content-encoding: gzip`, a literal without
+        // indexing on HPACK name index 26
+        0, 0, 8, 0x1, 0x4, 0, 0, 0, 1, status, 0x0f, 0x0b, 4, b'g', b'z', b'i', b'p',
+        // DATA on stream 1 with END_STREAM: `NOT_GZIP`, 16 bytes
+        0, 0, 16, 0x0, 0x1, 0, 0, 0, 1,
+    ];
+    let mut frames = head.to_vec();
+    frames.extend_from_slice(NOT_GZIP);
+    write_all(&stream, &frames).await;
+    pending::<()>().await;
+}
+
+/// Answers over HTTP/2 (prior knowledge) `204` labelled `gzip`, then a
+/// `DATA` frame of the 16 bytes [`NOT_GZIP`] that ends the stream.
+pub fn h2_204_gzip_of_16_bytes(stream: TcpStream) -> BoxFuture {
+    // `:status: 204` is HPACK index 9.
+    Box::pin(gzip_label_then_16_bytes(stream, 0x89))
+}
+
+/// [`h2_204_gzip_of_16_bytes`], with `304`.
+pub fn h2_304_gzip_of_16_bytes(stream: TcpStream) -> BoxFuture {
+    // `:status: 304` is HPACK index 11.
+    Box::pin(gzip_label_then_16_bytes(stream, 0x8b))
+}
+
 /// The frames of [`h2_204_then_trailers`].
 #[rustfmt::skip]
 const H2_204_THEN_TRAILERS: &[u8] = &[
