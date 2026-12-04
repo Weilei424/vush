@@ -32,21 +32,23 @@
 //!   that answers before reading the whole request ends its response with
 //!   `END_STREAM`, then resets the stream with `NO_ERROR` (RFC 9113 §8.1):
 //!   h2 keeps that end through the reset, so the body ends cleanly.
-//! - **A `204` or `304`** has no content (RFC 9110 §6.4.1), so a `DATA`
-//!   payload on one fails its body as `protocol` and resets its stream with
-//!   `PROTOCOL_ERROR` (RFC 9113 §8.1.1). Every error h2 gives fails it too,
-//!   as on any other response. So one that declares a `content-length` above
-//!   0, which RFC 9113 §8.1.1 allows, must end on its `HEADERS` frame: h2
-//!   refuses one that ends on an empty `DATA` frame, and it fails as
-//!   `protocol` (see [`Streaming::poll_frame`]).
+//! - **A `204` or `304`** has no content (RFC 9110 §6.4.1), and ends at its
+//!   header section, with no trailers (RFC 9110 §15.3.5 and §15.4.5). So a
+//!   `DATA` payload or trailers on one fail its body as `protocol` and reset
+//!   its stream with `PROTOCOL_ERROR` (RFC 9113 §8.1.1), if it is still
+//!   open. Every error h2 gives fails it too, as on any other response. So
+//!   one that declares a `content-length` above 0, which RFC 9113 §8.1.1
+//!   allows, must end on its `HEADERS` frame: h2 refuses one that ends on an
+//!   empty `DATA` frame, and it fails as `protocol` (see
+//!   [`Streaming::poll_frame`]).
 //!
 //! Each stream's handles drop before its slot, so the slot of a stream that
 //! ended normally never frees while h2 still counts that stream. The
 //! request's own handle is among them: it is held, after its upload, until
 //! the body ends. h2 counts a stream that ends with a reset, because its hop
 //! ended early, the server answered before the upload was done, or a `204`
-//! or `304` carried content, until the connection's task writes the reset,
-//! so the request that takes its slot waits for that write.
+//! or `304` carried content or trailers, until the connection's task writes
+//! the reset, so the request that takes its slot waits for that write.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -577,6 +579,11 @@ impl Streaming {
     ///   `PROTOCOL_ERROR`, the stream error §8.1.1 asks for: dropping its
     ///   handles alone would reset it with `CANCEL`. h2 sends no reset for a
     ///   stream that has already ended both ways.
+    /// - **Trailers fail it.** It ends at its header section, with no
+    ///   trailers (RFC 9110 §15.3.5 and §15.4.5), so trailers fail the body
+    ///   as `protocol`, and reset the stream with `PROTOCOL_ERROR` as a
+    ///   payload does. Trailers end the stream, so h2 sends that reset only
+    ///   while the request is still going out.
     /// - **Every error h2 gives fails it**, as on any other response. RFC
     ///   9113 §8.1.1 lets it declare a `content-length` above 0, which h2
     ///   lets go when `END_STREAM` comes on the head. When `END_STREAM` comes
@@ -596,6 +603,10 @@ impl Streaming {
         }
         Poll::Ready(match polled {
             Some(Ok(frame)) if frame.data_ref().is_some_and(|data| !data.is_empty()) => {
+                self.send.send_reset(Reason::PROTOCOL_ERROR);
+                Some(Err(h2::Error::from(Reason::PROTOCOL_ERROR)))
+            }
+            Some(Ok(frame)) if frame.is_trailers() => {
                 self.send.send_reset(Reason::PROTOCOL_ERROR);
                 Some(Err(h2::Error::from(Reason::PROTOCOL_ERROR)))
             }
