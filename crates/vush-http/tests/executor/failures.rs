@@ -13,13 +13,14 @@ use vush_http::Executor;
 
 use crate::common::{
     CountingListener, HEAD_BUFFER_BYTES, LOCALHOST, MIB, NO_DIR, TIMEOUT, TestCa, close_after_head,
-    echo, executor, failure, garbage_status, get, h2_204_of_length_0_with_data, h2_204_with_data,
-    h2_304_of_length_80_then_data, h2_304_of_length_80_then_protocol_reset, h2_304_with_data,
+    echo, executor, failure, garbage_status, get, h2_204_of_length_0_with_data,
+    h2_204_then_trailers, h2_204_with_data, h2_304_of_length_80_then_data,
+    h2_304_of_length_80_then_protocol_reset, h2_304_then_trailers, h2_304_with_data,
     h2_no_error_reset_after_one_frame, h2_reset_after_one_frame, head_of_1_mb, head_of_len,
     head_of_the_buffer, hold, http10_to_close, hundred_and_one_headers, hundred_headers, limited,
     malformed_chunk, method, pairs, poll_once, refused_port, reply, send, send_within,
-    silent_after_head, spawn_auto, spawn_h2_204_with_open_data, spawn_raw, spawn_tls, stalled_body,
-    trusting, two_mib_promised_then_stall,
+    silent_after_head, spawn_auto, spawn_h2_204_then_trailers, spawn_h2_204_with_open_data,
+    spawn_raw, spawn_tls, stalled_body, trusting, two_mib_promised_then_stall,
 };
 
 #[tokio::test(flavor = "multi_thread")]
@@ -346,6 +347,58 @@ async fn an_http2_204_with_content_resets_its_stream_with_protocol_error() {
     assert_eq!(failure(&hop), (FailureKind::Protocol, FailureStage::Body));
     // With the executor gone, h2 closes the connection, which ends the
     // server's read if no reset came first.
+    drop(executor);
+    // A guard against a hang, not a timing.
+    let code = tokio::time::timeout(TIMEOUT, server.code())
+        .await
+        .expect("the server saw a reset or the close");
+    assert_eq!(code, Some(0x1));
+}
+
+/// Codex's case. A `204` or `304` ends at its header section, with no
+/// trailers (RFC 9110 §15.3.5 and §15.4.5), so trailers on one over HTTP/2,
+/// with no `DATA` before them, fail the hop as `protocol` in `body`, after
+/// its head.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_http2_204_or_304_with_trailers_is_protocol() {
+    for (name, fixture) in [
+        ("204", h2_204_then_trailers as fn(_) -> _),
+        ("304", h2_304_then_trailers),
+    ] {
+        let addr = spawn_raw(fixture).await;
+        let hop = send(
+            &executor(HttpVersion::Http2),
+            &get(format!("http://{addr}/")),
+        )
+        .await;
+        assert_eq!(
+            hop.outcome,
+            Err(Failure {
+                kind: FailureKind::Protocol,
+                stage: FailureStage::Body,
+                message: "the response broke HTTP rules",
+            }),
+            "{name}"
+        );
+        assert!(hop.timing.to_headers.is_some(), "{name}");
+        assert_eq!(hop.sizes.received, 0, "{name}");
+    }
+}
+
+/// Trailers end the stream, but a request body still going out keeps it
+/// open, so trailers on a `204` then reset it with `PROTOCOL_ERROR` (0x1),
+/// as a payload does, not `CANCEL` (0x8). The server never raises its
+/// window, so the 1 MiB body is still going out.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_http2_204_with_trailers_resets_an_upload_with_protocol_error() {
+    let server = spawn_h2_204_then_trailers().await;
+    let executor = executor(HttpVersion::Http2);
+    let mut request = get(format!("http://{}/", server.addr));
+    request.method = method("POST");
+    request.body = Some(HttpBody::Text("x".repeat(MIB as usize)));
+    let hop = send(&executor, &request).await;
+    assert_eq!(failure(&hop), (FailureKind::Protocol, FailureStage::Body));
+    assert!(hop.sizes.sent < MIB);
     drop(executor);
     // A guard against a hang, not a timing.
     let code = tokio::time::timeout(TIMEOUT, server.code())
