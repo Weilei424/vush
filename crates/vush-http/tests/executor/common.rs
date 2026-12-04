@@ -1881,6 +1881,127 @@ pub async fn spawn_h2_103s_alone(count: usize) -> ResetCode {
     ResetCode { addr, code }
 }
 
+/// A server for HTTP/2 (prior knowledge) that ends a stream right behind 17
+/// `103` responses. See [`spawn_h2_17_103s_then_an_ended_200`].
+pub struct EndedPastTheCap {
+    pub addr: SocketAddr,
+    opened: oneshot::Receiver<()>,
+    answer: Option<oneshot::Sender<()>>,
+    pinged: oneshot::Receiver<()>,
+    resets: oneshot::Receiver<Vec<u32>>,
+}
+
+impl EndedPastTheCap {
+    /// Waits until the request on stream 1 arrived.
+    pub async fn opened(&mut self) {
+        (&mut self.opened).await.expect("the server ended");
+    }
+
+    /// Lets the server answer stream 1.
+    pub fn answer(&mut self) {
+        if let Some(answer) = self.answer.take() {
+            let _ = answer.send(());
+        }
+    }
+
+    /// Waits until the client acknowledged the server's `PING`.
+    pub async fn pinged(&mut self) {
+        (&mut self.pinged).await.expect("the server ended");
+    }
+
+    /// The error codes of the client's `RST_STREAM`s on stream 1, in order,
+    /// that came before the next request's `HEADERS`.
+    pub async fn resets(self) -> Vec<u32> {
+        self.resets.await.expect("the server read the next request")
+    }
+}
+
+/// Answers stream 1 with `200` and `END_STREAM` on its `HEADERS` frame, then
+/// sends a `PING`.
+#[rustfmt::skip]
+const ENDED_200_THEN_PING: &[u8] = &[
+    // HEADERS on stream 1 with END_HEADERS and END_STREAM: `:status: 200`
+    // (HPACK index 8)
+    0, 0, 1, 0x1, 0x5, 0, 0, 0, 1, 0x88,
+    // PING, with 8 bytes of opaque data
+    0, 0, 8, 0x6, 0x0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+];
+
+/// A server for HTTP/2 (prior knowledge). It reads the request on stream 1
+/// of its first connection, and answers only once told to, with 17 `103`
+/// responses, one past a hop's cap, then `200` with `END_STREAM` on its
+/// `HEADERS` frame, then a `PING`, written at once, in order on the socket.
+/// h2 reads one connection's frames in order, so once it acknowledges the
+/// `PING`, it has read the `200` too, and the stream has ended both ways.
+/// The server then reads the client's frames: it records the error code of
+/// each `RST_STREAM` on stream 1 until the next request's `HEADERS`, and
+/// answers that request `200` with the body `ok`.
+pub async fn spawn_h2_17_103s_then_an_ended_200() -> EndedPastTheCap {
+    let listener = bind().await;
+    let addr = listener.local_addr().unwrap();
+    let (opened_tx, opened) = oneshot::channel();
+    let (answer, answered) = oneshot::channel();
+    let (pinged_tx, pinged) = oneshot::channel();
+    let (resets_tx, resets) = oneshot::channel();
+    tokio::spawn(async move {
+        let Ok((stream, _)) = listener.accept().await else {
+            return;
+        };
+        if !settings_to_request_headers(&stream).await {
+            return;
+        }
+        let _ = opened_tx.send(());
+        if answered.await.is_err() {
+            return;
+        }
+        let mut frames = ack_then_103s(17);
+        frames.extend_from_slice(ENDED_200_THEN_PING);
+        write_all(&stream, &frames).await;
+        let mut pinged_tx = Some(pinged_tx);
+        let mut codes = Vec::new();
+        loop {
+            let header = read_exact(&stream, 9).await;
+            if header.len() < 9 {
+                return;
+            }
+            let len = u32::from_be_bytes([0, header[0], header[1], header[2]]) as usize;
+            let payload = read_exact(&stream, len).await;
+            if payload.len() < len {
+                return;
+            }
+            let id = u32::from_be_bytes([header[5], header[6], header[7], header[8]]) & 0x7fff_ffff;
+            match header[3] {
+                // PING (0x6) with ACK (0x1)
+                0x6 if header[4] & 0x1 != 0 => {
+                    if let Some(pinged_tx) = pinged_tx.take() {
+                        let _ = pinged_tx.send(());
+                    }
+                }
+                // RST_STREAM (0x3), whose payload is its 4-byte error code
+                0x3 if id == 1 && len == 4 => {
+                    let code = [payload[0], payload[1], payload[2], payload[3]];
+                    codes.push(u32::from_be_bytes(code));
+                }
+                // HEADERS (0x1) of the next request
+                0x1 if id != 1 => {
+                    let _ = resets_tx.send(codes);
+                    write_all(&stream, &ok_on(id)).await;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        pending::<()>().await;
+    });
+    EndedPastTheCap {
+        addr,
+        opened,
+        answer: Some(answer),
+        pinged,
+        resets,
+    }
+}
+
 /// Answers over HTTP/2 (prior knowledge) `101` alone, with `END_STREAM` on
 /// its `HEADERS` frame.
 pub fn h2_101_alone(stream: TcpStream) -> BoxFuture {
