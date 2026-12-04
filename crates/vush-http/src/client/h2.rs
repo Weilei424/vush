@@ -26,9 +26,10 @@
 //! - **The head** is the final response. h2 would skip every interim
 //!   (`1xx`) response unseen, so the hop looks at each one first: a `101`
 //!   fails it as `protocol` and resets its stream with `PROTOCOL_ERROR`,
-//!   since HTTP/2 has no `101` (RFC 9113 §8.6), and any other is skipped.
-//!   One poll looks at a bounded number, so a server that sends many can't
-//!   hold it (see [`Exchange::poll_interim`]).
+//!   since HTTP/2 has no `101` (RFC 9113 §8.6), and any other is skipped,
+//!   up to [`MAX_INTERIMS`]. One more fails the hop as `protocol`, with its
+//!   own text, and resets its stream with `ENHANCE_YOUR_CALM` (see
+//!   [`Exchange::poll_interim`]).
 //! - **The body** goes in chunks of the capacity h2 assigns, inside the hop:
 //!   alongside the wait for the head, then inside the response body. A hop
 //!   that ends stops its upload.
@@ -449,6 +450,8 @@ pub(super) struct Exchange {
     /// arrives (see [`Streaming::send`]).
     send: Option<SendStream<Bytes>>,
     upload: Option<Upload>,
+    /// The interim responses skipped so far, over every poll.
+    interims: usize,
     slot: Option<Slot>,
 }
 
@@ -467,13 +470,14 @@ impl Exchange {
             response,
             send: Some(stream),
             upload,
+            interims: 0,
             slot: Some(slot),
         }
     }
 }
 
 impl Future for Exchange {
-    type Output = Result<Response<H2Body>, h2::Error>;
+    type Output = Result<Response<H2Body>, BoxError>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
@@ -507,25 +511,39 @@ impl Future for Exchange {
 }
 
 impl Exchange {
-    /// Looks at each interim (`1xx`) response h2 has queued, in order, at
-    /// most [`INTERIMS_PER_POLL`] in one poll (see [`look_at_interims`]).
-    /// h2's wait for the head, `ResponseFuture`'s `poll`, skips every one
-    /// queued ahead of the final response without a look, so it is polled
-    /// only once this is ready: when the final response is next, or the
-    /// stream can give none. A `101` fails the exchange as `protocol` and
-    /// resets the stream with `PROTOCOL_ERROR`, since HTTP/2 has no `101`
-    /// (RFC 9113 §8.6). Any other interim response is skipped.
+    /// Looks at each interim (`1xx`) response h2 has queued, in order (see
+    /// [`look_at_interims`]). h2's wait for the head, `ResponseFuture`'s
+    /// `poll`, skips every one queued ahead of the final response without a
+    /// look, so it is polled only once this is ready: when the final
+    /// response is next, or the stream can give none.
+    ///
+    /// - **A `101`** fails the exchange as `protocol` and resets the stream
+    ///   with `PROTOCOL_ERROR`, since HTTP/2 has no `101` (RFC 9113 §8.6).
+    /// - **Any other** is skipped, up to [`MAX_INTERIMS`] over the whole
+    ///   exchange. The next one fails it with [`TooManyInterims`], and resets
+    ///   the stream with `ENHANCE_YOUR_CALM`: the server is generating
+    ///   excessive load (RFC 9113 §7). So many interim responses aren't
+    ///   malformed, so it isn't `PROTOCOL_ERROR`. Once reset, h2 ignores the
+    ///   stream's later frames, and it drops what it queued when the hop
+    ///   lets the stream go. The hop looks at no more than one past the cap,
+    ///   over all its polls.
+    ///
+    /// h2 itself queues interim responses without a cap until the hop reads
+    /// them, and offers no way to set one. So what the connection reads in
+    /// one batch, before the hop sees one past the cap, is still queued, and
+    /// h2 drops it all at once, under the connection's lock, when the
+    /// stream is reset or let go: a hop that fails or runs out of time
+    /// there, and the connection's other streams, wait for that.
     ///
     /// While this is `Pending`, the wait for the head isn't polled, and the
-    /// hop can't hang there. When h2 has none queued, it keeps the waker in
-    /// the stream's one receive slot, the one the wait for the head uses,
-    /// and wakes it whenever the stream gets a frame, is reset or ends, or
-    /// the connection fails. When the bound stopped the poll, the poll woke
-    /// its own task. An error h2 gives here, for a stream that failed, ends
-    /// the look: the wait for the head gives the same one.
-    fn poll_interim(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), h2::Error>> {
+    /// hop can't hang there: h2 has none queued, keeps the waker in the
+    /// stream's one receive slot, the one the wait for the head uses, and
+    /// wakes it whenever the stream gets a frame, is reset or ends, or the
+    /// connection fails. An error h2 gives here, for a stream that failed,
+    /// ends the look: the wait for the head gives the same one.
+    fn poll_interim(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), BoxError>> {
         let response = &mut self.response;
-        let found = ready!(look_at_interims(cx, |cx| {
+        let found = ready!(look_at_interims(cx, &mut self.interims, |cx| {
             response
                 .poll_informational(cx)
                 .map(|interim| match interim {
@@ -533,22 +551,39 @@ impl Exchange {
                     Some(Err(_)) | None => None,
                 })
         }));
-        match found {
-            Interims::Done => Poll::Ready(Ok(())),
-            Interims::SwitchingProtocols => {
-                if let Some(send) = &mut self.send {
-                    send.send_reset(Reason::PROTOCOL_ERROR);
-                }
-                Poll::Ready(Err(h2::Error::from(Reason::PROTOCOL_ERROR)))
-            }
+        let (reason, error) = match found {
+            Interims::Done => return Poll::Ready(Ok(())),
+            Interims::SwitchingProtocols => (
+                Reason::PROTOCOL_ERROR,
+                BoxError::from(h2::Error::from(Reason::PROTOCOL_ERROR)),
+            ),
+            Interims::TooMany => (Reason::ENHANCE_YOUR_CALM, BoxError::from(TooManyInterims)),
+        };
+        if let Some(send) = &mut self.send {
+            send.send_reset(reason);
         }
+        Poll::Ready(Err(error))
     }
 }
 
-/// The most interim (`1xx`) responses one poll of an exchange looks at: 16,
-/// several times what a real exchange sends, a `100` and a few `103`s, yet
-/// few enough that a server queueing thousands holds no poll for long.
-const INTERIMS_PER_POLL: usize = 16;
+/// The most interim (`1xx`) responses a hop skips, over its whole
+/// exchange: 16, several times what a real exchange sends, a `100` and a few
+/// `103`s, yet few enough to bound what a server sending them without end
+/// costs the hop.
+const MAX_INTERIMS: usize = 16;
+
+/// Why a hop failed at one interim response past [`MAX_INTERIMS`]. It fails
+/// as `protocol`, with a text of its own.
+#[derive(Debug)]
+pub(crate) struct TooManyInterims;
+
+impl fmt::Display for TooManyInterims {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("the server sent too many interim responses")
+    }
+}
+
+impl std::error::Error for TooManyInterims {}
 
 /// What [`look_at_interims`] found.
 #[derive(Debug, PartialEq, Eq)]
@@ -557,31 +592,33 @@ enum Interims {
     Done,
     /// A `101`, which HTTP/2 doesn't have.
     SwitchingProtocols,
+    /// One interim response past [`MAX_INTERIMS`].
+    TooMany,
 }
 
 /// Looks at the interim responses `next` gives, in order: each one's
 /// status, then `None` once the final response is next or the stream can
-/// give none. h2's `poll_informational` is `next` for an exchange. It is
-/// ready at a `101` or a `None`, and `Pending` when `next` is. It looks at
-/// most [`INTERIMS_PER_POLL`] in one poll: once it has skipped that many,
-/// with more perhaps queued, it wakes `cx`'s waker and is `Pending`. So a
-/// server that queues many can't hold the poll, and the hop's timeout and
-/// the other tasks on its thread run before the next poll goes on.
+/// give none. h2's `poll_informational` is `next` for an exchange. It skips
+/// each one other than a `101`, counted in `skipped` across polls, and is
+/// `Pending` when `next` is. It is ready at a `101`, at a `None`, or at an
+/// interim response with [`MAX_INTERIMS`] skipped already, so it never looks
+/// at more than one past the cap. A `101` comes first, so one past the cap
+/// fails as a `101` all the same.
 fn look_at_interims(
     cx: &mut Context<'_>,
+    skipped: &mut usize,
     mut next: impl FnMut(&mut Context<'_>) -> Poll<Option<StatusCode>>,
 ) -> Poll<Interims> {
-    for _ in 0..INTERIMS_PER_POLL {
+    loop {
         match ready!(next(cx)) {
             Some(StatusCode::SWITCHING_PROTOCOLS) => {
                 return Poll::Ready(Interims::SwitchingProtocols);
             }
-            Some(_) => {}
+            Some(_) if *skipped >= MAX_INTERIMS => return Poll::Ready(Interims::TooMany),
+            Some(_) => *skipped += 1,
             None => return Poll::Ready(Interims::Done),
         }
     }
-    cx.waker().wake_by_ref();
-    Poll::Pending
 }
 
 /// The rest of a request body.
@@ -1079,119 +1116,135 @@ mod tests {
         }
     }
 
-    /// A stand-in for h2's queue of interim responses: `statuses`, all
-    /// queued, then the final response. It counts every look.
+    /// Where [`Queued`] has nothing queued yet.
+    const WAIT: Option<StatusCode> = None;
+
+    /// `count` queued `103`s.
+    fn hints(count: usize) -> impl Iterator<Item = Option<StatusCode>> {
+        std::iter::repeat_n(Some(StatusCode::EARLY_HINTS), count)
+    }
+
+    /// A stand-in for h2's queue of interim responses: each of `steps` in
+    /// turn, a status, or `Pending` at a [`WAIT`], then the final response.
+    /// It counts every look.
     struct Queued {
-        statuses: std::collections::VecDeque<StatusCode>,
+        steps: std::collections::VecDeque<Option<StatusCode>>,
         looks: usize,
     }
 
     impl Queued {
-        fn new(statuses: impl IntoIterator<Item = StatusCode>) -> Self {
+        fn new(steps: impl IntoIterator<Item = Option<StatusCode>>) -> Self {
             Self {
-                statuses: statuses.into_iter().collect(),
+                steps: steps.into_iter().collect(),
                 looks: 0,
             }
         }
 
-        /// As the exchange maps `poll_informational`: the next status, or
-        /// `None` with the final response next.
+        /// As the exchange maps `poll_informational`: the next status,
+        /// `Pending`, or `None` with the final response next.
         fn next(&mut self) -> Poll<Option<StatusCode>> {
             self.looks += 1;
-            Poll::Ready(self.statuses.pop_front())
+            match self.steps.pop_front() {
+                Some(Some(status)) => Poll::Ready(Some(status)),
+                Some(None) => Poll::Pending,
+                None => Poll::Ready(None),
+            }
         }
     }
 
-    /// Polls [`look_at_interims`] over `queued` once, with `wakes`.
-    fn look_once(queued: &mut Queued, wakes: &Arc<Wakes>) -> Poll<Interims> {
+    /// Polls [`look_at_interims`] over `queued` once, with `skipped` so far
+    /// and `wakes`.
+    fn look(queued: &mut Queued, skipped: &mut usize, wakes: &Arc<Wakes>) -> Poll<Interims> {
         let waker = Waker::from(wakes.clone());
-        look_at_interims(&mut Context::from_waker(&waker), |_| queued.next())
+        look_at_interims(&mut Context::from_waker(&waker), skipped, |_| queued.next())
     }
 
-    /// Codex's case. A server that queues 1,000 `103`s ahead of its final
-    /// response can't hold one poll: each looks at exactly the bound, then
-    /// wakes its own task, once, and is `Pending`. Each next poll goes on
-    /// where the last stopped, until the final response is next.
+    /// A hop skips up to the cap, 16 interim responses, and then finds the
+    /// final response.
     #[test]
-    fn one_poll_looks_at_no_more_interims_than_its_bound() {
-        let mut queued = Queued::new(vec![StatusCode::EARLY_HINTS; 1_000]);
+    fn a_hop_skips_up_to_the_cap_of_interim_responses() {
         let wakes = Arc::new(Wakes::default());
-        assert_eq!(look_once(&mut queued, &wakes), Poll::Pending);
-        assert_eq!(queued.looks, INTERIMS_PER_POLL);
-        assert_eq!(wakes.count(), 1);
-
-        let mut polls = 1;
-        while look_once(&mut queued, &wakes).is_pending() {
-            polls += 1;
-            assert_eq!(queued.looks, polls * INTERIMS_PER_POLL);
-            assert_eq!(wakes.count(), polls);
-        }
-        // 62 polls of 16 each, then one that skips the last 8 and finds the
-        // final response.
-        assert_eq!(polls, 1_000 / INTERIMS_PER_POLL);
-        assert_eq!(queued.looks, 1_001);
-        assert_eq!(wakes.count(), polls);
-    }
-
-    /// The bound counts looks, not what is left: a poll that has skipped
-    /// exactly the bound stops, even with the final response next, and the
-    /// next poll finds it. A `101` past the bound fails the exchange then.
-    #[test]
-    fn the_poll_after_the_bound_finds_what_comes_next() {
-        let wakes = Arc::new(Wakes::default());
-        let mut queued = Queued::new(vec![StatusCode::EARLY_HINTS; INTERIMS_PER_POLL]);
-        assert_eq!(look_once(&mut queued, &wakes), Poll::Pending);
-        assert_eq!(look_once(&mut queued, &wakes), Poll::Ready(Interims::Done));
-        assert_eq!(queued.looks, INTERIMS_PER_POLL + 1);
-
-        let mut statuses = vec![StatusCode::EARLY_HINTS; INTERIMS_PER_POLL];
-        statuses.extend([StatusCode::SWITCHING_PROTOCOLS, StatusCode::CONTINUE]);
-        let mut queued = Queued::new(statuses);
-        assert_eq!(look_once(&mut queued, &wakes), Poll::Pending);
+        let mut queued = Queued::new(hints(MAX_INTERIMS));
+        let mut skipped = 0;
         assert_eq!(
-            look_once(&mut queued, &wakes),
-            Poll::Ready(Interims::SwitchingProtocols)
+            look(&mut queued, &mut skipped, &wakes),
+            Poll::Ready(Interims::Done)
         );
-        assert_eq!(queued.looks, INTERIMS_PER_POLL + 1);
-        assert_eq!(wakes.count(), 2);
+        assert_eq!(skipped, MAX_INTERIMS);
+        assert_eq!(queued.looks, MAX_INTERIMS + 1);
     }
 
-    /// Under the bound, a poll ends at the first `101` or at the final
-    /// response, and wakes nothing.
+    /// Codex's case. One interim response past the cap fails the hop, at
+    /// the 17th look, however many more are queued: a poll looks at no more
+    /// than one past the cap.
     #[test]
-    fn a_poll_under_the_bound_ends_at_a_101_or_the_final_response() {
+    fn one_interim_response_past_the_cap_fails_the_hop() {
+        let wakes = Arc::new(Wakes::default());
+        let mut queued = Queued::new(hints(1_000));
+        let mut skipped = 0;
+        assert_eq!(
+            look(&mut queued, &mut skipped, &wakes),
+            Poll::Ready(Interims::TooMany)
+        );
+        assert_eq!(skipped, MAX_INTERIMS);
+        assert_eq!(queued.looks, MAX_INTERIMS + 1);
+        assert_eq!(wakes.count(), 0);
+    }
+
+    /// The cap counts over the whole exchange, not one poll: 10 interim
+    /// responses, a wait, then 7 more fail the hop at the 17th, while 10,
+    /// a wait, then 6 more reach the final response. A poll that finds
+    /// nothing queued is `Pending` and wakes nothing: h2 keeps the waker.
+    #[test]
+    fn the_cap_counts_across_polls() {
+        let wakes = Arc::new(Wakes::default());
+        let mut queued = Queued::new(hints(10).chain([WAIT]).chain(hints(7)));
+        let mut skipped = 0;
+        assert_eq!(look(&mut queued, &mut skipped, &wakes), Poll::Pending);
+        assert_eq!(skipped, 10);
+        assert_eq!(
+            look(&mut queued, &mut skipped, &wakes),
+            Poll::Ready(Interims::TooMany)
+        );
+        assert_eq!(skipped, MAX_INTERIMS);
+        assert_eq!(queued.looks, 18);
+
+        let mut queued = Queued::new(hints(10).chain([WAIT]).chain(hints(6)));
+        let mut skipped = 0;
+        assert_eq!(look(&mut queued, &mut skipped, &wakes), Poll::Pending);
+        assert_eq!(
+            look(&mut queued, &mut skipped, &wakes),
+            Poll::Ready(Interims::Done)
+        );
+        assert_eq!(skipped, MAX_INTERIMS);
+        assert_eq!(wakes.count(), 0);
+    }
+
+    /// A `101` fails the hop as a `101`, under the cap and one past it
+    /// alike, and nothing after it is looked at.
+    #[test]
+    fn a_101_fails_the_hop_under_the_cap_or_past_it() {
         let wakes = Arc::new(Wakes::default());
         let mut queued = Queued::new([
-            StatusCode::CONTINUE,
-            StatusCode::EARLY_HINTS,
-            StatusCode::SWITCHING_PROTOCOLS,
-            StatusCode::EARLY_HINTS,
+            Some(StatusCode::CONTINUE),
+            Some(StatusCode::EARLY_HINTS),
+            Some(StatusCode::SWITCHING_PROTOCOLS),
+            Some(StatusCode::EARLY_HINTS),
         ]);
+        let mut skipped = 0;
         assert_eq!(
-            look_once(&mut queued, &wakes),
+            look(&mut queued, &mut skipped, &wakes),
             Poll::Ready(Interims::SwitchingProtocols)
         );
         assert_eq!(queued.looks, 3);
 
-        let mut queued = Queued::new([StatusCode::EARLY_HINTS, StatusCode::EARLY_HINTS]);
-        assert_eq!(look_once(&mut queued, &wakes), Poll::Ready(Interims::Done));
-        assert_eq!(queued.looks, 3);
-        assert_eq!(wakes.count(), 0);
-    }
-
-    /// A poll that finds nothing queued is `Pending` without waking: h2
-    /// keeps the waker and wakes it when a frame comes.
-    #[test]
-    fn a_poll_with_nothing_queued_waits_for_h2() {
-        let wakes = Arc::new(Wakes::default());
-        let waker = Waker::from(wakes.clone());
-        let mut looks = 0;
-        let polled = look_at_interims(&mut Context::from_waker(&waker), |_| {
-            looks += 1;
-            Poll::Pending
-        });
-        assert_eq!(polled, Poll::Pending);
-        assert_eq!(looks, 1);
-        assert_eq!(wakes.count(), 0);
+        let mut queued =
+            Queued::new(hints(MAX_INTERIMS).chain([Some(StatusCode::SWITCHING_PROTOCOLS)]));
+        let mut skipped = 0;
+        assert_eq!(
+            look(&mut queued, &mut skipped, &wakes),
+            Poll::Ready(Interims::SwitchingProtocols)
+        );
+        assert_eq!(queued.looks, MAX_INTERIMS + 1);
     }
 }
