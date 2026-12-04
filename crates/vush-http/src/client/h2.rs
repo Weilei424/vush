@@ -33,18 +33,19 @@
 //!   `END_STREAM`, then resets the stream with `NO_ERROR` (RFC 9113 §8.1):
 //!   h2 keeps that end through the reset, so the body ends cleanly.
 //! - **A `204` or `304`** has no content (RFC 9110 §6.4.1), so a `DATA`
-//!   payload on one fails its body as `protocol` (RFC 9113 §8.1.1). It may
-//!   declare a `content-length` above 0, though, and h2 resets its stream
-//!   when the `END_STREAM` on an empty `DATA` frame leaves that length
-//!   unread, so that reset ends such a body cleanly (see
-//!   [`Streaming::poll_frame`]).
+//!   payload on one fails its body as `protocol` and resets its stream with
+//!   `PROTOCOL_ERROR` (RFC 9113 §8.1.1). It may declare a `content-length`
+//!   above 0, though, and h2 resets its stream when the `END_STREAM` on an
+//!   empty `DATA` frame leaves that length unread, so that reset ends such a
+//!   body cleanly (see [`Streaming::poll_frame`]).
 //!
 //! Each stream's handles drop before its slot, so the slot of a stream that
-//! ended normally never frees while h2 still counts that stream. h2 counts
-//! a stream that ends with a reset, because its hop ended early or the
-//! server answered before the upload was done, until the connection's task
-//! writes the reset, so the request that takes its slot waits for that
-//! write.
+//! ended normally never frees while h2 still counts that stream. The
+//! request's own handle is among them: it is held, after its upload, until
+//! the body ends. h2 counts a stream that ends with a reset, because its hop
+//! ended early, the server answered before the upload was done, or a `204`
+//! or `304` carried content, until the connection's task writes the reset,
+//! so the request that takes its slot waits for that write.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -430,6 +431,9 @@ where
 /// Its fields drop in order, h2's handles before the slot.
 pub(super) struct Exchange {
     response: ResponseFuture,
+    /// The request's stream, which goes on into the body when the head
+    /// arrives (see [`Streaming::send`]).
+    send: Option<SendStream<Bytes>>,
     upload: Option<Upload>,
     slot: Option<Slot>,
 }
@@ -443,14 +447,11 @@ impl Exchange {
         let upload = if body.is_empty() {
             None
         } else {
-            Some(Upload {
-                stream,
-                rest: body,
-                sent,
-            })
+            Some(Upload { rest: body, sent })
         };
         Self {
             response,
+            send: Some(stream),
             upload,
             slot: Some(slot),
         }
@@ -463,20 +464,21 @@ impl Future for Exchange {
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
         if let Some(upload) = &mut this.upload
-            && upload.poll(cx).is_ready()
+            && let Some(send) = &mut this.send
+            && upload.poll(send, cx).is_ready()
         {
             this.upload = None;
         }
         let head = ready!(Pin::new(&mut this.response).poll(cx))?;
-        let slot = this
-            .slot
-            .take()
-            .expect("an exchange is polled until its head");
+        let (Some(send), Some(slot)) = (this.send.take(), this.slot.take()) else {
+            unreachable!("an exchange is polled until its head");
+        };
         let upload = this.upload.take();
         let no_content = NoContent::of(&head);
         Poll::Ready(Ok(head.map(|recv| H2Body {
             stream: Some(Streaming {
                 recv,
+                send,
                 upload,
                 data_done: false,
                 no_content,
@@ -486,32 +488,30 @@ impl Future for Exchange {
     }
 }
 
-/// The rest of a request body, and the stream it goes on.
+/// The rest of a request body.
 struct Upload {
-    stream: SendStream<Bytes>,
     rest: Bytes,
     sent: Arc<AtomicU64>,
 }
 
 impl Upload {
-    /// Hands h2 as much of the body as it has capacity for, in chunks of the
-    /// capacity it assigns. The last chunk ends the stream. It is ready once
-    /// the whole body is handed over, or when the stream can take no more
-    /// because it was reset or closed.
-    fn poll(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+    /// Hands h2 as much of the body as it has capacity for on `stream`, in
+    /// chunks of the capacity it assigns. The last chunk ends the stream. It
+    /// is ready once the whole body is handed over, or when the stream can
+    /// take no more because it was reset or closed.
+    fn poll(&mut self, stream: &mut SendStream<Bytes>, cx: &mut Context<'_>) -> Poll<()> {
         while !self.rest.is_empty() {
-            let capacity = self.stream.capacity();
+            let capacity = stream.capacity();
             if capacity == 0 {
-                self.stream
-                    .reserve_capacity(self.rest.len().min(MAX_SEND_BUFFER));
-                match ready!(self.stream.poll_capacity(cx)) {
+                stream.reserve_capacity(self.rest.len().min(MAX_SEND_BUFFER));
+                match ready!(stream.poll_capacity(cx)) {
                     Some(Ok(_)) => continue,
                     Some(Err(_)) | None => return Poll::Ready(()),
                 }
             }
             let chunk = self.rest.split_to(capacity.min(self.rest.len()));
             let len = chunk.len() as u64;
-            if self.stream.send_data(chunk, self.rest.is_empty()).is_err() {
+            if stream.send_data(chunk, self.rest.is_empty()).is_err() {
                 return Poll::Ready(());
             }
             self.sent.fetch_add(len, Ordering::Relaxed);
@@ -530,6 +530,13 @@ pub(crate) struct H2Body {
 /// before the slot.
 struct Streaming {
     recv: RecvStream,
+    /// The request's stream, held until the body ends, so a response that
+    /// breaks the rules can reset it with `PROTOCOL_ERROR` (see
+    /// [`Streaming::poll_frame`]). Once the request has ended, h2 holds no
+    /// capacity for it. A handle that isn't the stream's last does nothing
+    /// when it drops, so holding this one changes nothing else: the
+    /// stream's last handle still drops with this body.
+    send: SendStream<Bytes>,
     upload: Option<Upload>,
     data_done: bool,
     /// `Some` for a response that has no content.
@@ -599,7 +606,10 @@ impl Streaming {
     ///
     /// - **A payload fails it.** A `DATA` frame that isn't empty is malformed
     ///   on it (RFC 9113 §8.1.1), so it fails the body as `protocol`, and
-    ///   its bytes are never handed on.
+    ///   its bytes are never handed on. The stream is reset with
+    ///   `PROTOCOL_ERROR`, the stream error §8.1.1 asks for: dropping its
+    ///   handles alone would reset it with `CANCEL`. h2 sends no reset for a
+    ///   stream that has already ended both ways.
     /// - **h2's own reset can end it.** RFC 9113 §8.1.1 lets it declare a
     ///   `content-length` above 0. h2 checks that length when `END_STREAM`
     ///   comes on a `DATA` frame, and resets the stream with
@@ -627,6 +637,7 @@ impl Streaming {
         };
         Poll::Ready(match polled {
             Some(Ok(frame)) if frame.data_ref().is_some_and(|data| !data.is_empty()) => {
+                self.send.send_reset(Reason::PROTOCOL_ERROR);
                 Some(Err(h2::Error::from(Reason::PROTOCOL_ERROR)))
             }
             Some(Err(error)) if no_content.declared && is_own_protocol_reset(&error) => None,
@@ -637,7 +648,7 @@ impl Streaming {
     /// The body's next frame as h2 gives it.
     fn poll_h2(&mut self, cx: &mut Context<'_>) -> Poll<Option<Result<Frame<Bytes>, h2::Error>>> {
         if let Some(upload) = &mut self.upload
-            && upload.poll(cx).is_ready()
+            && upload.poll(&mut self.send, cx).is_ready()
         {
             self.upload = None;
         }
