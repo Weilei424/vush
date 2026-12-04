@@ -1729,38 +1729,156 @@ pub fn h2_103_then_200(stream: TcpStream) -> BoxFuture {
     Box::pin(answer_h2(stream, FRAMES))
 }
 
-/// How many `103` responses [`h2_many_103_then_200`] sends.
-const MANY_INTERIMS: usize = 1_000;
+/// A `103` response on stream 1: `HEADERS` with END_HEADERS, `:status:
+/// 103` as a literal without indexing on HPACK name index 8.
+#[rustfmt::skip]
+const H2_103_ON_STREAM_1: &[u8] = &[0, 0, 5, 0x1, 0x4, 0, 0, 0, 1, 0x08, 3, b'1', b'0', b'3'];
 
-/// Answers over HTTP/2 (prior knowledge) [`MANY_INTERIMS`] `103` responses,
-/// then `200` with the body `ok`, written at once, in order on the socket.
-pub fn h2_many_103_then_200(stream: TcpStream) -> BoxFuture {
+/// `200` with the body `ok` on stream `id`: `HEADERS` with END_HEADERS,
+/// `:status: 200` (HPACK index 8), then `DATA` `ok` with END_STREAM.
+fn ok_on(id: u32) -> Vec<u8> {
+    let id = id.to_be_bytes();
+    let mut frames = vec![0, 0, 1, 0x1, 0x4];
+    frames.extend_from_slice(&id);
+    frames.push(0x88);
+    frames.extend_from_slice(&[0, 0, 2, 0x0, 0x1]);
+    frames.extend_from_slice(&id);
+    frames.extend_from_slice(b"ok");
+    frames
+}
+
+/// A `SETTINGS` ACK, for the client's, then `count` `103` responses on
+/// stream 1.
+fn ack_then_103s(count: usize) -> Vec<u8> {
+    let mut frames = SETTINGS_ACK.to_vec();
+    for _ in 0..count {
+        frames.extend_from_slice(H2_103_ON_STREAM_1);
+    }
+    frames
+}
+
+/// Sends `SETTINGS` and reads like [`h2_reset_after_one_frame`] up to the
+/// request's `HEADERS`, then answers with `count` `103` responses and then
+/// `200` with the body `ok`, written at once, in order on the socket, and
+/// holds the connection.
+async fn h2_103s_then_200(stream: TcpStream, count: usize) {
+    if !settings_to_request_headers(&stream).await {
+        return;
+    }
+    let mut frames = ack_then_103s(count);
+    frames.extend_from_slice(&ok_on(1));
+    write_all(&stream, &frames).await;
+    pending::<()>().await;
+}
+
+/// Answers over HTTP/2 (prior knowledge) 16 `103` responses, the most a hop
+/// skips, then `200` with the body `ok`.
+pub fn h2_16_103s_then_200(stream: TcpStream) -> BoxFuture {
+    Box::pin(h2_103s_then_200(stream, 16))
+}
+
+/// Answers over HTTP/2 (prior knowledge) 1,000 `103` responses, then `200`
+/// with the body `ok`.
+pub fn h2_1000_103s_then_200(stream: TcpStream) -> BoxFuture {
+    Box::pin(h2_103s_then_200(stream, 1_000))
+}
+
+/// Answers over HTTP/2 (prior knowledge) a request whose body is longer
+/// than the initial window, 65,535 bytes, in two parts. First 10 `103`
+/// responses and a `WINDOW_UPDATE` of 1,000 bytes on stream 1 and on the
+/// connection, written at once, in order on the socket. Then, once body
+/// bytes past the window arrive, 7 more `103` responses and `200` with the
+/// body `ok`. The hop sends those bytes only in a poll after the update, so
+/// after it has looked at the first 10, and the next 7 reach it in a later
+/// poll.
+pub fn h2_103s_split_by_the_upload(stream: TcpStream) -> BoxFuture {
     #[rustfmt::skip]
-    const INTERIM: &[u8] = &[
-        // HEADERS on stream 1 with END_HEADERS: `:status: 103`, a literal
-        // without indexing on HPACK name index 8
-        0, 0, 5, 0x1, 0x4, 0, 0, 0, 1, 0x08, 3, b'1', b'0', b'3',
-    ];
-    #[rustfmt::skip]
-    const FINAL: &[u8] = &[
-        // HEADERS on stream 1 with END_HEADERS: `:status: 200` (HPACK index 8)
-        0, 0, 1, 0x1, 0x4, 0, 0, 0, 1, 0x88,
-        // DATA on stream 1 with END_STREAM: "ok"
-        0, 0, 2, 0x0, 0x1, 0, 0, 0, 1, b'o', b'k',
+    const WINDOW_UPDATES: &[u8] = &[
+        // WINDOW_UPDATE on stream 1: 1,000 bytes
+        0, 0, 4, 0x8, 0x0, 0, 0, 0, 1, 0, 0, 0x03, 0xe8,
+        // WINDOW_UPDATE on the connection: 1,000 bytes
+        0, 0, 4, 0x8, 0x0, 0, 0, 0, 0, 0, 0, 0x03, 0xe8,
     ];
     Box::pin(async move {
         if !settings_to_request_headers(&stream).await {
             return;
         }
-        // A SETTINGS ACK, for the client's
-        let mut frames = SETTINGS_ACK.to_vec();
-        for _ in 0..MANY_INTERIMS {
-            frames.extend_from_slice(INTERIM);
+        let mut frames = ack_then_103s(10);
+        frames.extend_from_slice(WINDOW_UPDATES);
+        write_all(&stream, &frames).await;
+        let mut uploaded = 0;
+        while uploaded <= 65_535 {
+            let header = read_exact(&stream, 9).await;
+            if header.len() < 9 {
+                return;
+            }
+            let len = u32::from_be_bytes([0, header[0], header[1], header[2]]) as usize;
+            if read_exact(&stream, len).await.len() < len {
+                return;
+            }
+            // DATA (0x0)
+            if header[3] == 0x0 {
+                uploaded += len;
+            }
         }
-        frames.extend_from_slice(FINAL);
+        let mut frames = Vec::new();
+        for _ in 0..7 {
+            frames.extend_from_slice(H2_103_ON_STREAM_1);
+        }
+        frames.extend_from_slice(&ok_on(1));
         write_all(&stream, &frames).await;
         pending::<()>().await;
     })
+}
+
+/// A server for HTTP/2 (prior knowledge) that answers the request on
+/// stream 1 of its first connection with `count` `103` responses and no
+/// final response, written at once, in order on the socket. It then reads
+/// the client's frames: it answers each later request on the connection
+/// `200` with the body `ok`, and reports the error code of the client's
+/// first `RST_STREAM` on stream 1, or `None` if the connection ends first.
+pub async fn spawn_h2_103s_alone(count: usize) -> ResetCode {
+    let listener = bind().await;
+    let addr = listener.local_addr().unwrap();
+    let (code_tx, code) = oneshot::channel();
+    tokio::spawn(async move {
+        let Ok((stream, _)) = listener.accept().await else {
+            return;
+        };
+        let mut code_tx = Some(code_tx);
+        if settings_to_request_headers(&stream).await {
+            write_all(&stream, &ack_then_103s(count)).await;
+            loop {
+                let header = read_exact(&stream, 9).await;
+                if header.len() < 9 {
+                    break;
+                }
+                let len = u32::from_be_bytes([0, header[0], header[1], header[2]]) as usize;
+                let payload = read_exact(&stream, len).await;
+                if payload.len() < len {
+                    break;
+                }
+                let id =
+                    u32::from_be_bytes([header[5], header[6], header[7], header[8]]) & 0x7fff_ffff;
+                match header[3] {
+                    // RST_STREAM (0x3), whose payload is its 4-byte error code
+                    0x3 if id == 1 && len == 4 => {
+                        if let Some(code_tx) = code_tx.take() {
+                            let code = [payload[0], payload[1], payload[2], payload[3]];
+                            let _ = code_tx.send(Some(u32::from_be_bytes(code)));
+                        }
+                    }
+                    // HEADERS (0x1) of a later request
+                    0x1 if id != 1 => write_all(&stream, &ok_on(id)).await,
+                    _ => {}
+                }
+            }
+        }
+        if let Some(code_tx) = code_tx {
+            let _ = code_tx.send(None);
+        }
+    });
+    ResetCode { addr, code }
 }
 
 /// Answers over HTTP/2 (prior knowledge) `101` alone, with `END_STREAM` on
