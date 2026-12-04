@@ -18,11 +18,12 @@ use crate::common::{
     MIB, NO_DIR, RealClock, TIMEOUT, TestCa, after_two_arrivals, bad_content_length, both_framings,
     close_after_head, early_hints_then_ok, echo, executor, failure, garbage_status, get,
     h2_101_alone, h2_101_then_200, h2_103_then_200, h2_data_on_stream_zero,
-    h2_goaway_before_response, http_reply_to_tls, method, pairs, poll_once, redirecting,
-    refused_port, response, send, send_within, settings, short_body_then_close, silent_after_head,
-    slow_reply, spawn_h1, spawn_h1_dropper, spawn_h2_101_on_an_open_stream, spawn_h2_dropper,
-    spawn_h2_mover, spawn_h2_mover_tls, spawn_raw, spawn_tls, spawn_upload_staller,
-    switching_protocols, switching_protocols_bare, trusting, two_content_lengths,
+    h2_goaway_before_response, h2_many_103_then_200, http_reply_to_tls, method, pairs, poll_once,
+    redirecting, refused_port, response, send, send_within, settings, short_body_then_close,
+    silent_after_head, slow_reply, spawn_h1, spawn_h1_dropper, spawn_h2_101_on_an_open_stream,
+    spawn_h2_dropper, spawn_h2_mover, spawn_h2_mover_tls, spawn_raw, spawn_tls,
+    spawn_upload_staller, switching_protocols, switching_protocols_bare, trusting,
+    two_content_lengths,
 };
 
 // ---- Point 1: one hop per call ----
@@ -58,6 +59,24 @@ async fn an_informational_response_is_not_the_hops_response() {
 
     // Over HTTP/2, an interim response other than `101` is skipped too.
     let addr = spawn_raw(h2_103_then_200).await;
+    let hop = send(
+        &executor(HttpVersion::Http2),
+        &get(format!("http://{addr}/")),
+    )
+    .await;
+    let got = response(&hop);
+    assert_eq!(got.status, 200);
+    assert_eq!(got.body, b"ok");
+}
+
+/// Codex's case. Over HTTP/2, a server may queue any number of interim
+/// responses ahead of its final one. One poll of the hop looks at a bounded
+/// number of them and the next goes on, so the hop still skips all 1,000
+/// `103`s of `h2_many_103_then_200`, written at once, and the `200` after
+/// them is its response.
+#[tokio::test(flavor = "multi_thread")]
+async fn many_http2_interim_responses_are_all_skipped() {
+    let addr = spawn_raw(h2_many_103_then_200).await;
     let hop = send(
         &executor(HttpVersion::Http2),
         &get(format!("http://{addr}/")),
