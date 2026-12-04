@@ -1404,6 +1404,24 @@ pub fn h2_204_with_data(stream: TcpStream) -> BoxFuture {
     Box::pin(answer_h2(stream, FRAMES))
 }
 
+/// Answers over HTTP/2 (prior knowledge) `204` with no `content-length`,
+/// then two `DATA` frames, written together: `hello`, then `world`, which
+/// ends the stream.
+pub fn h2_204_with_two_data_frames(stream: TcpStream) -> BoxFuture {
+    #[rustfmt::skip]
+    const FRAMES: &[u8] = &[
+        // SETTINGS with ACK, for the client's
+        0, 0, 0, 0x4, 0x1, 0, 0, 0, 0,
+        // HEADERS on stream 1 with END_HEADERS: `:status: 204` (HPACK index 9)
+        0, 0, 1, 0x1, 0x4, 0, 0, 0, 1, 0x89,
+        // DATA on stream 1, without END_STREAM: "hello"
+        0, 0, 5, 0x0, 0x0, 0, 0, 0, 1, b'h', b'e', b'l', b'l', b'o',
+        // DATA on stream 1 with END_STREAM: "world"
+        0, 0, 5, 0x0, 0x1, 0, 0, 0, 1, b'w', b'o', b'r', b'l', b'd',
+    ];
+    Box::pin(answer_h2(stream, FRAMES))
+}
+
 /// A server that reports the error code of the client's first `RST_STREAM`
 /// on stream 1.
 pub struct ResetCode {
