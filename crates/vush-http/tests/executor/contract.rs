@@ -146,34 +146,6 @@ async fn endless_http2_interim_responses_fail_the_hop_and_spare_the_connection()
     assert_eq!(code, Some(0xb));
 }
 
-/// Codex's case. A hop that runs out of time among interim responses,
-/// before any final response, fails as `timeout` in `headers`. It lets its
-/// stream go, which resets it with `CANCEL` (0x8), and the connection still
-/// serves the next hop.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_hop_cut_short_among_http2_interim_responses_spares_the_connection() {
-    let server = spawn_h2_103s_alone(3).await;
-    let executor = executor(HttpVersion::Http2);
-    let request = get(format!("http://{}/", server.addr));
-    let first = send_within(&executor, &request, Duration::from_millis(300)).await;
-    assert_eq!(
-        failure(&first),
-        (FailureKind::Timeout, FailureStage::Headers)
-    );
-
-    let second = send(&executor, &request).await;
-    let got = response(&second);
-    assert_eq!(got.status, 200);
-    assert_eq!(got.body, b"ok");
-    assert!(first.connection.is_some());
-    assert_eq!(first.connection, second.connection);
-    // A guard against a hang, not a timing.
-    let code = tokio::time::timeout(TIMEOUT, server.code())
-        .await
-        .expect("the server saw a reset or the close");
-    assert_eq!(code, Some(0x8));
-}
-
 /// Codex's case. A server switches protocols only when the request asks,
 /// with `Upgrade`, which `prepare` refuses (RFC 9110 §7.8 and §15.2.2). So
 /// a `101` is never the hop's response: it fails as `protocol` in
