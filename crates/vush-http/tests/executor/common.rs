@@ -1636,6 +1636,39 @@ pub fn h2_101_then_200(stream: TcpStream) -> BoxFuture {
     Box::pin(answer_h2(stream, FRAMES))
 }
 
+/// Answers its first connection over HTTP/2 (prior knowledge) `101`, with
+/// no `END_STREAM`, so the stream stays open, and then reads the client's
+/// frames.
+pub async fn spawn_h2_101_on_an_open_stream() -> ResetCode {
+    #[rustfmt::skip]
+    const FRAMES: &[u8] = &[
+        // SETTINGS with ACK, for the client's
+        0, 0, 0, 0x4, 0x1, 0, 0, 0, 0,
+        // HEADERS on stream 1 with END_HEADERS: `:status: 101`, a literal
+        // without indexing on HPACK name index 8
+        0, 0, 5, 0x1, 0x4, 0, 0, 0, 1, 0x08, 3, b'1', b'0', b'1',
+    ];
+    spawn_reset_code(FRAMES).await
+}
+
+/// Answers over HTTP/2 (prior knowledge) `103`, then `200` with the body
+/// `ok`.
+pub fn h2_103_then_200(stream: TcpStream) -> BoxFuture {
+    #[rustfmt::skip]
+    const FRAMES: &[u8] = &[
+        // SETTINGS with ACK, for the client's
+        0, 0, 0, 0x4, 0x1, 0, 0, 0, 0,
+        // HEADERS on stream 1 with END_HEADERS: `:status: 103`, a literal
+        // without indexing on HPACK name index 8
+        0, 0, 5, 0x1, 0x4, 0, 0, 0, 1, 0x08, 3, b'1', b'0', b'3',
+        // HEADERS on stream 1 with END_HEADERS: `:status: 200` (HPACK index 8)
+        0, 0, 1, 0x1, 0x4, 0, 0, 0, 1, 0x88,
+        // DATA on stream 1 with END_STREAM: "ok"
+        0, 0, 2, 0x0, 0x1, 0, 0, 0, 1, b'o', b'k',
+    ];
+    Box::pin(answer_h2(stream, FRAMES))
+}
+
 /// Answers over HTTP/2 (prior knowledge) `101` alone, with `END_STREAM` on
 /// its `HEADERS` frame.
 pub fn h2_101_alone(stream: TcpStream) -> BoxFuture {
