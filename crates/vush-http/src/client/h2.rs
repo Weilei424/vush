@@ -41,11 +41,11 @@
 //!   header section, with no trailers (RFC 9110 §15.3.5 and §15.4.5). So a
 //!   `DATA` payload or trailers on one fail its body as `protocol` and reset
 //!   its stream with `PROTOCOL_ERROR` (RFC 9113 §8.1.1), if it is still
-//!   open. Every error h2 gives fails it too, as on any other response. So
-//!   one that declares a `content-length` above 0, which RFC 9113 §8.1.1
-//!   allows, must end on its `HEADERS` frame: h2 refuses one that ends on an
-//!   empty `DATA` frame, and it fails as `protocol` (see
-//!   [`Streaming::poll_frame`]).
+//!   open. A payload still counts as received. Every error h2 gives fails it
+//!   too, as on any other response. So one that declares a `content-length`
+//!   above 0, which RFC 9113 §8.1.1 allows, must end on its `HEADERS` frame:
+//!   h2 refuses one that ends on an empty `DATA` frame, and it fails as
+//!   `protocol` (see [`Streaming::poll_frame`]).
 //!
 //! Each stream's handles drop before its slot, so the slot of a stream that
 //! ended normally never frees while h2 still counts that stream. The
@@ -494,6 +494,7 @@ impl Future for Exchange {
                 upload,
                 data_done: false,
                 no_content,
+                refused: false,
                 _slot: slot,
             }),
         })))
@@ -585,6 +586,9 @@ struct Streaming {
     /// Whether the response is a `204` or `304`, which has no content (RFC
     /// 9110 §6.4.1).
     no_content: bool,
+    /// Set once such a response's payload was handed on, to count as
+    /// received: the next poll fails the body.
+    refused: bool,
     _slot: Slot,
 }
 
@@ -611,11 +615,15 @@ impl Streaming {
     /// for a response that has no content:
     ///
     /// - **A payload fails it.** A `DATA` frame that isn't empty is malformed
-    ///   on it (RFC 9113 §8.1.1), so it fails the body as `protocol`, and
-    ///   its bytes are never handed on. The stream is reset with
-    ///   `PROTOCOL_ERROR`, the stream error §8.1.1 asks for: dropping its
-    ///   handles alone would reset it with `CANCEL`. h2 sends no reset for a
-    ///   stream that has already ended both ways.
+    ///   on it (RFC 9113 §8.1.1), so it fails the body as `protocol`. The
+    ///   frame is still handed on, so the hop counts its bytes as received,
+    ///   as it counts every frame that arrives, and the body fails at the
+    ///   next poll. A failed hop has no response, so those bytes reach none.
+    ///   The stream is reset with `PROTOCOL_ERROR` as the frame is handed
+    ///   on, so a reader that stops there, as a timeout or a broken
+    ///   compressed stream makes it, still sends the stream error §8.1.1
+    ///   asks for: dropping its handles alone would reset it with `CANCEL`.
+    ///   h2 sends no reset for a stream that has already ended both ways.
     /// - **Trailers fail it.** It ends at its header section, with no
     ///   trailers (RFC 9110 §15.3.5 and §15.4.5), so trailers fail the body
     ///   as `protocol`, and reset the stream with `PROTOCOL_ERROR` as a
@@ -634,6 +642,9 @@ impl Streaming {
         &mut self,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, h2::Error>>> {
+        if self.refused {
+            return Poll::Ready(Some(Err(h2::Error::from(Reason::PROTOCOL_ERROR))));
+        }
         let polled = ready!(self.poll_h2(cx));
         if !self.no_content {
             return Poll::Ready(polled);
@@ -641,7 +652,8 @@ impl Streaming {
         Poll::Ready(match polled {
             Some(Ok(frame)) if frame.data_ref().is_some_and(|data| !data.is_empty()) => {
                 self.send.send_reset(Reason::PROTOCOL_ERROR);
-                Some(Err(h2::Error::from(Reason::PROTOCOL_ERROR)))
+                self.refused = true;
+                Some(Ok(frame))
             }
             Some(Ok(frame)) if frame.is_trailers() => {
                 self.send.send_reset(Reason::PROTOCOL_ERROR);
