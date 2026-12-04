@@ -17,12 +17,12 @@ use crate::common::{
     BODY_DELAY, CountingListener, CountingServer, DropAt, Dropper, Echo, HEAD_DELAY, LOCALHOST,
     MIB, NO_DIR, RealClock, TIMEOUT, TestCa, after_two_arrivals, bad_content_length, both_framings,
     close_after_head, early_hints_then_ok, echo, executor, failure, garbage_status, get,
-    h2_101_alone, h2_101_then_200, h2_data_on_stream_zero, h2_goaway_before_response,
-    http_reply_to_tls, method, pairs, poll_once, redirecting, refused_port, response, send,
-    send_within, settings, short_body_then_close, silent_after_head, slow_reply, spawn_h1,
-    spawn_h1_dropper, spawn_h2_dropper, spawn_h2_mover, spawn_h2_mover_tls, spawn_raw, spawn_tls,
-    spawn_upload_staller, switching_protocols, switching_protocols_bare, trusting,
-    two_content_lengths,
+    h2_101_alone, h2_101_then_200, h2_103_then_200, h2_data_on_stream_zero,
+    h2_goaway_before_response, http_reply_to_tls, method, pairs, poll_once, redirecting,
+    refused_port, response, send, send_within, settings, short_body_then_close, silent_after_head,
+    slow_reply, spawn_h1, spawn_h1_dropper, spawn_h2_101_on_an_open_stream, spawn_h2_dropper,
+    spawn_h2_mover, spawn_h2_mover_tls, spawn_raw, spawn_tls, spawn_upload_staller,
+    switching_protocols, switching_protocols_bare, trusting, two_content_lengths,
 };
 
 // ---- Point 1: one hop per call ----
@@ -49,6 +49,17 @@ async fn an_informational_response_is_not_the_hops_response() {
     let addr = spawn_raw(early_hints_then_ok).await;
     let hop = send(
         &executor(HttpVersion::Http1),
+        &get(format!("http://{addr}/")),
+    )
+    .await;
+    let got = response(&hop);
+    assert_eq!(got.status, 200);
+    assert_eq!(got.body, b"ok");
+
+    // Over HTTP/2, an interim response other than `101` is skipped too.
+    let addr = spawn_raw(h2_103_then_200).await;
+    let hop = send(
+        &executor(HttpVersion::Http2),
         &get(format!("http://{addr}/")),
     )
     .await;
@@ -109,30 +120,44 @@ async fn an_unasked_switch_of_protocols_fails_in_headers() {
     }
 }
 
-/// Codex's case, over HTTP/2, which has no `101` (RFC 9113 §8.6). h2 skips
-/// one as an interim response, so the hop's response is the final one
-/// after it. A `101` that ends the stream leaves no final response: h2
-/// resets the stream itself, and the hop fails as `protocol` in `headers`.
-/// Either way, a `101` is never the hop's response.
+/// Codex's case, over HTTP/2, which has no `101` (RFC 9113 §8.6). h2 would
+/// skip one as an interim response, so the hop looks at each interim
+/// response first: a `101` fails it as `protocol` in `headers`, whether a
+/// final response follows or the `101` ends the stream. On a stream still
+/// open, the client resets it with `PROTOCOL_ERROR` (0x1). A `101` is never
+/// the hop's response.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_http2_101_is_never_the_hops_response() {
-    let executor = executor(HttpVersion::Http2);
-    let addr = spawn_raw(h2_101_then_200).await;
-    let hop = send(&executor, &get(format!("http://{addr}/"))).await;
-    let got = response(&hop);
-    assert_eq!(got.status, 200);
-    assert!(got.body.is_empty());
+    let switched = Failure {
+        kind: FailureKind::Protocol,
+        stage: FailureStage::Headers,
+        message: "the response broke HTTP rules",
+    };
+    for (name, fixture) in [
+        ("then 200", h2_101_then_200 as fn(_) -> _),
+        ("alone", h2_101_alone),
+    ] {
+        let addr = spawn_raw(fixture).await;
+        let hop = send(
+            &executor(HttpVersion::Http2),
+            &get(format!("http://{addr}/")),
+        )
+        .await;
+        assert_eq!(failed(&hop), &switched, "{name}");
+    }
 
-    let addr = spawn_raw(h2_101_alone).await;
-    let hop = send(&executor, &get(format!("http://{addr}/"))).await;
-    assert_eq!(
-        failed(&hop),
-        &Failure {
-            kind: FailureKind::Protocol,
-            stage: FailureStage::Headers,
-            message: "the response broke HTTP rules",
-        }
-    );
+    let server = spawn_h2_101_on_an_open_stream().await;
+    let executor = executor(HttpVersion::Http2);
+    let hop = send(&executor, &get(format!("http://{}/", server.addr))).await;
+    assert_eq!(failed(&hop), &switched);
+    // With the executor gone, h2 closes the connection, which ends the
+    // server's read if no reset came first.
+    drop(executor);
+    // A guard against a hang, not a timing.
+    let code = tokio::time::timeout(TIMEOUT, server.code())
+        .await
+        .expect("the server saw a reset or the close");
+    assert_eq!(code, Some(0x1));
 }
 
 // ---- Point 2: finite time ----
