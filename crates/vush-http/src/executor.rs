@@ -19,7 +19,7 @@ use vush_core::protocol::{BodySizes, Failure, FailureKind, FailureStage, HopTimi
 
 use crate::capture::Capture;
 use crate::classify::{classify, failure, timeout};
-use crate::client::{BoxError, Handed, Hop};
+use crate::client::{BoxError, Handed, Hop, NoContentRefused};
 pub(crate) use crate::client::{Pool, new_pool};
 use crate::connector::Connector;
 use crate::cookie::{Jar, Target};
@@ -464,7 +464,8 @@ impl Executor {
     /// at most 16 MiB, first, because brotli writes its ring buffer out only
     /// when it fills. Each frame
     /// counts as received when it arrives, so a frame whose decoding a
-    /// timeout cuts short still counts whole.
+    /// timeout cuts short still counts whole. So does the payload of an
+    /// HTTP/2 `204` or `304`, which fails the body before it is decoded.
     async fn read_response<B>(
         &self,
         head: Response<B>,
@@ -512,6 +513,11 @@ impl Executor {
         while let Some(frame) = body.frame().await {
             let frame = frame.map_err(|error| {
                 let error: BoxError = error.into();
+                // An HTTP/2 `204` or `304` payload arrived, so it counts, but
+                // it is never handed on, so never decoded.
+                if let Some(refused) = error.downcast_ref::<NoContentRefused>() {
+                    capture.arrive(refused.bytes);
+                }
                 classify(&*error, FailureStage::Body)
             })?;
             // Trailers are dropped.
