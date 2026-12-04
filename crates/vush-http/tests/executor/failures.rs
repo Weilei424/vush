@@ -14,12 +14,12 @@ use vush_http::Executor;
 use crate::common::{
     CountingListener, HEAD_BUFFER_BYTES, LOCALHOST, MIB, NO_DIR, TIMEOUT, TestCa, close_after_head,
     echo, executor, failure, garbage_status, get, h2_204_of_length_0_with_data, h2_204_with_data,
-    h2_304_of_length_80_then_protocol_reset, h2_304_with_data, h2_no_error_reset_after_one_frame,
-    h2_reset_after_one_frame, head_of_1_mb, head_of_len, head_of_the_buffer, hold, http10_to_close,
-    hundred_and_one_headers, hundred_headers, limited, malformed_chunk, method, pairs, poll_once,
-    refused_port, reply, send, send_within, silent_after_head, spawn_auto,
-    spawn_h2_204_with_open_data, spawn_raw, spawn_tls, stalled_body, trusting,
-    two_mib_promised_then_stall,
+    h2_304_of_length_80_then_data, h2_304_of_length_80_then_protocol_reset, h2_304_with_data,
+    h2_no_error_reset_after_one_frame, h2_reset_after_one_frame, head_of_1_mb, head_of_len,
+    head_of_the_buffer, hold, http10_to_close, hundred_and_one_headers, hundred_headers, limited,
+    malformed_chunk, method, pairs, poll_once, refused_port, reply, send, send_within,
+    silent_after_head, spawn_auto, spawn_h2_204_with_open_data, spawn_raw, spawn_tls, stalled_body,
+    trusting, two_mib_promised_then_stall,
 };
 
 #[tokio::test(flavor = "multi_thread")]
@@ -305,9 +305,8 @@ async fn an_http2_no_error_reset_mid_body_is_connection_closed() {
 /// Codex's case. A `204` or `304` has no content (RFC 9110 §6.4.1), so a
 /// `DATA` payload on one over HTTP/2 makes it malformed (RFC 9113 §8.1.1):
 /// the hop fails as `protocol` in `body`, after its head, and keeps none of
-/// the payload. A `content-length: 0` that the payload breaks is still a
-/// failure: h2 resets the stream itself, and only a declared length above 0
-/// lets that reset end the body.
+/// the payload. A `content-length: 0` that the payload breaks fails the same
+/// way: h2 resets the stream itself, and every error h2 gives fails the hop.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_http2_204_or_304_with_content_is_protocol() {
     for (name, fixture) in [
@@ -355,9 +354,35 @@ async fn an_http2_204_with_content_resets_its_stream_with_protocol_error() {
     assert_eq!(code, Some(0x1));
 }
 
+/// Codex's case. A `304` that declares `content-length: 80` and then sends
+/// five bytes that end its stream breaks that length, and h2 resets the
+/// stream itself before the reader sees them. That reset fails the hop as
+/// `protocol` in `body`, after its head, as every error h2 gives on a `204`
+/// or `304` does. Under `HEAD`, h2 lets the length go but refuses any
+/// payload, and the hop fails the same way.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_http2_304_with_a_length_and_content_is_protocol() {
+    let addr = spawn_raw(h2_304_of_length_80_then_data).await;
+    for name in ["GET", "HEAD"] {
+        let mut request = get(format!("http://{addr}/"));
+        request.method = method(name);
+        let hop = send(&executor(HttpVersion::Http2), &request).await;
+        assert_eq!(
+            hop.outcome,
+            Err(Failure {
+                kind: FailureKind::Protocol,
+                stage: FailureStage::Body,
+                message: "the response broke HTTP rules",
+            }),
+            "{name}"
+        );
+        assert!(hop.timing.to_headers.is_some(), "{name}");
+    }
+}
+
 /// A reset the server sends on a `204` or `304` that declares a length
-/// above 0 still fails the hop: only a reset h2 raised itself ends such a
-/// body cleanly.
+/// above 0 fails the hop as `connection_closed`, as one the server sends on
+/// any other response does.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_http2_304_the_server_resets_is_connection_closed() {
     let addr = spawn_raw(h2_304_of_length_80_then_protocol_reset).await;
