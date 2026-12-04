@@ -414,7 +414,7 @@ This section says what a request becomes on the wire. It holds for every step.
 
 - A URL is parsed the way browsers parse it. The scheme and host are lowercased, a space in the path becomes `%20`, and a non-ASCII host becomes punycode.
 - The scheme must be `http` or `https`, the host can't be empty, and the URL can't hold a user name or password.
-- A whole URL as sent, from its scheme to its query, is at most 65,534 bytes. With `Host` set, the URL is counted with the `Host` value in place of its host and port, on every HTTP version, because HTTP/2 sends the `Host` as the request's authority. A longer one fails as `invalid_request`, and nothing is sent. This length is checked only when a request is sent, not by `vush validate`.
+- A whole URL as sent, from its scheme to its query, is at most 65,534 bytes. With `Host` set, the URL with the `Host` value in place of its host and port must also be at most 65,534 bytes, on every HTTP version, because HTTP/2 sends the `Host` as the request's authority. So a `Host` shorter than the URL's host and port never lets a URL over 65,534 bytes through. A URL over either limit fails as `invalid_request`, and nothing is sent. Both limits hold for a redirect's target too, with the `Host` the next request keeps. They are checked only when a request is sent, not by `vush validate`.
 - A fragment (`#...`) is removed, because it is never sent.
 - A `base_url` can't hold a query or a fragment.
 - A `path` is joined to `base_url` by removing any trailing `/` from the base, any leading `/` from the path, and putting one `/` between them. An empty `path` gives the base itself, and a `path` can carry its own `?query`.
@@ -449,7 +449,7 @@ On a followed redirect, the next request's method and body depend on the status:
 | `301`, `302` | `POST` becomes `GET`, any other method is kept | dropped for `POST`, kept otherwise |
 | `307`, `308` | kept | kept |
 
-When the body is dropped, every header about it is dropped too, in any letter case: each one whose name starts with `Content-`, such as `Content-Type`, `Content-Encoding`, `Content-Language` and `Content-Location`, and `Digest`, `Repr-Digest` and `Last-Modified`. So is `Expect`, because a request without a body can't send `Expect: 100-continue`. The `Location` is resolved against the URL that was sent, and it must follow the URL rules above. Two `Location` headers, one that can't be parsed, or one that fails those rules, its length included, fails the attempt with `invalid_redirect`, and the next request isn't sent. The next request keeps the original headers, except those dropped with the body and those dropped for another origin (see `redirects` in [`http`](#http)).
+When the body is dropped, every header about it is dropped too, in any letter case: each one whose name starts with `Content-`, such as `Content-Type`, `Content-Encoding`, `Content-Language` and `Content-Location`, and `Digest`, `Repr-Digest` and `Last-Modified`. So is `Expect`, because a request without a body can't send `Expect: 100-continue`. The `Location` is resolved against the URL that was sent, and it must follow the URL rules above. Two `Location` headers, one that can't be parsed, or one that fails those rules, both length limits included, fails the attempt with `invalid_redirect`, and the next request isn't sent. The next request keeps the original headers, except those dropped with the body and those dropped for another origin (see `redirects` in [`http`](#http)).
 
 ### Values from variables
 
