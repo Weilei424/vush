@@ -108,8 +108,8 @@ use vush_core::plan::HttpVersion;
 use vush_core::protocol::{ConnectionSetup, Failure, FailureKind, FailureStage};
 
 use self::gate::Take;
-pub(crate) use self::h2::NoContentRefused;
 use self::h2::{Exchange, H2Body, H2Conn, h2_request};
+pub(crate) use self::h2::{NoContentRefused, TooManyInterims};
 use self::origin::{H1Conn, Key, Lent, State, close_h2};
 use crate::body::CountingBody;
 use crate::classify::{classify, timeout};
@@ -392,7 +392,7 @@ impl Pool {
         let exchange = Exchange::new(opened, body, hop.sent.clone(), slot);
         let head = exchange
             .await
-            .map_err(|error| classify(&error, FailureStage::Headers))?;
+            .map_err(|error| classify(&*error, FailureStage::Headers))?;
         Ok(Some(head.map(ResponseBody::H2)))
     }
 
