@@ -1404,8 +1404,8 @@ pub fn h2_204_with_data(stream: TcpStream) -> BoxFuture {
     Box::pin(answer_h2(stream, FRAMES))
 }
 
-/// A server for [`spawn_h2_204_with_open_data`]: it reports the error code
-/// of the client's first `RST_STREAM` on stream 1.
+/// A server that reports the error code of the client's first `RST_STREAM`
+/// on stream 1.
 pub struct ResetCode {
     pub addr: SocketAddr,
     code: oneshot::Receiver<Option<u32>>,
@@ -1419,10 +1419,12 @@ impl ResetCode {
     }
 }
 
-/// Answers its first connection over HTTP/2 (prior knowledge) `204` with no
-/// `content-length`, then a `DATA` frame `hello` that leaves the stream
-/// open, and then reads the client's frames.
-pub async fn spawn_h2_204_with_open_data() -> ResetCode {
+/// Sends `SETTINGS` and reads like [`h2_reset_after_one_frame`] up to the
+/// request's `HEADERS` on its first connection, then writes `frames`, in
+/// order on the socket, and reads the client's frames for its first
+/// `RST_STREAM` on stream 1. It never raises a window, so the client can
+/// send at most 65,535 bytes of a request body.
+async fn spawn_reset_code(frames: &'static [u8]) -> ResetCode {
     let listener = bind().await;
     let addr = listener.local_addr().unwrap();
     let (code_tx, code) = oneshot::channel();
@@ -1434,20 +1436,27 @@ pub async fn spawn_h2_204_with_open_data() -> ResetCode {
             let _ = code_tx.send(None);
             return;
         }
-        #[rustfmt::skip]
-        let frames: &[u8] = &[
-            // SETTINGS with ACK, for the client's
-            0, 0, 0, 0x4, 0x1, 0, 0, 0, 0,
-            // HEADERS on stream 1 with END_HEADERS: `:status: 204` (HPACK index 9)
-            0, 0, 1, 0x1, 0x4, 0, 0, 0, 1, 0x89,
-            // DATA on stream 1, without END_STREAM: "hello"
-            0, 0, 5, 0x0, 0x0, 0, 0, 0, 1, b'h', b'e', b'l', b'l', b'o',
-        ];
         write_all(&stream, frames).await;
         let _ = code_tx.send(first_reset_on_stream_1(&stream).await);
         pending::<()>().await;
     });
     ResetCode { addr, code }
+}
+
+/// Answers its first connection over HTTP/2 (prior knowledge) `204` with no
+/// `content-length`, then a `DATA` frame `hello` that leaves the stream
+/// open, and then reads the client's frames.
+pub async fn spawn_h2_204_with_open_data() -> ResetCode {
+    #[rustfmt::skip]
+    const FRAMES: &[u8] = &[
+        // SETTINGS with ACK, for the client's
+        0, 0, 0, 0x4, 0x1, 0, 0, 0, 0,
+        // HEADERS on stream 1 with END_HEADERS: `:status: 204` (HPACK index 9)
+        0, 0, 1, 0x1, 0x4, 0, 0, 0, 1, 0x89,
+        // DATA on stream 1, without END_STREAM: "hello"
+        0, 0, 5, 0x0, 0x0, 0, 0, 0, 1, b'h', b'e', b'l', b'l', b'o',
+    ];
+    spawn_reset_code(FRAMES).await
 }
 
 /// Reads the client's frames until a `RST_STREAM` on stream 1, and gives its
@@ -1485,6 +1494,46 @@ pub fn h2_304_with_data(stream: TcpStream) -> BoxFuture {
         0, 0, 5, 0x0, 0x1, 0, 0, 0, 1, b'h', b'e', b'l', b'l', b'o',
     ];
     Box::pin(answer_h2(stream, FRAMES))
+}
+
+/// The frames of [`h2_204_then_trailers`].
+#[rustfmt::skip]
+const H2_204_THEN_TRAILERS: &[u8] = &[
+    // SETTINGS with ACK, for the client's
+    0, 0, 0, 0x4, 0x1, 0, 0, 0, 0,
+    // HEADERS on stream 1 with END_HEADERS: `:status: 204` (HPACK index 9)
+    0, 0, 1, 0x1, 0x4, 0, 0, 0, 1, 0x89,
+    // HEADERS on stream 1 with END_HEADERS and END_STREAM, the trailers:
+    // `x-t: 1`, a literal without indexing with a new name
+    0, 0, 7, 0x1, 0x5, 0, 0, 0, 1, 0x00, 3, b'x', b'-', b't', 1, b'1',
+];
+
+/// Answers over HTTP/2 (prior knowledge) `204` with no `content-length`,
+/// then trailers `x-t: 1` that end the stream, with no `DATA` frame.
+pub fn h2_204_then_trailers(stream: TcpStream) -> BoxFuture {
+    Box::pin(answer_h2(stream, H2_204_THEN_TRAILERS))
+}
+
+/// [`h2_204_then_trailers`], with `304`.
+pub fn h2_304_then_trailers(stream: TcpStream) -> BoxFuture {
+    #[rustfmt::skip]
+    const FRAMES: &[u8] = &[
+        // SETTINGS with ACK, for the client's
+        0, 0, 0, 0x4, 0x1, 0, 0, 0, 0,
+        // HEADERS on stream 1 with END_HEADERS: `:status: 304` (HPACK index 11)
+        0, 0, 1, 0x1, 0x4, 0, 0, 0, 1, 0x8b,
+        // HEADERS on stream 1 with END_HEADERS and END_STREAM, the trailers:
+        // `x-t: 1`, a literal without indexing with a new name
+        0, 0, 7, 0x1, 0x5, 0, 0, 0, 1, 0x00, 3, b'x', b'-', b't', 1, b'1',
+    ];
+    Box::pin(answer_h2(stream, FRAMES))
+}
+
+/// Answers its first connection like [`h2_204_then_trailers`], and then
+/// reads the client's frames. It never raises a window, so a request body
+/// over 65,535 bytes is still going out when the trailers end the stream.
+pub async fn spawn_h2_204_then_trailers() -> ResetCode {
+    spawn_reset_code(H2_204_THEN_TRAILERS).await
 }
 
 /// Answers over HTTP/2 (prior knowledge) `204` with `content-length: 0`,
