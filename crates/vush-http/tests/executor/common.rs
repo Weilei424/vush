@@ -1404,6 +1404,75 @@ pub fn h2_204_with_data(stream: TcpStream) -> BoxFuture {
     Box::pin(answer_h2(stream, FRAMES))
 }
 
+/// A server for [`spawn_h2_204_with_open_data`]: it reports the error code
+/// of the client's first `RST_STREAM` on stream 1.
+pub struct ResetCode {
+    pub addr: SocketAddr,
+    code: oneshot::Receiver<Option<u32>>,
+}
+
+impl ResetCode {
+    /// The error code of the client's first `RST_STREAM` on stream 1, or
+    /// `None` if the client closed the connection without one.
+    pub async fn code(self) -> Option<u32> {
+        self.code.await.expect("the server reports once")
+    }
+}
+
+/// Answers its first connection over HTTP/2 (prior knowledge) `204` with no
+/// `content-length`, then a `DATA` frame `hello` that leaves the stream
+/// open, and then reads the client's frames.
+pub async fn spawn_h2_204_with_open_data() -> ResetCode {
+    let listener = bind().await;
+    let addr = listener.local_addr().unwrap();
+    let (code_tx, code) = oneshot::channel();
+    tokio::spawn(async move {
+        let Ok((stream, _)) = listener.accept().await else {
+            return;
+        };
+        if !settings_to_request_headers(&stream).await {
+            let _ = code_tx.send(None);
+            return;
+        }
+        #[rustfmt::skip]
+        let frames: &[u8] = &[
+            // SETTINGS with ACK, for the client's
+            0, 0, 0, 0x4, 0x1, 0, 0, 0, 0,
+            // HEADERS on stream 1 with END_HEADERS: `:status: 204` (HPACK index 9)
+            0, 0, 1, 0x1, 0x4, 0, 0, 0, 1, 0x89,
+            // DATA on stream 1, without END_STREAM: "hello"
+            0, 0, 5, 0x0, 0x0, 0, 0, 0, 1, b'h', b'e', b'l', b'l', b'o',
+        ];
+        write_all(&stream, frames).await;
+        let _ = code_tx.send(first_reset_on_stream_1(&stream).await);
+        pending::<()>().await;
+    });
+    ResetCode { addr, code }
+}
+
+/// Reads the client's frames until a `RST_STREAM` on stream 1, and gives its
+/// error code, or `None` if the connection ends first.
+async fn first_reset_on_stream_1(stream: &TcpStream) -> Option<u32> {
+    loop {
+        let header = read_exact(stream, 9).await;
+        if header.len() < 9 {
+            return None;
+        }
+        let len = u32::from_be_bytes([0, header[0], header[1], header[2]]) as usize;
+        let payload = read_exact(stream, len).await;
+        if payload.len() < len {
+            return None;
+        }
+        let id = u32::from_be_bytes([header[5], header[6], header[7], header[8]]) & 0x7fff_ffff;
+        // RST_STREAM (0x3), whose payload is its 4-byte error code
+        if header[3] == 0x3 && id == 1 && len == 4 {
+            return Some(u32::from_be_bytes([
+                payload[0], payload[1], payload[2], payload[3],
+            ]));
+        }
+    }
+}
+
 /// [`h2_204_with_data`], with `304`.
 pub fn h2_304_with_data(stream: TcpStream) -> BoxFuture {
     #[rustfmt::skip]
