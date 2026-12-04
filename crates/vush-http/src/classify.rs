@@ -5,6 +5,7 @@ use std::io;
 
 use vush_core::protocol::{Failure, FailureKind, FailureStage};
 
+use crate::client::TooManyInterims;
 use crate::connector::{ConnectError, WriteStalled};
 use crate::text;
 
@@ -63,13 +64,15 @@ pub(crate) fn connector_failure(error: ConnectError) -> Failure {
 /// they carry a request, or from a response body.
 ///
 /// The whole chain is searched for each cause in turn: a connector error,
-/// then a stalled write, then an HTTP/2 error, then a hyper error, then
-/// malformed data, then any other I/O error.
+/// then a stalled write, then too many HTTP/2 interim responses, then an
+/// HTTP/2 error, then a hyper error, then malformed data, then any other
+/// I/O error.
 ///
 /// A connector error keeps its own kind, in `prepare` for `invalid_request`
 /// (nothing was sent) and in `connect` otherwise. A failure whose request
 /// never went out (see [`unsent`]) is in `connect`. A stalled HTTP/1.1 write
-/// is `timeout` in `stage`. Every other failure is in `stage`.
+/// is `timeout` in `stage`. Too many interim responses are `protocol` in
+/// `stage`, with a text of their own. Every other failure is in `stage`.
 pub(crate) fn classify(error: &(dyn Error + 'static), stage: FailureStage) -> Failure {
     if let Some(error) = chain(error).find_map(|e| e.downcast_ref::<ConnectError>()) {
         return connector_failure(*error);
@@ -87,6 +90,15 @@ pub(crate) fn classify(error: &(dyn Error + 'static), stage: FailureStage) -> Fa
             kind: FailureKind::Timeout,
             stage,
             message: text::CONNECTION_TOOK_TOO_LONG,
+        };
+    }
+    // An HTTP/2 hop takes a capped number of interim responses (see
+    // `client::h2`).
+    if chain(error).any(|e| e.is::<TooManyInterims>()) {
+        return Failure {
+            kind: FailureKind::Protocol,
+            stage,
+            message: text::TOO_MANY_INTERIMS,
         };
     }
     if let Some(error) = chain(error).find_map(|e| e.downcast_ref::<h2::Error>()) {
@@ -267,6 +279,25 @@ mod tests {
             kind_and_stage(&in_io, FailureStage::Body),
             (FailureKind::Protocol, FailureStage::Body)
         );
+    }
+
+    /// One interim response past an HTTP/2 hop's cap is `protocol` in its
+    /// stage, with a text of its own, wrapped or not.
+    #[test]
+    fn too_many_interim_responses_are_protocol_with_their_own_text() {
+        for error in [
+            &TooManyInterims as &(dyn Error + 'static),
+            &wrapped(TooManyInterims),
+        ] {
+            assert_eq!(
+                classify(error, FailureStage::Headers),
+                Failure {
+                    kind: FailureKind::Protocol,
+                    stage: FailureStage::Headers,
+                    message: "the server sent too many interim responses",
+                }
+            );
+        }
     }
 
     #[test]
