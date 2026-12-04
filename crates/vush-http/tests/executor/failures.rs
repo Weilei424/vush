@@ -308,15 +308,16 @@ async fn an_http2_no_error_reset_mid_body_is_connection_closed() {
 /// `DATA` payload on one over HTTP/2 makes it malformed (RFC 9113 §8.1.1):
 /// the hop fails as `protocol` in `body`, after its head, and keeps none of
 /// the payload. Its five bytes still count as received, as every frame that
-/// arrives does, on a failure too. The body fails at the frame after the
-/// first payload, so a second payload never counts, even when it arrived
-/// with the first. A `content-length: 0` that the payload breaks fails the
-/// same way, but h2 resets the stream itself before the reader sees the
-/// payload, so nothing counts.
+/// arrives does, on a failure too. The body fails at once, at the first
+/// payload, so a second payload never counts, even when it arrived with the
+/// first: `received` is the first frame's length. A `content-length: 0` that
+/// the payload breaks fails the same way, but h2 resets the stream itself
+/// before the reader sees the payload, so nothing counts.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_http2_204_or_304_with_content_is_protocol() {
     for (name, fixture, received) in [
         ("204", h2_204_with_data as fn(_) -> _, 5),
+        // `hello`, the first frame, alone: with `world` too it would be 10.
         ("204 of two frames", h2_204_with_two_data_frames, 5),
         ("304", h2_304_with_data, 5),
         ("204 of length 0", h2_204_of_length_0_with_data, 0),
