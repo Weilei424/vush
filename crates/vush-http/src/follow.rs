@@ -406,6 +406,35 @@ mod tests {
         }
     }
 
+    /// Codex's case. A target is at most 65,534 bytes as written, as well
+    /// as with a kept `Host` in place of its host and port. So a 65,535-byte
+    /// same-origin target is an invalid redirect even when its shorter kept
+    /// `Host` would make it 65,524 bytes.
+    #[test]
+    fn a_shorter_kept_host_never_lets_a_target_too_long_through() {
+        // `api.test:8443`, 13 bytes, is the authority of both the sent URL
+        // and the target, and the `Host` is 2.
+        let origin = "https://api.test:8443/";
+        let location = format!("{origin}{}", "a".repeat(65_535 - origin.len()));
+        assert_eq!(location.len() - 13 + 2, 65_524);
+        let mut request = base("GET");
+        request.url = RequestUrl::Absolute(format!("{origin}a"));
+        request.headers = pairs(&[("Host", "hh")]);
+        request.body = None;
+        // One byte shorter, the target is followed, and keeps the `Host`.
+        let fits = next(&request, &located(307, &location[..65_534]));
+        assert_eq!(url_of(&fits).len(), 65_534);
+        assert_eq!(fits.headers, request.headers);
+        assert_eq!(
+            follow(&request, &located(307, &location)).err(),
+            Some(Failure {
+                kind: FailureKind::InvalidRedirect,
+                stage: FailureStage::Prepare,
+                message: "the redirect's Location can't be parsed",
+            })
+        );
+    }
+
     #[test]
     fn credentials_and_host_drop_on_an_origin_change() {
         let mut request = base("GET");
