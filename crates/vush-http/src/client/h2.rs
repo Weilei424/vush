@@ -42,8 +42,9 @@
 //!   header section, with no trailers (RFC 9110 §15.3.5 and §15.4.5). So a
 //!   `DATA` payload or trailers on one fail its body as `protocol` and reset
 //!   its stream with `PROTOCOL_ERROR` (RFC 9113 §8.1.1), if it is still
-//!   open. A payload still counts as received. Every error h2 gives fails it
-//!   too, as on any other response. So for a request other than `HEAD`, one
+//!   open. A payload fails it at once: it counts as received, but it is
+//!   never handed on, so never decoded. Every error h2 gives fails it too,
+//!   as on any other response. So for a request other than `HEAD`, one
 //!   that declares a `content-length` above 0, which RFC 9113 §8.1.1 allows,
 //!   must end on its `HEADERS` frame: h2 refuses one that ends on an empty
 //!   `DATA` frame, and it fails as `protocol`. h2 ignores that length on a
@@ -58,6 +59,7 @@
 //! or `304` carried content or trailers, until the connection's task writes
 //! the reset, so the request that takes its slot waits for that write.
 
+use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -75,6 +77,7 @@ use hyper_util::rt::TokioIo;
 
 use vush_core::protocol::Failure;
 
+use super::BoxError;
 use super::gate::{Gate, Slot};
 use super::handoff::{Giver, Taker, handoff};
 use crate::connector::{Conn, ConnInfo};
@@ -497,7 +500,6 @@ impl Future for Exchange {
                 upload,
                 data_done: false,
                 no_content,
-                refused: false,
                 _slot: slot,
             }),
         })))
@@ -636,19 +638,52 @@ struct Streaming {
     /// Whether the response is a `204` or `304`, which has no content (RFC
     /// 9110 §6.4.1).
     no_content: bool,
-    /// Set once such a response's payload was handed on, to count as
-    /// received: the next poll fails the body.
-    refused: bool,
     _slot: Slot,
+}
+
+/// Why the body of a `204` or `304` failed at a `DATA` payload, which it
+/// can't have (RFC 9110 §6.4.1). The payload is never handed on, so it is
+/// never decoded, but it arrived: the executor counts its `bytes` as
+/// received before it classifies the failure. Its source is the
+/// `PROTOCOL_ERROR` the stream was reset with, so it is classified as
+/// `protocol`, as an error h2 raises itself is.
+#[derive(Debug)]
+pub(crate) struct NoContentRefused {
+    /// The payload's length.
+    pub(crate) bytes: usize,
+    /// The stream error the stream was reset with.
+    reset: h2::Error,
+}
+
+impl NoContentRefused {
+    fn new(bytes: usize) -> Self {
+        Self {
+            bytes,
+            reset: h2::Error::from(Reason::PROTOCOL_ERROR),
+        }
+    }
+}
+
+impl fmt::Display for NoContentRefused {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a response that has no content sent a payload")
+    }
+}
+
+impl std::error::Error for NoContentRefused {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.reset)
+    }
 }
 
 impl H2Body {
     /// The body's next frame. Data and trailers come as h2 gives them, and
-    /// the stream is let go after the last.
+    /// the stream is let go after the last, or at an error: h2's, or a
+    /// [`NoContentRefused`].
     pub(super) fn poll_frame(
         &mut self,
         cx: &mut Context<'_>,
-    ) -> Poll<Option<Result<Frame<Bytes>, h2::Error>>> {
+    ) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
         let Some(streaming) = &mut self.stream else {
             return Poll::Ready(None);
         };
@@ -664,16 +699,18 @@ impl Streaming {
     /// The body's next frame, from [`Streaming::poll_h2`], with the rules
     /// for a response that has no content:
     ///
-    /// - **A payload fails it.** A `DATA` frame that isn't empty is malformed
-    ///   on it (RFC 9113 §8.1.1), so it fails the body as `protocol`. The
-    ///   frame is still handed on, so the hop counts its bytes as received,
-    ///   as it counts every frame that arrives, and the body fails at the
-    ///   next poll. A failed hop has no response, so those bytes reach none.
-    ///   The stream is reset with `PROTOCOL_ERROR` as the frame is handed
-    ///   on, so a reader that stops there, as a timeout or a broken
-    ///   compressed stream makes it, still sends the stream error §8.1.1
-    ///   asks for: dropping its handles alone would reset it with `CANCEL`.
-    ///   h2 sends no reset for a stream that has already ended both ways.
+    /// - **A payload fails it at once.** A `DATA` frame that isn't empty is
+    ///   malformed on it (RFC 9113 §8.1.1), so it fails the body as
+    ///   `protocol`, with a [`NoContentRefused`] that carries its length.
+    ///   The frame is never handed on, so it is never decoded, and a payload
+    ///   labelled with a coding it breaks can't hide why the body failed.
+    ///   The hop still counts its bytes as received, from the error, as it
+    ///   counts every frame that arrives. A failed hop has no response, so
+    ///   those bytes reach none. The body ends there, so a later frame never
+    ///   counts. The stream is reset with `PROTOCOL_ERROR`, the stream error
+    ///   §8.1.1 asks for: dropping its handles alone would reset it with
+    ///   `CANCEL`. h2 sends no reset for a stream that has already ended
+    ///   both ways.
     /// - **Trailers fail it.** It ends at its header section, with no
     ///   trailers (RFC 9110 §15.3.5 and §15.4.5), so trailers fail the body
     ///   as `protocol`, and reset the stream with `PROTOCOL_ERROR` as a
@@ -690,28 +727,22 @@ impl Streaming {
     ///   and one that ends on an empty `DATA` frame fails as `protocol`. h2
     ///   ignores the length on a response to `HEAD`, so there one may end
     ///   either way, though h2 still refuses any payload on it.
-    fn poll_frame(
-        &mut self,
-        cx: &mut Context<'_>,
-    ) -> Poll<Option<Result<Frame<Bytes>, h2::Error>>> {
-        if self.refused {
-            return Poll::Ready(Some(Err(h2::Error::from(Reason::PROTOCOL_ERROR))));
-        }
+    fn poll_frame(&mut self, cx: &mut Context<'_>) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
         let polled = ready!(self.poll_h2(cx));
         if !self.no_content {
-            return Poll::Ready(polled);
+            return Poll::Ready(polled.map(|frame| frame.map_err(BoxError::from)));
         }
         Poll::Ready(match polled {
             Some(Ok(frame)) if frame.data_ref().is_some_and(|data| !data.is_empty()) => {
                 self.send.send_reset(Reason::PROTOCOL_ERROR);
-                self.refused = true;
-                Some(Ok(frame))
+                let bytes = frame.data_ref().map_or(0, Bytes::len);
+                Some(Err(BoxError::from(NoContentRefused::new(bytes))))
             }
             Some(Ok(frame)) if frame.is_trailers() => {
                 self.send.send_reset(Reason::PROTOCOL_ERROR);
-                Some(Err(h2::Error::from(Reason::PROTOCOL_ERROR)))
+                Some(Err(BoxError::from(h2::Error::from(Reason::PROTOCOL_ERROR))))
             }
-            polled => polled,
+            polled => polled.map(|frame| frame.map_err(BoxError::from)),
         })
     }
 
