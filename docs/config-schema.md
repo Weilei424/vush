@@ -459,6 +459,8 @@ What a variable supplies is checked when the request is sent, with the same rule
 
 `version: http1` always uses HTTP/1.1. `version: http2` needs the server's agreement over TLS: a server that refuses `h2`, or that picks no protocol, fails the request as `tls`. Over plaintext, `http2` speaks HTTP/2 without negotiation. `version: auto` uses HTTP/2 over TLS when the server picks it, and HTTP/1.1 otherwise.
 
+Under HTTP/2, a `204` or `304` response may declare a `Content-Length` above 0, but it must then end with its head. One that ends with an empty `DATA` frame instead fails as `protocol`, because the HTTP/2 library refuses it.
+
 ## `thresholds`
 
 A list of pass/fail checks on the results of a run.
