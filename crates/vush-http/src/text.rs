@@ -40,6 +40,7 @@ pub(crate) const HOP_TIMED_OUT: &str = "the hop ran out of time";
 pub(crate) const CONNECTION_CLOSED: &str = "the connection closed before the response was complete";
 pub(crate) const PROTOCOL_BROKEN: &str = "the response broke HTTP rules";
 pub(crate) const HEAD_TOO_LARGE: &str = "the response head is too large";
+pub(crate) const TOO_MANY_INTERIMS: &str = "the server sent too many interim responses";
 pub(crate) const UNCLASSIFIED: &str = "the request failed for an unclassified reason";
 
 // `protocol` in `body`, from `capture` under `decompress`.
@@ -77,6 +78,7 @@ pub(crate) const ALL: &[&str] = &[
     CONNECTION_CLOSED,
     PROTOCOL_BROKEN,
     HEAD_TOO_LARGE,
+    TOO_MANY_INTERIMS,
     UNCLASSIFIED,
     BODY_CORRUPT,
 ];
@@ -98,6 +100,6 @@ mod tests {
             assert!(seen.insert(*text), "duplicate: {text}");
         }
         // Update the count when a text is added to or removed from `ALL`.
-        assert_eq!(ALL.len(), 31);
+        assert_eq!(ALL.len(), 32);
     }
 }
