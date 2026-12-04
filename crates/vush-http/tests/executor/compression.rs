@@ -22,12 +22,13 @@ use rustls::RootCertStore;
 use tokio::net::TcpStream;
 use vush_core::plan::{HttpSettings, HttpVersion, ResourceLimits};
 use vush_core::protocol::http::WireVersion;
-use vush_core::protocol::{FailureKind, FailureStage};
+use vush_core::protocol::{Failure, FailureKind, FailureStage};
 use vush_http::Executor;
 
 use crate::common::{
-    BoxFuture, MIB, NO_DIR, Reply, TestCa, failure, get, header_values, method, pairs, reply,
-    response, send, send_within, settings, spawn_auto, spawn_gated_h1, spawn_raw, write_all,
+    BoxFuture, MIB, NO_DIR, NOT_GZIP, Reply, TestCa, failure, get, h2_204_gzip_of_16_bytes,
+    h2_304_gzip_of_16_bytes, header_values, method, pairs, reply, response, send, send_within,
+    settings, spawn_auto, spawn_gated_h1, spawn_raw, write_all,
 };
 
 const HELLO: &[u8] = b"hello world";
@@ -236,6 +237,43 @@ async fn a_corrupt_body_is_a_protocol_failure() {
     assert_eq!(failure(&hop), (FailureKind::Protocol, FailureStage::Body));
     let message = hop.outcome.unwrap_err().message;
     assert_eq!(message, "the compressed body is corrupt");
+}
+
+/// Codex's case. A `204` or `304` has no content, so over HTTP/2 a payload
+/// on one fails the hop at once: its bytes count as received, but they are
+/// never decoded. So with `decompress` on, a payload labelled `gzip` that
+/// isn't gzip fails as the broken HTTP it is, not as a corrupt body, just
+/// as it does with `decompress` off.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_http2_204_or_304_payload_is_never_decoded() {
+    for (name, fixture) in [
+        ("204", h2_204_gzip_of_16_bytes as fn(_) -> _),
+        ("304", h2_304_gzip_of_16_bytes),
+    ] {
+        let addr = spawn_raw(fixture).await;
+        for decompress in [false, true] {
+            let hop = send(
+                &decoding(HttpVersion::Http2, decompress, RootCertStore::empty()),
+                &get(format!("http://{addr}/")),
+            )
+            .await;
+            assert_eq!(
+                hop.outcome,
+                Err(Failure {
+                    kind: FailureKind::Protocol,
+                    stage: FailureStage::Body,
+                    message: "the response broke HTTP rules",
+                }),
+                "{name}, decompress {decompress}"
+            );
+            assert!(hop.timing.to_headers.is_some(), "{name}, {decompress}");
+            assert_eq!(
+                hop.sizes.received,
+                NOT_GZIP.len() as u64,
+                "{name}, decompress {decompress}"
+            );
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
