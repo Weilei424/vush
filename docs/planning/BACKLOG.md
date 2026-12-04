@@ -405,6 +405,14 @@
     - An unsolicited `101 Switching Protocols` was taken as the hop's response. Vush never asks for a switch, so a final `101` now fails as `protocol` in `headers` on every version, stores no cookie, and its connection isn't reused. HTTP/2's h2 already skips a `101` as interim.
     - A redirect that turned a `POST` into a bodyless `GET` kept `Content-Encoding`, `Content-Language` and `Content-Location`. Such a redirect now drops every `Content-*` header and `Digest`, `Repr-Digest` and `Last-Modified` (RFC 9110 §15.4), and `307` and `308` keep them.
     - Under HTTP/2, a `Host` longer than the URL's host could make the URI sent longer than the 65,534-byte limit. The URL is now counted with the `Host` value in place of its host and port, on every version, when a request is prepared and when a same-origin redirect keeps the `Host`.
+  - [x] Fixes from Codex's eleventh review of Phase 2 (2026-12-04, on `70e9acf`):
+    - The tenth review's rule that took h2's own `PROTOCOL_ERROR` on a `204` or `304` as an empty body also passed a malformed `304`: five bytes in its final `DATA`, on `GET` and `HEAD`. h2 refuses the valid and the malformed shape the same way, before Vush sees either, and sends `RST_STREAM(PROTOCOL_ERROR)` to the server for both. So the rule is withdrawn, and every error h2 raises on a `204` or `304` body fails as `protocol` in `body`. The schema documents the limit: under HTTP/2, a `204` or `304` that declares a `content-length` above 0 must end on its `HEADERS` frame.
+    - A redirect that drops the body now drops `Expect` too (RFC 9110 §10.1.1). `307` and `308` keep it.
+    - Trailers on an HTTP/2 `204` or `304` now fail as `protocol` in `body` (RFC 9110 §15.3.5, §15.4.5).
+    - h2 skipped an HTTP/2 `101` before a `200`, and the `200` was accepted. The exchange now reads interim responses itself, before the final head, so a `101` fails as `protocol` in `headers` and its stream is reset with `PROTOCOL_ERROR` (RFC 9113 §8.6). `100` and `103` still pass.
+    - Content refused on a `204` or `304` now counts in `sizes.received`, except content h2 refuses itself before Vush sees it.
+    - The schema now states both URL limits: the URL as written, and the URL with `Host` in place of its host and port.
+  - [ ] Deferred: accept an HTTP/2 `204` or `304` that declares a `content-length` above 0 and ends with an empty `DATA` frame. h2 0.4.20 refuses it, so this needs an h2 change or upgrade, which is a dependency change and needs approval.
   - [ ] CI green on all four runners after the user pushes, and Phase 2 marked complete (plan Task 7).
 
 ## Phase 3 Execution Checklist — Scenario interpreter
