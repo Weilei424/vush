@@ -23,6 +23,11 @@
 //!   before it waits at the gate. Each request goes on a fresh clone of the
 //!   connection's sender, so h2's rule of one waiting stream per sender
 //!   never turns one down.
+//! - **The head** is the final response. h2 would skip every interim
+//!   (`1xx`) response unseen, so the hop looks at each one first: a `101`
+//!   fails it as `protocol` and resets its stream with `PROTOCOL_ERROR`,
+//!   since HTTP/2 has no `101` (RFC 9113 §8.6), and any other is skipped
+//!   (see [`Exchange::poll_interim`]).
 //! - **The body** goes in chunks of the capacity h2 assigns, inside the hop:
 //!   alongside the wait for the head, then inside the response body. A hop
 //!   that ends stops its upload.
@@ -472,6 +477,7 @@ impl Future for Exchange {
         {
             this.upload = None;
         }
+        ready!(this.poll_interim(cx))?;
         let head = ready!(Pin::new(&mut this.response).poll(cx))?;
         let (Some(send), Some(slot)) = (this.send.take(), this.slot.take()) else {
             unreachable!("an exchange is polled until its head");
@@ -491,6 +497,37 @@ impl Future for Exchange {
                 _slot: slot,
             }),
         })))
+    }
+}
+
+impl Exchange {
+    /// Looks at each interim (`1xx`) response h2 has queued, in order. h2's
+    /// wait for the head, `ResponseFuture`'s `poll`, skips every one queued
+    /// ahead of the final response without a look, so it is polled only
+    /// once this is ready: when the final response is next, or the stream
+    /// can give none. A `101` fails the exchange as `protocol` and resets
+    /// the stream with `PROTOCOL_ERROR`, since HTTP/2 has no `101` (RFC 9113
+    /// §8.6). Any other interim response is skipped.
+    ///
+    /// Only this poll's `Pending` keeps the head waiting, and it can't hang:
+    /// h2 keeps its waker in the stream's one receive slot, the one the
+    /// wait for the head uses, and wakes it whenever the stream gets a frame,
+    /// is reset or ends, or the connection fails. An error h2 gives here,
+    /// for a stream that failed, ends the loop: the wait for the head gives
+    /// the same one.
+    fn poll_interim(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), h2::Error>> {
+        loop {
+            match ready!(self.response.poll_informational(cx)) {
+                Some(Ok(interim)) if interim.status() == StatusCode::SWITCHING_PROTOCOLS => {
+                    if let Some(send) = &mut self.send {
+                        send.send_reset(Reason::PROTOCOL_ERROR);
+                    }
+                    return Poll::Ready(Err(h2::Error::from(Reason::PROTOCOL_ERROR)));
+                }
+                Some(Ok(_)) => {}
+                Some(Err(_)) | None => return Poll::Ready(Ok(())),
+            }
+        }
     }
 }
 
