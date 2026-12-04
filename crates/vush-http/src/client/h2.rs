@@ -510,12 +510,12 @@ impl Exchange {
     /// the stream with `PROTOCOL_ERROR`, since HTTP/2 has no `101` (RFC 9113
     /// §8.6). Any other interim response is skipped.
     ///
-    /// Only this poll's `Pending` keeps the head waiting, and it can't hang:
-    /// h2 keeps its waker in the stream's one receive slot, the one the
-    /// wait for the head uses, and wakes it whenever the stream gets a frame,
-    /// is reset or ends, or the connection fails. An error h2 gives here,
-    /// for a stream that failed, ends the loop: the wait for the head gives
-    /// the same one.
+    /// While this is `Pending`, the wait for the head isn't polled, and the
+    /// hop can't hang there: h2 keeps the waker in the stream's one receive
+    /// slot, the one the wait for the head uses, and wakes it whenever the
+    /// stream gets a frame, is reset or ends, or the connection fails. An
+    /// error h2 gives here, for a stream that failed, ends the loop: the
+    /// wait for the head gives the same one.
     fn poll_interim(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), h2::Error>> {
         loop {
             match ready!(self.response.poll_informational(cx)) {
