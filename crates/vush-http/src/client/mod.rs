@@ -108,6 +108,7 @@ use vush_core::plan::HttpVersion;
 use vush_core::protocol::{ConnectionSetup, Failure, FailureKind, FailureStage};
 
 use self::gate::Take;
+pub(crate) use self::h2::NoContentRefused;
 use self::h2::{Exchange, H2Body, H2Conn, h2_request};
 use self::origin::{H1Conn, Key, Lent, State, close_h2};
 use crate::body::CountingBody;
@@ -604,9 +605,7 @@ impl Body for ResponseBody {
                 }
                 Poll::Ready(polled.map(|frame| frame.map_err(BoxError::from)))
             }
-            Self::H2(h2) => h2
-                .poll_frame(cx)
-                .map(|polled| polled.map(|frame| frame.map_err(BoxError::from))),
+            Self::H2(h2) => h2.poll_frame(cx),
         }
     }
 
