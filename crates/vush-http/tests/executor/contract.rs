@@ -306,6 +306,34 @@ async fn a_slow_response_still_succeeds_and_times_its_parts() {
     assert!(hop.timing.total >= to_headers);
 }
 
+/// An HTTP/2 hop whose server takes the request and never sends a head
+/// fails as `timeout` in `headers`, and the next hop reuses the connection
+/// and gets its response.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_http2_hop_with_no_head_times_out_in_headers_and_spares_the_connection() {
+    // With no `103`s, the server takes the request on stream 1 and sends
+    // nothing on it, and answers each later request `200` with `ok`.
+    let server = spawn_h2_103s_alone(0).await;
+    let executor = executor(HttpVersion::Http2);
+    let request = get(format!("http://{}/", server.addr));
+    let short = send_within(&executor, &request, Duration::from_millis(300));
+    // A guard against a hang, not a timing.
+    let first = tokio::time::timeout(TIMEOUT, short)
+        .await
+        .expect("the hop ended at its timeout");
+    assert_eq!(
+        failure(&first),
+        (FailureKind::Timeout, FailureStage::Headers)
+    );
+
+    let second = send(&executor, &request).await;
+    let got = response(&second);
+    assert_eq!(got.status, 200);
+    assert_eq!(got.body, b"ok");
+    assert!(first.connection.is_some());
+    assert_eq!(first.connection, second.connection);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_stalled_upload_times_out_in_headers() {
     let mut staller = spawn_upload_staller().await;
