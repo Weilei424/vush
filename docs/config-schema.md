@@ -461,7 +461,7 @@ What a variable supplies is checked when the request is sent, with the same rule
 
 Under HTTP/2, a `204` or `304` response may declare a `Content-Length` above 0. For a request other than `HEAD`, it must then end with its head: one that ends with an empty `DATA` frame instead fails as `protocol`, because the HTTP/2 library refuses it. A `HEAD` request's `204` or `304` may end either way. A `204` or `304` has no content and no trailers, so under HTTP/2 one that sends either fails as `protocol` in the `body` stage.
 
-Vush never asks a server to switch protocols, so a `101 Switching Protocols` answer fails as `protocol` in the `headers` stage: under HTTP/1.1 when it is the response, and under HTTP/2, which has no `101`, even when a final response follows it. Other interim responses, such as `100` and `103`, are skipped, and the response after them is the request's.
+Vush never asks a server to switch protocols, so a `101 Switching Protocols` answer fails as `protocol` in the `headers` stage: under HTTP/1.1 when it is the response, and under HTTP/2, which has no `101`, even when a final response follows it. Other interim responses, such as `100` and `103`, are skipped, and the response after them is the request's. Under HTTP/2, a server may send up to 16 of them before its response, and more fail the request as `protocol` in the `headers` stage.
 
 ## `thresholds`
 
