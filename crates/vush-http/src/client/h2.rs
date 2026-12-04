@@ -28,8 +28,10 @@
 //!   fails it as `protocol` and resets its stream with `PROTOCOL_ERROR`,
 //!   since HTTP/2 has no `101` (RFC 9113 §8.6), and any other is skipped,
 //!   up to [`MAX_INTERIMS`]. One more fails the hop as `protocol`, with its
-//!   own text, and resets its stream with `ENHANCE_YOUR_CALM` (see
-//!   [`Exchange::poll_interim`]).
+//!   own text, and resets its stream with `ENHANCE_YOUR_CALM`. Either reset
+//!   goes out only while the stream is still open: once the request has
+//!   gone and the server has ended the stream, h2 sends none, and the
+//!   connection stays usable (see [`Exchange::poll_interim`]).
 //! - **The body** goes in chunks of the capacity h2 assigns, inside the hop:
 //!   alongside the wait for the head, then inside the response body. A hop
 //!   that ends stops its upload.
@@ -527,6 +529,12 @@ impl Exchange {
     ///   stream's later frames, and it drops what it queued when the hop
     ///   lets the stream go. The hop looks at no more than one past the cap,
     ///   over all its polls.
+    ///
+    /// Either reset goes out only while the stream is still open. The
+    /// server may have ended the stream before the hop looks, with a final
+    /// response right behind the 17th: the hop fails all the same, but once
+    /// the request has gone and the server has ended the stream, h2 sends no
+    /// reset, and the connection stays usable.
     ///
     /// h2 itself queues interim responses without a cap until the hop reads
     /// them, and offers no way to set one. So what the connection reads in
