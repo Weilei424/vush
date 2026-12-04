@@ -17,10 +17,11 @@ use crate::common::{
     BODY_DELAY, CountingListener, CountingServer, DropAt, Dropper, Echo, HEAD_DELAY, LOCALHOST,
     MIB, NO_DIR, RealClock, TIMEOUT, TestCa, after_two_arrivals, bad_content_length, both_framings,
     close_after_head, early_hints_then_ok, echo, executor, failure, garbage_status, get,
-    h2_101_alone, h2_101_then_200, h2_103_then_200, h2_data_on_stream_zero,
-    h2_goaway_before_response, h2_many_103_then_200, http_reply_to_tls, method, pairs, poll_once,
-    redirecting, refused_port, response, send, send_within, settings, short_body_then_close,
-    silent_after_head, slow_reply, spawn_h1, spawn_h1_dropper, spawn_h2_101_on_an_open_stream,
+    h2_16_103s_then_200, h2_101_alone, h2_101_then_200, h2_103_then_200,
+    h2_103s_split_by_the_upload, h2_1000_103s_then_200, h2_data_on_stream_zero,
+    h2_goaway_before_response, http_reply_to_tls, method, pairs, poll_once, redirecting,
+    refused_port, response, send, send_within, settings, short_body_then_close, silent_after_head,
+    slow_reply, spawn_h1, spawn_h1_dropper, spawn_h2_101_on_an_open_stream, spawn_h2_103s_alone,
     spawn_h2_dropper, spawn_h2_mover, spawn_h2_mover_tls, spawn_raw, spawn_tls,
     spawn_upload_staller, switching_protocols, switching_protocols_bare, trusting,
     two_content_lengths,
@@ -69,14 +70,21 @@ async fn an_informational_response_is_not_the_hops_response() {
     assert_eq!(got.body, b"ok");
 }
 
-/// Codex's case. Over HTTP/2, a server may queue any number of interim
-/// responses ahead of its final one. One poll of the hop looks at a bounded
-/// number of them and the next goes on, so the hop still skips all 1,000
-/// `103`s of `h2_many_103_then_200`, written at once, and the `200` after
-/// them is its response.
+/// How a hop fails at one interim response past its cap.
+fn too_many_interims() -> Failure {
+    Failure {
+        kind: FailureKind::Protocol,
+        stage: FailureStage::Headers,
+        message: "the server sent too many interim responses",
+    }
+}
+
+/// Codex's case. Over HTTP/2, a hop skips up to 16 interim responses, and
+/// the `200` after them is its response. One more fails it as `protocol` in
+/// `headers`, with its own text, even with a final response behind it.
 #[tokio::test(flavor = "multi_thread")]
-async fn many_http2_interim_responses_are_all_skipped() {
-    let addr = spawn_raw(h2_many_103_then_200).await;
+async fn an_http2_hop_skips_at_most_16_interim_responses() {
+    let addr = spawn_raw(h2_16_103s_then_200).await;
     let hop = send(
         &executor(HttpVersion::Http2),
         &get(format!("http://{addr}/")),
@@ -85,6 +93,85 @@ async fn many_http2_interim_responses_are_all_skipped() {
     let got = response(&hop);
     assert_eq!(got.status, 200);
     assert_eq!(got.body, b"ok");
+
+    let addr = spawn_raw(h2_1000_103s_then_200).await;
+    let hop = send(
+        &executor(HttpVersion::Http2),
+        &get(format!("http://{addr}/")),
+    )
+    .await;
+    assert_eq!(hop.outcome, Err(too_many_interims()));
+}
+
+/// The cap counts over the hop's whole exchange, not one poll. The server
+/// sends 10 interim responses, and 7 more only once the upload shows the
+/// hop has looked at the first 10, so the 17th reaches it in a later poll
+/// and fails it all the same, though the server then sends a `200`. One
+/// thread runs the hop, h2 and the server, so the 7 can't reach the hop
+/// within the poll that sent the upload's bytes.
+#[tokio::test(flavor = "current_thread")]
+async fn the_http2_interim_cap_counts_across_polls() {
+    let addr = spawn_raw(h2_103s_split_by_the_upload).await;
+    let mut request = get(format!("http://{addr}/"));
+    request.method = method("POST");
+    request.body = Some(HttpBody::Text("x".repeat(66_535)));
+    let hop = send(&executor(HttpVersion::Http2), &request).await;
+    assert_eq!(hop.outcome, Err(too_many_interims()));
+    assert!(hop.sizes.sent > 65_535, "the upload moved");
+}
+
+/// Codex's case. A server that sends interim responses without end, here
+/// 1,000 and no final response, fails the hop at the 17th, long before its
+/// 30 s timeout: a cap that didn't hold would end it as `timeout`. The
+/// client resets the stream with `ENHANCE_YOUR_CALM` (0xb), and the
+/// connection still serves the next hop.
+#[tokio::test(flavor = "multi_thread")]
+async fn endless_http2_interim_responses_fail_the_hop_and_spare_the_connection() {
+    let server = spawn_h2_103s_alone(1_000).await;
+    let executor = executor(HttpVersion::Http2);
+    let request = get(format!("http://{}/", server.addr));
+    let first = send_within(&executor, &request, Duration::from_secs(30)).await;
+    assert_eq!(first.outcome, Err(too_many_interims()));
+
+    let second = send(&executor, &request).await;
+    let got = response(&second);
+    assert_eq!(got.status, 200);
+    assert_eq!(got.body, b"ok");
+    assert!(first.connection.is_some());
+    assert_eq!(first.connection, second.connection);
+    // A guard against a hang, not a timing.
+    let code = tokio::time::timeout(TIMEOUT, server.code())
+        .await
+        .expect("the server saw a reset or the close");
+    assert_eq!(code, Some(0xb));
+}
+
+/// Codex's case. A hop that runs out of time among interim responses,
+/// before any final response, fails as `timeout` in `headers`. It lets its
+/// stream go, which resets it with `CANCEL` (0x8), and the connection still
+/// serves the next hop.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hop_cut_short_among_http2_interim_responses_spares_the_connection() {
+    let server = spawn_h2_103s_alone(3).await;
+    let executor = executor(HttpVersion::Http2);
+    let request = get(format!("http://{}/", server.addr));
+    let first = send_within(&executor, &request, Duration::from_millis(300)).await;
+    assert_eq!(
+        failure(&first),
+        (FailureKind::Timeout, FailureStage::Headers)
+    );
+
+    let second = send(&executor, &request).await;
+    let got = response(&second);
+    assert_eq!(got.status, 200);
+    assert_eq!(got.body, b"ok");
+    assert!(first.connection.is_some());
+    assert_eq!(first.connection, second.connection);
+    // A guard against a hang, not a timing.
+    let code = tokio::time::timeout(TIMEOUT, server.code())
+        .await
+        .expect("the server saw a reset or the close");
+    assert_eq!(code, Some(0x8));
 }
 
 /// Codex's case. A server switches protocols only when the request asks,
