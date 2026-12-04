@@ -1687,6 +1687,40 @@ pub fn h2_103_then_200(stream: TcpStream) -> BoxFuture {
     Box::pin(answer_h2(stream, FRAMES))
 }
 
+/// How many `103` responses [`h2_many_103_then_200`] sends.
+const MANY_INTERIMS: usize = 1_000;
+
+/// Answers over HTTP/2 (prior knowledge) [`MANY_INTERIMS`] `103` responses,
+/// then `200` with the body `ok`, written at once, in order on the socket.
+pub fn h2_many_103_then_200(stream: TcpStream) -> BoxFuture {
+    #[rustfmt::skip]
+    const INTERIM: &[u8] = &[
+        // HEADERS on stream 1 with END_HEADERS: `:status: 103`, a literal
+        // without indexing on HPACK name index 8
+        0, 0, 5, 0x1, 0x4, 0, 0, 0, 1, 0x08, 3, b'1', b'0', b'3',
+    ];
+    #[rustfmt::skip]
+    const FINAL: &[u8] = &[
+        // HEADERS on stream 1 with END_HEADERS: `:status: 200` (HPACK index 8)
+        0, 0, 1, 0x1, 0x4, 0, 0, 0, 1, 0x88,
+        // DATA on stream 1 with END_STREAM: "ok"
+        0, 0, 2, 0x0, 0x1, 0, 0, 0, 1, b'o', b'k',
+    ];
+    Box::pin(async move {
+        if !settings_to_request_headers(&stream).await {
+            return;
+        }
+        // A SETTINGS ACK, for the client's
+        let mut frames = SETTINGS_ACK.to_vec();
+        for _ in 0..MANY_INTERIMS {
+            frames.extend_from_slice(INTERIM);
+        }
+        frames.extend_from_slice(FINAL);
+        write_all(&stream, &frames).await;
+        pending::<()>().await;
+    })
+}
+
 /// Answers over HTTP/2 (prior knowledge) `101` alone, with `END_STREAM` on
 /// its `HEADERS` frame.
 pub fn h2_101_alone(stream: TcpStream) -> BoxFuture {
