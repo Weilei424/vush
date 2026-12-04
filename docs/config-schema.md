@@ -459,7 +459,9 @@ What a variable supplies is checked when the request is sent, with the same rule
 
 `version: http1` always uses HTTP/1.1. `version: http2` needs the server's agreement over TLS: a server that refuses `h2`, or that picks no protocol, fails the request as `tls`. Over plaintext, `http2` speaks HTTP/2 without negotiation. `version: auto` uses HTTP/2 over TLS when the server picks it, and HTTP/1.1 otherwise.
 
-Under HTTP/2, a `204` or `304` response may declare a `Content-Length` above 0, but it must then end with its head. One that ends with an empty `DATA` frame instead fails as `protocol`, because the HTTP/2 library refuses it.
+Under HTTP/2, a `204` or `304` response may declare a `Content-Length` above 0, but it must then end with its head. One that ends with an empty `DATA` frame instead fails as `protocol`, because the HTTP/2 library refuses it. A `204` or `304` has no content and no trailers, so under HTTP/2 one that sends either fails as `protocol` in the `body` stage.
+
+Vush never asks a server to switch protocols, so a `101 Switching Protocols` answer fails as `protocol` in the `headers` stage: under HTTP/1.1 when it is the response, and under HTTP/2, which has no `101`, even when a final response follows it. Other interim responses, such as `100` and `103`, are skipped, and the response after them is the request's.
 
 ## `thresholds`
 
