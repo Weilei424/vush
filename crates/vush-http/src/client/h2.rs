@@ -817,15 +817,20 @@ mod tests {
     use bytes::Bytes;
     use http::header::CONTENT_LENGTH;
     use http::{Request, Response};
-    use http_body_util::Full;
+    use http_body_util::{BodyExt, Full};
     use hyper::service::service_fn;
     use hyper_util::rt::{TokioExecutor, TokioIo};
-    use tokio::net::TcpListener;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio::sync::oneshot;
     use vush_core::plan::HttpVersion;
+    use vush_core::protocol::{FailureKind, FailureStage};
 
     use super::*;
     use crate::client::tests::{hop, pool};
+    use crate::client::{Hop, Pool, ResponseBody};
     use crate::executor::IDLE_TIMEOUT;
+    use crate::stage::StageMarker;
 
     /// The `content-length` h2 is handed for `method` with `body`.
     fn content_length(method: &str, body: &'static [u8]) -> Option<String> {
@@ -1246,5 +1251,269 @@ mod tests {
             Poll::Ready(Interims::SwitchingProtocols)
         );
         assert_eq!(queued.looks, MAX_INTERIMS + 1);
+    }
+
+    /// How many `103`s [`spawn_queued_interims`] sends on stream 1: far past
+    /// [`MAX_INTERIMS`].
+    const QUEUED: usize = 100;
+
+    /// The server's answer to stream 3: a `SETTINGS` ACK, for the client's,
+    /// then `200` on stream 3, without `END_STREAM`, and a `DATA` frame
+    /// `first`.
+    #[rustfmt::skip]
+    const ACTIVE_3: &[u8] = &[
+        // SETTINGS with ACK
+        0, 0, 0, 0x4, 0x1, 0, 0, 0, 0,
+        // HEADERS on stream 3 with END_HEADERS: `:status: 200` (HPACK index 8)
+        0, 0, 1, 0x1, 0x4, 0, 0, 0, 3, 0x88,
+        // DATA on stream 3: "first"
+        0, 0, 5, 0x0, 0x0, 0, 0, 0, 3, b'f', b'i', b'r', b's', b't',
+    ];
+
+    /// A `103` on stream 1: `HEADERS` with END_HEADERS, `:status: 103` as a
+    /// literal without indexing on HPACK name index 8.
+    #[rustfmt::skip]
+    const HINT_ON_1: &[u8] = &[0, 0, 5, 0x1, 0x4, 0, 0, 0, 1, 0x08, 3, b'1', b'0', b'3'];
+
+    /// The barrier: a `DATA` frame `barrier` on stream 3.
+    #[rustfmt::skip]
+    const BARRIER: &[u8] = &[
+        0, 0, 7, 0x0, 0x0, 0, 0, 0, 3, b'b', b'a', b'r', b'r', b'i', b'e', b'r',
+    ];
+
+    /// The rest of stream 3: a `DATA` frame `rest` with END_STREAM.
+    #[rustfmt::skip]
+    const REST: &[u8] = &[0, 0, 4, 0x0, 0x1, 0, 0, 0, 3, b'r', b'e', b's', b't'];
+
+    /// A server of [`spawn_queued_interims`]'s.
+    struct QueuedInterims {
+        addr: SocketAddr,
+        /// Ready once the request on stream 1 arrived.
+        opened: oneshot::Receiver<()>,
+        /// The error code of the client's first `RST_STREAM` on stream 1, or
+        /// `None` if the connection ended first.
+        reset: oneshot::Receiver<Option<u32>>,
+    }
+
+    /// An HTTP/2 server with prior knowledge on 127.0.0.1, spoken frame by
+    /// frame, so its frames go out in order on the socket. Its one
+    /// connection takes two requests: stream 1, which it never answers, and
+    /// stream 3. Once stream 3's `HEADERS` arrive, it writes at once
+    /// [`ACTIVE_3`], so stream 3 is active, then `count` `103`s on stream 1,
+    /// then [`BARRIER`] on stream 3. It then reads the client's frames up to
+    /// its first `RST_STREAM` on stream 1, reports its code, and ends stream
+    /// 3 with [`REST`].
+    async fn spawn_queued_interims(count: usize) -> QueuedInterims {
+        let listener = TcpListener::bind((IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (opened_tx, opened) = oneshot::channel();
+        let (reset_tx, reset) = oneshot::channel();
+        tokio::spawn(async move {
+            let Ok((mut tcp, _)) = listener.accept().await else {
+                return;
+            };
+            let code = queue_interims(&mut tcp, count, opened_tx).await;
+            let _ = reset_tx.send(code);
+            if code.is_some() && tcp.write_all(REST).await.is_ok() {
+                // Holds the connection until the client closes it.
+                let mut buf = [0; 1024];
+                while matches!(tcp.read(&mut buf).await, Ok(n) if n > 0) {}
+            }
+        });
+        QueuedInterims {
+            addr,
+            opened,
+            reset,
+        }
+    }
+
+    /// [`spawn_queued_interims`]'s connection, up to the client's first
+    /// `RST_STREAM` on stream 1, whose error code it gives. It signals
+    /// `opened` once the request on stream 1 arrived.
+    async fn queue_interims(
+        tcp: &mut TcpStream,
+        count: usize,
+        opened: oneshot::Sender<()>,
+    ) -> Option<u32> {
+        let mut preface = [0; 24];
+        tcp.read_exact(&mut preface).await.ok()?;
+        // SETTINGS, empty
+        tcp.write_all(&[0, 0, 0, 0x4, 0, 0, 0, 0, 0]).await.ok()?;
+        headers_on(tcp, 1).await?;
+        let _ = opened.send(());
+        headers_on(tcp, 3).await?;
+        let mut frames = ACTIVE_3.to_vec();
+        for _ in 0..count {
+            frames.extend_from_slice(HINT_ON_1);
+        }
+        frames.extend_from_slice(BARRIER);
+        tcp.write_all(&frames).await.ok()?;
+        loop {
+            let (kind, id, payload) = next_frame(tcp).await?;
+            // RST_STREAM (0x3), whose payload is its 4-byte error code
+            if kind == 0x3 && id == 1 {
+                return Some(u32::from_be_bytes(payload.try_into().ok()?));
+            }
+        }
+    }
+
+    /// Reads the client's frames up to `HEADERS` on stream `id`.
+    async fn headers_on(tcp: &mut TcpStream, id: u32) -> Option<()> {
+        loop {
+            let (kind, on, _) = next_frame(tcp).await?;
+            // HEADERS (0x1)
+            if kind == 0x1 && on == id {
+                return Some(());
+            }
+        }
+    }
+
+    /// The client's next frame: its type, its stream ID and its payload, or
+    /// `None` once the connection ends.
+    async fn next_frame(tcp: &mut TcpStream) -> Option<(u8, u32, Vec<u8>)> {
+        let mut header = [0; 9];
+        tcp.read_exact(&mut header).await.ok()?;
+        let len = u32::from_be_bytes([0, header[0], header[1], header[2]]);
+        let mut payload = vec![0; len as usize];
+        tcp.read_exact(&mut payload).await.ok()?;
+        let id = u32::from_be_bytes([header[5], header[6], header[7], header[8]]) & 0x7fff_ffff;
+        Some((header[3], id, payload))
+    }
+
+    /// A guard against a hang, not a timing.
+    const HANG: Duration = Duration::from_secs(5);
+
+    /// `future`, which must end within [`HANG`], or a panic with `what`.
+    async fn within<F: Future>(what: &str, future: F) -> F::Output {
+        tokio::time::timeout(HANG, future)
+            .await
+            .unwrap_or_else(|_| panic!("{what}"))
+    }
+
+    /// Sends a `GET` to `url` through `pool` and gives its head, or its
+    /// failure. It owns what the hop lends the pool, so a test can hold the
+    /// hop, poll it, or drop it.
+    async fn send_get(pool: Pool, url: String) -> Result<Response<ResponseBody>, Failure> {
+        let marker = Arc::new(StageMarker::new());
+        marker.set(FailureStage::Connect);
+        let sent = Arc::new(AtomicU64::new(0));
+        let mut handed = None;
+        let hop = Hop {
+            marker: &marker,
+            sent: &sent,
+            handed: &mut handed,
+            deadline: None,
+        };
+        let request = Request::get(url).body(Bytes::new()).unwrap();
+        pool.send(request, hop).await
+    }
+
+    /// The next frame of `body`, which must be data.
+    async fn next_data(body: &mut ResponseBody) -> Bytes {
+        within("stream 3's body stalled", body.frame())
+            .await
+            .expect("stream 3's body goes on")
+            .expect("stream 3's body arrives whole")
+            .into_data()
+            .expect("a data frame")
+    }
+
+    /// What a test does with the hop on stream 1 once stream 3's body gave
+    /// the barrier.
+    #[derive(Clone, Copy)]
+    enum Then {
+        /// Polls it once more.
+        Poll,
+        /// Drops it, unpolled.
+        Drop,
+    }
+
+    /// Runs [`spawn_queued_interims`] with [`QUEUED`] `103`s. The hop on
+    /// stream 1 is polled until its request is out, then left alone. The
+    /// hop on stream 3 reads its head and its first chunk, so it is active,
+    /// and then the barrier. h2 reads one connection's frames in order, and
+    /// hands a body a `DATA` frame only once it has read it, so once stream
+    /// 3's body gives the barrier, every `103` before it is queued on stream
+    /// 1, with nothing to look at them. The order comes from the frames on
+    /// the socket, never from a timing.
+    ///
+    /// Then the hop on stream 1 goes as `then` says, and the server must
+    /// read `RST_STREAM` with `code` on stream 1. Only then does it send the
+    /// rest of stream 3, which must end whole. It pins what happens, not how
+    /// long it takes: h2 clears what it queued on stream 1 at once, under
+    /// the connection's lock, when the hop resets the stream or lets it go,
+    /// and that delay is the h2 limit [`Exchange::poll_interim`] records.
+    async fn queued_interims(then: Then, code: u32) {
+        let QueuedInterims {
+            addr,
+            opened,
+            reset,
+        } = spawn_queued_interims(QUEUED).await;
+        let pool = pool(HttpVersion::Http2);
+        let url = format!("http://{addr}/");
+
+        let mut first = Box::pin(send_get(pool.clone(), url.clone()));
+        // Biased: a hop that has ended always wins, so it fails the test
+        // even when the server's signal is ready too.
+        tokio::select! {
+            biased;
+            _ = &mut first => panic!("the hop on stream 1 ended before any answer"),
+            seen = opened => seen.expect("the server read the request on stream 1"),
+        }
+
+        let mut body = within("stream 3 got no head", send_get(pool.clone(), url))
+            .await
+            .unwrap_or_else(|failure| panic!("stream 3 failed: {failure}"))
+            .into_body();
+        assert_eq!(next_data(&mut body).await, "first");
+        assert_eq!(next_data(&mut body).await, "barrier");
+
+        match then {
+            Then::Poll => match first_poll(first.as_mut()).await {
+                Poll::Ready(Err(failure)) => assert_eq!(
+                    failure,
+                    Failure {
+                        kind: FailureKind::Protocol,
+                        stage: FailureStage::Headers,
+                        message: "the server sent too many interim responses",
+                    }
+                ),
+                Poll::Ready(Ok(_)) => panic!("the hop on stream 1 got a response"),
+                Poll::Pending => panic!("the hop on stream 1 still waits after the barrier"),
+            },
+            Then::Drop => drop(first),
+        }
+        let read = within("the server read no reset on stream 1", reset).await;
+        assert_eq!(read, Ok(Some(code)));
+
+        assert_eq!(next_data(&mut body).await, "rest");
+        let end = within("stream 3 never ended", body.frame()).await;
+        assert!(end.is_none(), "stream 3 ended after its rest");
+    }
+
+    /// Codex's case, the control. One more poll of the hop on stream 1,
+    /// once the barrier has come, looks at the `103`s queued there and
+    /// fails it at the 17th, as `protocol` in `headers`, with the cap's own
+    /// text, all in that poll. The server reads `RST_STREAM` with
+    /// `ENHANCE_YOUR_CALM` (0xb) on stream 1. So the `103`s had reached the
+    /// hop's stream by the barrier: with none there, the hop would still
+    /// wait.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn interim_heads_queued_behind_a_barrier_fail_the_next_poll() {
+        queued_interims(Then::Poll, 0xb).await;
+    }
+
+    /// Codex's case. A hop dropped once the barrier has come, with the
+    /// `103`s queued on its stream unseen, as the control shows them,
+    /// resets its stream with `CANCEL` (0x8), the reset h2 sends when a
+    /// stream is let go, not with the `ENHANCE_YOUR_CALM` a look at them
+    /// would send: the hop never read them. Then stream 3, active all
+    /// along, gets the rest of its body and ends whole. It pins no timing:
+    /// how long the drop takes is h2's (see [`queued_interims`]).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_hop_dropped_with_interim_heads_queued_lets_stream_3_go_on() {
+        queued_interims(Then::Drop, 0x8).await;
     }
 }
