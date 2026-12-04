@@ -21,10 +21,10 @@ use crate::common::{
     h2_103s_split_by_the_upload, h2_1000_103s_then_200, h2_data_on_stream_zero,
     h2_goaway_before_response, http_reply_to_tls, method, pairs, poll_once, redirecting,
     refused_port, response, send, send_within, settings, short_body_then_close, silent_after_head,
-    slow_reply, spawn_h1, spawn_h1_dropper, spawn_h2_101_on_an_open_stream, spawn_h2_103s_alone,
-    spawn_h2_dropper, spawn_h2_mover, spawn_h2_mover_tls, spawn_raw, spawn_tls,
-    spawn_upload_staller, switching_protocols, switching_protocols_bare, trusting,
-    two_content_lengths,
+    slow_reply, spawn_h1, spawn_h1_dropper, spawn_h2_17_103s_then_an_ended_200,
+    spawn_h2_101_on_an_open_stream, spawn_h2_103s_alone, spawn_h2_dropper, spawn_h2_mover,
+    spawn_h2_mover_tls, spawn_raw, spawn_tls, spawn_upload_staller, switching_protocols,
+    switching_protocols_bare, trusting, two_content_lengths,
 };
 
 // ---- Point 1: one hop per call ----
@@ -122,9 +122,9 @@ async fn the_http2_interim_cap_counts_across_polls() {
 
 /// Codex's case. A server that sends interim responses without end, here
 /// 1,000 and no final response, fails the hop at the 17th, long before its
-/// 30 s timeout: a cap that didn't hold would end it as `timeout`. The
-/// client resets the stream with `ENHANCE_YOUR_CALM` (0xb), and the
-/// connection still serves the next hop.
+/// 30 s timeout: a cap that didn't hold would end it as `timeout`. No final
+/// response came, so the stream is still open, and the client resets it
+/// with `ENHANCE_YOUR_CALM` (0xb). The connection still serves the next hop.
 #[tokio::test(flavor = "multi_thread")]
 async fn endless_http2_interim_responses_fail_the_hop_and_spare_the_connection() {
     let server = spawn_h2_103s_alone(1_000).await;
@@ -144,6 +144,51 @@ async fn endless_http2_interim_responses_fail_the_hop_and_spare_the_connection()
         .await
         .expect("the server saw a reset or the close");
     assert_eq!(code, Some(0xb));
+}
+
+/// Codex's case. The reset at the 17th interim response goes out only while
+/// the stream is still open. The server sends 17 `103`s, then a `200` that
+/// ends the stream, then a `PING`, and the hop is left unpolled from the
+/// moment its request is out until the client has acknowledged the `PING`:
+/// h2 reads one connection's frames in order, so by then it has read the
+/// `200`, and the stream has ended both ways. The hop then fails at the 17th
+/// all the same, as `protocol` in `headers` with the cap's text, but h2
+/// sends no reset for an ended stream: the server reads no `RST_STREAM` on
+/// stream 1 before the next request's `HEADERS`, and that request reuses
+/// the connection.
+#[tokio::test(flavor = "multi_thread")]
+async fn past_the_http2_interim_cap_an_ended_stream_gets_no_reset() {
+    let mut server = spawn_h2_17_103s_then_an_ended_200().await;
+    let executor = executor(HttpVersion::Http2);
+    let request = get(format!("http://{}/", server.addr));
+    let mut session = executor.new_session();
+    let mut first = Box::pin(executor.send(&mut session, &request, TIMEOUT));
+    // Biased: a hop that has ended always wins, so it fails the test even
+    // when the server's signal is ready too.
+    tokio::select! {
+        biased;
+        _ = &mut first => panic!("the hop ended before any answer"),
+        () = server.opened() => {}
+    }
+    server.answer();
+    // A guard against a hang, not a timing.
+    tokio::time::timeout(TIMEOUT, server.pinged())
+        .await
+        .expect("the client acknowledged the PING");
+    let first = first.await;
+    assert_eq!(first.outcome, Err(too_many_interims()));
+
+    let second = send(&executor, &request).await;
+    let got = response(&second);
+    assert_eq!(got.status, 200);
+    assert_eq!(got.body, b"ok");
+    assert!(first.connection.is_some());
+    assert_eq!(first.connection, second.connection);
+    // A guard against a hang, not a timing.
+    let resets = tokio::time::timeout(TIMEOUT, server.resets())
+        .await
+        .expect("the server read the next request");
+    assert_eq!(resets, Vec::<u32>::new(), "a reset reached stream 1");
 }
 
 /// Codex's case. A server switches protocols only when the request asks,
