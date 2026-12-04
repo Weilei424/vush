@@ -42,10 +42,12 @@
 //!   `DATA` payload or trailers on one fail its body as `protocol` and reset
 //!   its stream with `PROTOCOL_ERROR` (RFC 9113 §8.1.1), if it is still
 //!   open. A payload still counts as received. Every error h2 gives fails it
-//!   too, as on any other response. So one that declares a `content-length`
-//!   above 0, which RFC 9113 §8.1.1 allows, must end on its `HEADERS` frame:
-//!   h2 refuses one that ends on an empty `DATA` frame, and it fails as
-//!   `protocol` (see [`Streaming::poll_frame`]).
+//!   too, as on any other response. So for a request other than `HEAD`, one
+//!   that declares a `content-length` above 0, which RFC 9113 §8.1.1 allows,
+//!   must end on its `HEADERS` frame: h2 refuses one that ends on an empty
+//!   `DATA` frame, and it fails as `protocol`. h2 ignores that length on a
+//!   response to `HEAD`, which may end either way (see
+//!   [`Streaming::poll_frame`]).
 //!
 //! Each stream's handles drop before its slot, so the slot of a stream that
 //! ended normally never frees while h2 still counts that stream. The
@@ -635,9 +637,11 @@ impl Streaming {
     ///   on a `DATA` frame instead, h2 checks that length, and resets the
     ///   stream itself with `PROTOCOL_ERROR` before the reader sees anything:
     ///   for an empty frame, as for a payload that runs past the length or
-    ///   ends short of it, and nothing it gives tells them apart. So such a
-    ///   response must end on its head, and one that ends on an empty `DATA`
-    ///   frame fails as `protocol`.
+    ///   ends short of it, and nothing it gives tells them apart. So for a
+    ///   request other than `HEAD`, such a response must end on its head,
+    ///   and one that ends on an empty `DATA` frame fails as `protocol`. h2
+    ///   ignores the length on a response to `HEAD`, so there one may end
+    ///   either way, though h2 still refuses any payload on it.
     fn poll_frame(
         &mut self,
         cx: &mut Context<'_>,
