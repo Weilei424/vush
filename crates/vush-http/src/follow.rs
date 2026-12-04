@@ -12,12 +12,16 @@ use crate::text;
 const CROSS_ORIGIN_DROPPED: [&str; 4] = ["authorization", "proxy-authorization", "cookie", "host"];
 
 /// Whether `name` is a header about the request's body, dropped with the
-/// body when a redirect drops it (RFC 9110 §15.4, whose list is "including
-/// but not limited to"): every name that starts with `content-`, and
-/// `digest`, `repr-digest` and `last-modified`, in any letter case.
+/// body when a redirect drops it, in any letter case:
+///
+/// - every name that starts with `content-`, and `digest`, `repr-digest`
+///   and `last-modified` (RFC 9110 §15.4, whose list is "including but not
+///   limited to");
+/// - `expect`, since a client must not send `100-continue` on a request
+///   without content (RFC 9110 §10.1.1).
 fn about_the_body(name: &str) -> bool {
     const PREFIX: &str = "content-";
-    const NAMES: [&str; 3] = ["digest", "repr-digest", "last-modified"];
+    const NAMES: [&str; 4] = ["digest", "repr-digest", "last-modified", "expect"];
     name.get(..PREFIX.len())
         .is_some_and(|start| start.eq_ignore_ascii_case(PREFIX))
         || NAMES
@@ -265,6 +269,31 @@ mod tests {
             let got = next(&request, &located(status, "/next"));
             assert!(got.body.is_some(), "{status}");
             assert_eq!(got.headers, headers, "{status}");
+        }
+    }
+
+    /// Codex's case. A client must not send `Expect: 100-continue` on a
+    /// request without content (RFC 9110 §10.1.1), so a redirect that drops
+    /// the body drops `Expect` too, in any letter case, and keeps the rest.
+    /// `307` and `308` keep the body, and `Expect` with it.
+    #[test]
+    fn expect_drops_with_a_dropped_body() {
+        for (status, method) in [(303, "POST"), (301, "POST"), (302, "POST")] {
+            for name in ["Expect", "expect", "EXPECT"] {
+                let mut request = base(method);
+                request.headers = pairs(&[(name, "100-continue"), ("X-Keep", "1")]);
+                let got = next(&request, &located(status, "/next"));
+                assert_eq!(got.method.as_str(), "GET", "{status} {name}");
+                assert_eq!(got.body, None, "{status} {name}");
+                assert_eq!(names(&got), ["X-Keep"], "{status} {name}");
+            }
+        }
+        for status in [307, 308] {
+            let mut request = base("POST");
+            request.headers = pairs(&[("Expect", "100-continue"), ("X-Keep", "1")]);
+            let got = next(&request, &located(status, "/next"));
+            assert!(got.body.is_some(), "{status}");
+            assert_eq!(got.headers, request.headers, "{status}");
         }
     }
 
