@@ -1523,6 +1523,23 @@ pub fn h2_304_of_length_80_then_empty_data(stream: TcpStream) -> BoxFuture {
 }
 
 /// Answers over HTTP/2 (prior knowledge) `304` with `content-length: 80`,
+/// then a `DATA` frame `hello` that ends the stream.
+pub fn h2_304_of_length_80_then_data(stream: TcpStream) -> BoxFuture {
+    #[rustfmt::skip]
+    const FRAMES: &[u8] = &[
+        // SETTINGS with ACK, for the client's
+        0, 0, 0, 0x4, 0x1, 0, 0, 0, 0,
+        // HEADERS on stream 1 with END_HEADERS: `:status: 304` (HPACK index
+        // 11), then `content-length: 80`, a literal without indexing on
+        // HPACK name index 28
+        0, 0, 6, 0x1, 0x4, 0, 0, 0, 1, 0x8b, 0x0f, 0x0d, 2, b'8', b'0',
+        // DATA on stream 1 with END_STREAM: "hello"
+        0, 0, 5, 0x0, 0x1, 0, 0, 0, 1, b'h', b'e', b'l', b'l', b'o',
+    ];
+    Box::pin(answer_h2(stream, FRAMES))
+}
+
+/// Answers over HTTP/2 (prior knowledge) `304` with `content-length: 80`,
 /// with `END_STREAM` on its `HEADERS` frame.
 pub fn h2_304_of_length_80_ended_by_its_head(stream: TcpStream) -> BoxFuture {
     #[rustfmt::skip]
