@@ -481,8 +481,10 @@ impl Executor {
         // (RFC 9110 §7.8 and §15.2.2). It fails before the jar is touched: a
         // hop refused at its head stores nothing. hyper takes a `101` as the
         // end of HTTP/1.1 on its connection, which drops here with the unread
-        // body and never goes back to the pool. h2 skips a `101` as an
-        // interim response, so none reaches here over HTTP/2.
+        // body and never goes back to the pool. Over HTTP/2, which has no
+        // `101`, the exchange fails one itself, as `protocol` in `headers`,
+        // before h2 could skip it as an interim response, so none reaches
+        // here.
         if head.status() == StatusCode::SWITCHING_PROTOCOLS {
             return Err(failure(FailureKind::Protocol, FailureStage::Headers));
         }
