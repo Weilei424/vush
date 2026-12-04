@@ -412,7 +412,11 @@
     - h2 skipped an HTTP/2 `101` before a `200`, and the `200` was accepted. The exchange now reads interim responses itself, before the final head, so a `101` fails as `protocol` in `headers` and its stream is reset with `PROTOCOL_ERROR` (RFC 9113 §8.6). `100` and `103` still pass.
     - Content refused on a `204` or `304` now counts in `sizes.received`, except content h2 refuses itself before Vush sees it.
     - The schema now states both URL limits: the URL as written, and the URL with `Host` in place of its host and port.
-  - [ ] Deferred: accept an HTTP/2 `204` or `304` that declares a `content-length` above 0 and ends with an empty `DATA` frame. h2 0.4.20 refuses it, so this needs an h2 change or upgrade, which is a dependency change and needs approval.
+  - [x] Fixes from Codex's twelfth review of Phase 2 (2026-12-04, on `fa14e89`):
+    - The limit on a `204` or `304` that declares a length applies only to requests other than `HEAD`, because h2 ignores `content-length` for `HEAD`. The docs and the schema now say so, and the test pins both: such a `GET` fails, and the `HEAD` returns `304`.
+    - The HTTP/2 exchange drained every queued interim response in one poll, so a server that queued many `103`s kept the hop's timeout and the thread's other tasks from running. It now looks at most 16 per poll, then wakes itself and yields. Unit tests pin the bound.
+    - With `decompress` on, refused content on an HTTP/2 `204` or `304` was decoded before the hop failed, so "the compressed body is corrupt" hid the real cause. The content is now counted in `sizes.received` but never decoded, and the hop fails at once with "the response broke HTTP rules".
+  - [ ] Deferred: accept an HTTP/2 `204` or `304` to a request other than `HEAD` that declares a `content-length` above 0 and ends with an empty `DATA` frame. h2 0.4.20 refuses it, so this needs an h2 change or upgrade, which is a dependency change and needs approval.
   - [ ] CI green on all four runners after the user pushes, and Phase 2 marked complete (plan Task 7).
 
 ## Phase 3 Execution Checklist — Scenario interpreter
