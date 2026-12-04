@@ -12,13 +12,14 @@ use vush_core::protocol::{Failure, FailureKind, FailureStage, JsonValue};
 use vush_http::Executor;
 
 use crate::common::{
-    CountingListener, HEAD_BUFFER_BYTES, LOCALHOST, MIB, NO_DIR, TestCa, close_after_head, echo,
-    executor, failure, garbage_status, get, h2_204_of_length_0_with_data, h2_204_with_data,
+    CountingListener, HEAD_BUFFER_BYTES, LOCALHOST, MIB, NO_DIR, TIMEOUT, TestCa, close_after_head,
+    echo, executor, failure, garbage_status, get, h2_204_of_length_0_with_data, h2_204_with_data,
     h2_304_of_length_80_then_protocol_reset, h2_304_with_data, h2_no_error_reset_after_one_frame,
     h2_reset_after_one_frame, head_of_1_mb, head_of_len, head_of_the_buffer, hold, http10_to_close,
     hundred_and_one_headers, hundred_headers, limited, malformed_chunk, method, pairs, poll_once,
-    refused_port, reply, send, send_within, silent_after_head, spawn_auto, spawn_raw, spawn_tls,
-    stalled_body, trusting, two_mib_promised_then_stall,
+    refused_port, reply, send, send_within, silent_after_head, spawn_auto,
+    spawn_h2_204_with_open_data, spawn_raw, spawn_tls, stalled_body, trusting,
+    two_mib_promised_then_stall,
 };
 
 #[tokio::test(flavor = "multi_thread")]
@@ -332,6 +333,26 @@ async fn an_http2_204_or_304_with_content_is_protocol() {
         assert!(hop.timing.to_headers.is_some(), "{name}");
         assert_eq!(hop.sizes.received, 0, "{name}");
     }
+}
+
+/// Codex's case. RFC 9113 §8.1.1 makes a malformed response a stream error
+/// of type `PROTOCOL_ERROR`. A `204` whose `DATA` payload leaves its stream
+/// open fails the hop as `protocol` in `body`, and the client resets the
+/// stream with `PROTOCOL_ERROR` (0x1), not `CANCEL` (0x8).
+#[tokio::test(flavor = "multi_thread")]
+async fn an_http2_204_with_content_resets_its_stream_with_protocol_error() {
+    let server = spawn_h2_204_with_open_data().await;
+    let executor = executor(HttpVersion::Http2);
+    let hop = send(&executor, &get(format!("http://{}/", server.addr))).await;
+    assert_eq!(failure(&hop), (FailureKind::Protocol, FailureStage::Body));
+    // With the executor gone, h2 closes the connection, which ends the
+    // server's read if no reset came first.
+    drop(executor);
+    // A guard against a hang, not a timing.
+    let code = tokio::time::timeout(TIMEOUT, server.code())
+        .await
+        .expect("the server saw a reset or the close");
+    assert_eq!(code, Some(0x1));
 }
 
 /// A reset the server sends on a `204` or `304` that declares a length
