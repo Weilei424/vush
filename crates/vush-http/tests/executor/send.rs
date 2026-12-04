@@ -270,15 +270,17 @@ async fn head_and_204_responses_have_empty_bodies() {
     assert!(!got.truncated);
 }
 
-/// Codex's case. RFC 9113 §8.1.1 lets a `304` over HTTP/2 declare a
-/// `content-length` above 0, the length a `200` would have had, and send no
-/// content. With `END_STREAM` on its head, h2 lets that length go, and the
-/// `304` is the hop's response. With `END_STREAM` on an empty `DATA` frame,
-/// h2 resets the stream itself for the length left unread, as it does for a
-/// payload that breaks the length, and nothing it gives tells the two apart.
-/// So that `304` fails as `protocol` in `body`, after its head.
+/// Codex's case, and a known limit of h2. RFC 9113 §8.1.1 lets a `304` over
+/// HTTP/2 declare a `content-length` above 0, the length a `200` would have
+/// had, and send no content. With `END_STREAM` on its head, h2 lets that
+/// length go, and the `304` is the hop's response. With `END_STREAM` on an
+/// empty `DATA` frame, h2 resets the stream itself for the length left
+/// unread, as it does for a payload that breaks the length, and nothing it
+/// gives tells the two apart. So for a `GET`, that `304` fails as `protocol`
+/// in `body`, after its head: the known limit. h2 ignores the length of a
+/// response to `HEAD`, so for a `HEAD` the same `304` is the hop's response.
 #[tokio::test(flavor = "multi_thread")]
-async fn an_http2_304_that_declares_a_length_must_end_on_its_head() {
+async fn known_limit_an_http2_304_with_a_length_must_end_on_its_head_but_for_head() {
     let addr = spawn_raw(h2_304_of_length_80_ended_by_its_head).await;
     let hop = send(
         &executor(HttpVersion::Http2),
@@ -300,6 +302,16 @@ async fn an_http2_304_that_declares_a_length_must_end_on_its_head() {
     .await;
     assert_eq!(failure(&hop), (FailureKind::Protocol, FailureStage::Body));
     assert!(hop.timing.to_headers.is_some());
+
+    let mut request = get(format!("http://{addr}/"));
+    request.method = method("HEAD");
+    let hop = send(&executor(HttpVersion::Http2), &request).await;
+    let got = response(&hop);
+    assert_eq!(got.status, 304);
+    assert_eq!(header_values(got, "content-length"), [b"80"]);
+    assert!(got.body.is_empty());
+    assert!(!got.truncated);
+    assert_eq!(hop.sizes.received, 0);
 }
 
 #[tokio::test(flavor = "multi_thread")]
