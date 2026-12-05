@@ -1,20 +1,20 @@
 //! HTTP protocol executor for Vush.
 //!
 //! [`Executor`] implements `vush_core::protocol::http::HttpExecutor` for
-//! HTTP/1.1, HTTP/2 and TLS. Each `send` makes exactly one request on the
-//! wire, or none when it fails in `prepare`. It never follows a redirect and
-//! never retries, because core's driver owns both loops. This crate owns the
-//! redirect rules (`follow`), connection pooling, per-hop timeouts, response
-//! bounds, and the per-user session, which holds the user's cookie jar. A
-//! body is read to the end with at most `max_response_size` kept, and
-//! `decompress` decodes gzip and br within the same limit. Decoding runs in
-//! steps, with a yield to the runtime after each, so the hop's timeout
-//! covers it and other tasks keep running. A step hands back at most 64 KiB
-//! of output, but a br step can decode up to the stream's window, at most
-//! 16 MiB, first, because brotli writes its ring buffer out only when it
-//! fills. Every failure text is a constant in one module. It must not schedule work or
-//! own global counters: scheduling belongs to `vush-core`, and aggregation
-//! to the metrics layer.
+//! HTTP/1.1, HTTP/2 and TLS. Each `send` hands at most one request to a
+//! connection, and none when it fails in `prepare` or `connect`. It never
+//! follows a redirect and never retries, because core's driver owns both loops.
+//! This crate owns the redirect rules (`follow`), connection pooling, per-hop
+//! timeouts, response bounds, and the per-user session, which holds the user's
+//! cookie jar. A body is read to the end with at most `max_response_size` kept,
+//! and `decompress` decodes gzip and br within the same limit. Decoding runs in
+//! steps, with a yield to the runtime after each, so the hop's timeout covers
+//! it and other tasks keep running. A step hands back at most 64 KiB of output,
+//! but a br step can decode up to the stream's window, at most 16 MiB, first,
+//! because brotli writes its ring buffer out only when it fills. Every failure
+//! text is a constant in one module. It must not schedule work or own global
+//! counters: scheduling belongs to `vush-core`, and aggregation to the metrics
+//! layer.
 //!
 //! # Building executors
 //!
