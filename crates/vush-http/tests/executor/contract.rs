@@ -153,9 +153,10 @@ async fn endless_http2_interim_responses_fail_the_hop_and_spare_the_connection()
 /// h2 reads one connection's frames in order, so by then it has read the
 /// `200`, and the stream has ended both ways. The hop then fails at the 17th
 /// all the same, as `protocol` in `headers` with the cap's text, but h2
-/// sends no reset for an ended stream: the server reads no `RST_STREAM` on
-/// stream 1 before the next request's `HEADERS`, and that request reuses
-/// the connection.
+/// sends no reset for an ended stream: the next request reuses the
+/// connection, and the server reads no `RST_STREAM` on stream 1 at any
+/// point up to the connection's close, which the test brings about by
+/// dropping the executor.
 #[tokio::test(flavor = "multi_thread")]
 async fn past_the_http2_interim_cap_an_ended_stream_gets_no_reset() {
     let mut server = spawn_h2_17_103s_then_an_ended_200().await;
@@ -184,10 +185,15 @@ async fn past_the_http2_interim_cap_an_ended_stream_gets_no_reset() {
     assert_eq!(got.body, b"ok");
     assert!(first.connection.is_some());
     assert_eq!(first.connection, second.connection);
+    // With the session and then the executor gone, h2 closes the
+    // connection, which ends the server's read, so a reset sent at any point
+    // before the close is counted.
+    drop(session);
+    drop(executor);
     // A guard against a hang, not a timing.
     let resets = tokio::time::timeout(TIMEOUT, server.resets())
         .await
-        .expect("the server read the next request");
+        .expect("the connection closed");
     assert_eq!(resets, Vec::<u32>::new(), "a reset reached stream 1");
 }
 
