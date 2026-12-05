@@ -1389,6 +1389,70 @@ async fn answer_h2(stream: TcpStream, frames: &'static [u8]) {
     pending::<()>().await;
 }
 
+/// A server that records how long each request's header block is. See
+/// [`spawn_h2_header_blocks`].
+pub struct HeaderBlocks {
+    pub addr: SocketAddr,
+    lengths: mpsc::UnboundedReceiver<usize>,
+}
+
+impl HeaderBlocks {
+    /// The payload length of the next request `HEADERS` frame, in arrival
+    /// order over every connection.
+    pub async fn next(&mut self) -> usize {
+        self.lengths.recv().await.expect("the server ended")
+    }
+}
+
+/// Speaks just enough HTTP/2 (prior knowledge) to record the payload length
+/// of each request's `HEADERS` frame, on every connection it accepts, and
+/// to answer each stream `:status 200`, which ends it. It sends empty
+/// `SETTINGS` first and acknowledges the client's. h2 sends a request's
+/// header block whole in one `HEADERS` frame, with no padding or priority,
+/// while the block fits a frame, so the length is the block's.
+pub async fn spawn_h2_header_blocks() -> HeaderBlocks {
+    let listener = bind().await;
+    let addr = listener.local_addr().unwrap();
+    let (tx, lengths) = mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        while let Ok((tcp, _)) = listener.accept().await {
+            tokio::spawn(record_header_blocks(tcp, tx.clone()));
+        }
+    });
+    HeaderBlocks { addr, lengths }
+}
+
+/// One connection of [`spawn_h2_header_blocks`]'s.
+async fn record_header_blocks(stream: TcpStream, lengths: mpsc::UnboundedSender<usize>) {
+    if read_exact(&stream, 24).await.len() < 24 {
+        return;
+    }
+    // SETTINGS, empty
+    write_all(&stream, &[0, 0, 0, SETTINGS, 0, 0, 0, 0, 0]).await;
+    loop {
+        let header = read_exact(&stream, 9).await;
+        if header.len() < 9 {
+            return;
+        }
+        let len = u32::from_be_bytes([0, header[0], header[1], header[2]]) as usize;
+        if read_exact(&stream, len).await.len() < len {
+            return;
+        }
+        let id = u32::from_be_bytes([header[5], header[6], header[7], header[8]]) & !(1 << 31);
+        match header[3] {
+            SETTINGS if header[4] & ACK == 0 => write_all(&stream, &SETTINGS_ACK).await,
+            HEADERS => {
+                let _ = lengths.send(len);
+                // HEADERS with END_STREAM and END_HEADERS: `:status: 200`
+                // (HPACK index 8).
+                let [a, b, c, d] = id.to_be_bytes();
+                write_all(&stream, &[0, 0, 1, HEADERS, 0x5, a, b, c, d, 0x88]).await;
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Answers over HTTP/2 (prior knowledge) `204` with no `content-length`,
 /// then a `DATA` frame `hello` that ends the stream.
 pub fn h2_204_with_data(stream: TcpStream) -> BoxFuture {
