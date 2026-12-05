@@ -416,6 +416,13 @@ fn check_request(
         values::repeated_host(name, &mut host_seen, &headers.key(name), errors);
         values::trace_credentials(&request.method, name, &headers.key(name), errors);
         values::header(name, value, &headers.key(name), errors);
+        values::expect_without_body(
+            name,
+            value,
+            request.body.as_ref(),
+            &headers.key(name),
+            errors,
+        );
         check_template(value, &headers.key(name), scope, errors);
     }
     if let Some(body) = &request.body {
@@ -2221,6 +2228,143 @@ mod tests {
                 ),
                 at("teardown[0].request.form", PlanErrorKind::TraceBody),
             ]
+        );
+    }
+
+    /// The bodies with no content: none, an empty `body` and a `form` with
+    /// no fields.
+    fn no_content() -> [Option<Body>; 3] {
+        [None, Some(Body::Text(tpl(""))), Some(Body::Form(vec![]))]
+    }
+
+    #[test]
+    fn the_expect_text_is_fixed() {
+        assert_eq!(
+            PlanErrorKind::ExpectWithoutBody.to_string(),
+            "a request without a body can't expect 100-continue"
+        );
+    }
+
+    /// RFC 9110 §10.1.1: a request without content can't send a
+    /// 100-continue expectation. A literal `Expect` that holds one, in any
+    /// letter case of name and value and in any place in its list, is
+    /// reported at the header, with no body, an empty `body` or an empty
+    /// `form`.
+    #[test]
+    fn a_request_without_content_cant_expect_100_continue() {
+        for name in ["Expect", "expect", "EXPECT"] {
+            for value in [
+                "100-continue",
+                "100-Continue",
+                "foo, 100-continue",
+                " 100-CONTINUE ; a=b",
+            ] {
+                for body in no_content() {
+                    assert_eq!(
+                        errors(&with_method(
+                            "POST",
+                            &[("X-A", "v"), (name, value)],
+                            body.clone()
+                        )),
+                        [at(
+                            &format!("{REQ}.headers.{name}"),
+                            PlanErrorKind::ExpectWithoutBody
+                        )],
+                        "{name}: {value:?}, {body:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// What isn't reported: a body with content, including a `json` string
+    /// that is empty, a `form` field with an empty value and a template
+    /// `body`; another expectation; an `Expect` whose value holds `${...}`;
+    /// and the same value under another name.
+    #[test]
+    fn an_expect_with_content_or_without_100_continue_passes() {
+        let expect = [("Expect", "100-continue")];
+        let mut with_content: Vec<Body> = bodies().into_iter().map(|(_, body)| body).collect();
+        with_content.extend([
+            Body::Json(JsonTemplate::String(tpl(""))),
+            Body::Json(JsonTemplate::Null),
+            Body::Text(tpl(" ")),
+            Body::Text(tpl("${vu.id}")),
+            Body::Form(vec![("a".to_string(), tpl(""))]),
+        ]);
+        for body in with_content {
+            assert!(
+                errors(&with_method("POST", &expect, Some(body.clone()))).is_empty(),
+                "{body:?}"
+            );
+        }
+        for body in no_content() {
+            for value in [
+                "foo",
+                "foo=100-continue",
+                "",
+                "${vu.id}",
+                "100-continue${vu.id}",
+            ] {
+                assert!(
+                    errors(&with_method("POST", &[("Expect", value)], body.clone())).is_empty(),
+                    "{value:?}, {body:?}"
+                );
+            }
+            assert!(errors(&with_method("POST", &[("X-Expect", "100-continue")], body)).is_empty());
+        }
+    }
+
+    /// The `Expect` error is reported where the header stands among the
+    /// request's other problems, after the header's own name and value
+    /// checks.
+    #[test]
+    fn expect_errors_keep_plan_order() {
+        assert_eq!(
+            errors(&with_method(
+                "GET",
+                &[
+                    ("a b", "v"),
+                    ("Expect", "100-continue"),
+                    ("X-C", "a\r\nb"),
+                    ("expect", "foo, 100-continue"),
+                ],
+                None,
+            )),
+            [
+                at(
+                    &format!("{REQ}.headers.a b"),
+                    PlanErrorKind::InvalidHeaderName
+                ),
+                at(
+                    &format!("{REQ}.headers.Expect"),
+                    PlanErrorKind::ExpectWithoutBody
+                ),
+                at(
+                    &format!("{REQ}.headers.X-C"),
+                    PlanErrorKind::ControlCharacterInHeader
+                ),
+                at(
+                    &format!("{REQ}.headers.expect"),
+                    PlanErrorKind::ExpectWithoutBody
+                ),
+            ]
+        );
+    }
+
+    /// Hooks run requests too, so their `Expect` headers are checked alike.
+    #[test]
+    fn expect_in_hooks_is_checked() {
+        let mut r = request("POST", url());
+        r.headers = vec![("Expect".to_string(), tpl("100-continue"))];
+        let mut d = draft(vec![scenario("a")]);
+        d.setup = vec![Step::Request(Box::new(r))];
+        assert_eq!(
+            errors(&d),
+            [at(
+                "setup[0].request.headers.Expect",
+                PlanErrorKind::ExpectWithoutBody
+            )]
         );
     }
 
