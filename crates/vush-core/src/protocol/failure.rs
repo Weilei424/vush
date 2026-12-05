@@ -83,7 +83,10 @@ pub enum FailureStage {
     /// it redirects and the next request, and an attempt whose time runs out
     /// then.
     Prepare,
-    /// Resolving the name, connecting, and the TLS handshake.
+    /// Before the request is handed to a connection: resolving the name,
+    /// connecting and the TLS handshake, waiting for a connection or for an
+    /// HTTP/2 stream, and a deadline that passed just before the hand-over.
+    /// A hop that fails here sent nothing.
     Connect,
     /// Sending the request and waiting for the response head.
     Headers,
