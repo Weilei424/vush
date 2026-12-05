@@ -926,6 +926,7 @@ mod tests {
             .expect("hyper closed the connection")
             .expect("a cancelled request closes the connection cleanly");
         let mut bytes = Vec::new();
+        // A guard against a hang, not a timing.
         tokio::time::timeout(Duration::from_secs(5), server.read_to_end(&mut bytes))
             .await
             .expect("the server saw the connection close")
