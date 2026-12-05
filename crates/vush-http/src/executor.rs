@@ -10,7 +10,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use bytes::Bytes;
 use http::header::{COOKIE, SET_COOKIE};
-use http::{HeaderValue, Request, Response, StatusCode, Version};
+use http::{HeaderValue, Method, Request, Response, StatusCode, Version};
 use http_body_util::BodyExt;
 use rustls::RootCertStore;
 use vush_core::plan::{HttpSettings, HttpVersion, MAX_COOKIES, MAX_RESPONSE_SIZE, ResourceLimits};
@@ -243,8 +243,9 @@ pub(crate) enum Transport {
 ///   `cookies: false` or `max_cookies: 0`. A session reads every
 ///   `Set-Cookie` of a response when its head arrives, on every status, and
 ///   stores those the cookie rules accept. It sends its cookies with each
-///   request they match. `cookies` and `max_cookies` don't change pool
-///   sharing, because sharing a pool never shares cookies.
+///   request they match, except a `TRACE` request, which never gets the
+///   jar's cookies. `cookies` and `max_cookies` don't change pool sharing,
+///   because sharing a pool never shares cookies.
 /// - `timeout` and `redirects` are core's. Core passes the time left to each
 ///   `send`, and follows redirects itself. A hop that ends at or after its
 ///   deadline fails as `timeout`, even when its body was all read or it
@@ -676,13 +677,21 @@ impl Progress {
 /// check, and counting those cookies as used. A failure in any step is in
 /// `prepare`, and changes nothing in the jar but the expired cookies that
 /// picking removes.
+///
+/// A `TRACE` hop skips the jar: it picks no cookie, so it removes no expired
+/// one, and marks none used, as RFC 9110 §9.3.8 says a client must not send
+/// stored cookies in a `TRACE` request. A hop is readied on its own, so a
+/// redirect that keeps `TRACE` adds no cookie either, and one that turns it
+/// into `GET` adds them as usual. Its response's `Set-Cookie` is still
+/// stored.
 fn ready(
     request: &HttpRequest,
-    mut jar: Option<&mut Jar>,
+    jar: Option<&mut Jar>,
     deadline: Option<Instant>,
     decompress: bool,
 ) -> Result<Prepared, Failure> {
     let mut prepared = prepare(request)?;
+    let mut jar = jar.filter(|_| prepared.method != Method::TRACE);
     let picked = jar.as_deref_mut().and_then(|jar| {
         let own: Vec<&[u8]> = prepared
             .headers
