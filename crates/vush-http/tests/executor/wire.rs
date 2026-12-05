@@ -15,7 +15,7 @@ use vush_http::Executor;
 
 use crate::common::{
     LOCALHOST, TestCa, Wire, executor, get, json_a_1, method, send, spawn_auto, spawn_h1,
-    spawn_tls, trusting, wire,
+    spawn_h2_header_blocks, spawn_tls, trusting, wire,
 };
 
 /// The default `User-Agent` header, as the server records it.
@@ -235,6 +235,40 @@ async fn header_values_arrive_without_outer_spaces_and_tabs() {
                 headers.iter().any(|header| header == line),
                 "{version:?}: {line:?} in {headers:?}"
             );
+        }
+    }
+}
+
+/// Ruling R85. Under HTTP/2, a credential's value never enters a
+/// connection's header compression table, which every user of a shared pool
+/// writes through, so no later request can refer to it. Two sessions of one
+/// executor each send one request, one after the other, over the server's
+/// one connection, with the same value of 400 bytes. Had the first
+/// request's value gone into the table, the second's header block would
+/// refer to it in a byte or two. h2 Huffman-codes every string, and a
+/// Huffman code is at least 5 bits, so a block that still holds the value
+/// is at least 250 bytes long. h2 never indexes a header larger than 3/4 of
+/// its 4096-byte table, so the value stays well under that, at a size it
+/// would index. h2 keeps the values of `Authorization` and `Cookie` out of
+/// the table by name, so only `Proxy-Authorization` rests on Vush marking
+/// its value sensitive, which sends it as a never-indexed literal (RFC 7541
+/// §7.1.3).
+#[tokio::test(flavor = "multi_thread")]
+async fn http2_credentials_stay_out_of_a_shared_connections_table() {
+    let value = "0123456789".repeat(40);
+    for name in ["Authorization", "Cookie", "Proxy-Authorization"] {
+        let mut server = spawn_h2_header_blocks().await;
+        let executor = executor(HttpVersion::Http2);
+        let mut request = get(format!("http://{}/", server.addr));
+        request.headers = vec![(name.to_owned(), value.clone())];
+        let first = send(&executor, &request).await;
+        let second = send(&executor, &request).await;
+        assert!(first.connection.is_some(), "{name}");
+        assert_eq!(first.connection, second.connection, "{name}");
+        for (nth, hop) in [first, second].iter().enumerate() {
+            let block = server.next().await;
+            assert_eq!(Ok(200), hop.outcome.as_ref().map(|r| r.status), "{name}");
+            assert!(block >= 250, "{name}: block {nth} is {block} bytes");
         }
     }
 }
