@@ -1943,7 +1943,8 @@ pub async fn spawn_h2_silent_on_stream_3() -> SilentOnStream3 {
 }
 
 /// A server for HTTP/2 (prior knowledge) that ends a stream right behind 17
-/// `103` responses. See [`spawn_h2_17_103s_then_an_ended_200`].
+/// `103` responses, and reports the client's resets of it once the
+/// connection has ended. See [`spawn_h2_17_103s_then_an_ended_200`].
 pub struct EndedPastTheCap {
     pub addr: SocketAddr,
     opened: oneshot::Receiver<()>,
@@ -1970,10 +1971,11 @@ impl EndedPastTheCap {
         (&mut self.pinged).await.expect("the server ended");
     }
 
-    /// The error codes of the client's `RST_STREAM`s on stream 1, in order,
-    /// that came before the next request's `HEADERS`.
+    /// Waits until the connection has ended, and gives the error codes of
+    /// the client's `RST_STREAM`s on stream 1, in order, over the whole
+    /// connection: before the next request's `HEADERS` and after them alike.
     pub async fn resets(self) -> Vec<u32> {
-        self.resets.await.expect("the server read the next request")
+        self.resets.await.expect("the server answered stream 1")
     }
 }
 
@@ -1994,9 +1996,10 @@ const ENDED_200_THEN_PING: &[u8] = &[
 /// `HEADERS` frame, then a `PING`, written at once, in order on the socket.
 /// h2 reads one connection's frames in order, so once it acknowledges the
 /// `PING`, it has read the `200` too, and the stream has ended both ways.
-/// The server then reads the client's frames: it records the error code of
-/// each `RST_STREAM` on stream 1 until the next request's `HEADERS`, and
-/// answers that request `200` with the body `ok`.
+/// The server then reads the client's frames until the connection ends: it
+/// records the error code of each `RST_STREAM` on stream 1, and answers
+/// each later request `200` with the body `ok`. Only once the connection
+/// has ended, so that no later reset can come, does it report the codes.
 pub async fn spawn_h2_17_103s_then_an_ended_200() -> EndedPastTheCap {
     let listener = bind().await;
     let addr = listener.local_addr().unwrap();
@@ -2023,12 +2026,12 @@ pub async fn spawn_h2_17_103s_then_an_ended_200() -> EndedPastTheCap {
         loop {
             let header = read_exact(&stream, 9).await;
             if header.len() < 9 {
-                return;
+                break;
             }
             let len = u32::from_be_bytes([0, header[0], header[1], header[2]]) as usize;
             let payload = read_exact(&stream, len).await;
             if payload.len() < len {
-                return;
+                break;
             }
             let id = u32::from_be_bytes([header[5], header[6], header[7], header[8]]) & 0x7fff_ffff;
             match header[3] {
@@ -2043,16 +2046,12 @@ pub async fn spawn_h2_17_103s_then_an_ended_200() -> EndedPastTheCap {
                     let code = [payload[0], payload[1], payload[2], payload[3]];
                     codes.push(u32::from_be_bytes(code));
                 }
-                // HEADERS (0x1) of the next request
-                0x1 if id != 1 => {
-                    let _ = resets_tx.send(codes);
-                    write_all(&stream, &ok_on(id)).await;
-                    break;
-                }
+                // HEADERS (0x1) of a later request
+                0x1 if id != 1 => write_all(&stream, &ok_on(id)).await,
                 _ => {}
             }
         }
-        pending::<()>().await;
+        let _ = resets_tx.send(codes);
     });
     EndedPastTheCap {
         addr,
