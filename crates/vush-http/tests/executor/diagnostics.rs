@@ -115,6 +115,23 @@ async fn invalid_requests_never_show_the_canary() {
     let hop = send(&executor, &joined).await;
     assert_eq!(failure(&hop), invalid);
     assert_clean(&hop);
+
+    // A `TRACE` fails on its `Authorization` and `Cookie`, which carry the
+    // canary, and without them on its body, which carries it too.
+    for mut traced in requests("http://127.0.0.1:1") {
+        traced.method = "TRACE".parse().unwrap();
+        let mut cases = vec![traced.clone()];
+        if traced.body.is_some() {
+            traced.headers.clear();
+            cases.push(traced);
+        }
+        for request in cases {
+            assert_clean_text(&format!("{request:?}"));
+            let hop = send(&executor, &request).await;
+            assert_eq!(failure(&hop), invalid);
+            assert_clean(&hop);
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
