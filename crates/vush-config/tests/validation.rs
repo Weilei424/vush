@@ -657,6 +657,11 @@ fn an_expect_with_content_or_a_variable_is_valid() {
         let text = file(BASE, LOAD, &request("POST", extra));
         assert!(parse(&text, Format::Yaml).is_ok(), "{extra}");
     }
+    // A comma inside a quoted string doesn't split the list, so this
+    // bodyless GET's only expectation is `x-note`.
+    let quoted = "          headers:\n            Expect: 'x-note=\"alpha, 100-continue, beta\"'\n";
+    let text = file(BASE, LOAD, &request("GET", quoted));
+    assert!(parse(&text, Format::Yaml).is_ok(), "{quoted}");
 }
 
 #[test]
