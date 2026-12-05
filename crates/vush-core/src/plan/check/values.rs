@@ -7,8 +7,8 @@ use super::super::error::{PlanError, PlanErrorKind};
 use super::super::load::{ClosedStop, ClosedVusLoad, LoadModel, RateSchedule, Stage};
 use super::super::settings::{MAX_COOKIES, MAX_REDIRECTS, MAX_RESPONSE_SIZE};
 use super::super::step::{
-    Condition, HttpMethod, MAX_HEADER_NAME_BYTES, MAX_REQUEST_HEADERS, MAX_RETRY_ATTEMPTS,
-    RequestTarget, RetryPolicy, StatusMatch, is_host_and_port,
+    Body, Condition, HttpMethod, MAX_HEADER_NAME_BYTES, MAX_REQUEST_HEADERS, MAX_RETRY_ATTEMPTS,
+    RequestTarget, RetryPolicy, StatusMatch, expects_100_continue, is_host_and_port,
 };
 use super::super::template::{Template, TemplatePart};
 use super::super::value::{ByteSize, JsonNumber, MAX_DURATION, Rate};
@@ -127,6 +127,35 @@ pub(super) fn trace_credentials(
 pub(super) fn trace_body(method: &HttpMethod, at: &At<'_>, errors: &mut Vec<PlanError>) {
     if is_trace(method) {
         push(errors, at, PlanErrorKind::TraceBody);
+    }
+}
+
+/// Reports an `Expect` header, in any letter case, whose value is wholly
+/// literal and holds a `100-continue` expectation, when the request's
+/// `body` is known to be empty: there is none, a `body` that is literally
+/// empty, or a `form` with no fields. A `json` body always has content. RFC
+/// 9110 §10.1.1 says a client must not send a `100-continue` expectation in
+/// a request without content. It is reported at the header's own place,
+/// `...headers.<name>`. A value or body that holds `${...}` is checked when
+/// the request is sent.
+pub(super) fn expect_without_body(
+    name: &str,
+    value: &Template,
+    body: Option<&Body>,
+    at: &At<'_>,
+    errors: &mut Vec<PlanError>,
+) {
+    let empty = match body {
+        None => true,
+        Some(Body::Text(text)) => whole_literal(text) == Some(""),
+        Some(Body::Form(fields)) => fields.is_empty(),
+        Some(Body::Json(_)) => false,
+    };
+    if empty
+        && name.eq_ignore_ascii_case("expect")
+        && whole_literal(value).is_some_and(expects_100_continue)
+    {
+        push(errors, at, PlanErrorKind::ExpectWithoutBody);
     }
 }
 
