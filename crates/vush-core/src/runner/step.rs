@@ -50,8 +50,10 @@ pub struct StepResult {
 ///   `allow_non_idempotent` is set. Otherwise it makes one. A redirect that
 ///   changes the method doesn't change this.
 /// - After an attempt that isn't the last, the step retries when the attempt
-///   ended with a `5xx` response, or failed with any kind except
-///   `invalid_request`, `invalid_redirect` and `too_many_redirects`.
+///   ended with a `5xx` response or a status from 600 to 999, which RFC 9110
+///   §15 treats as a server error, or failed with any kind except
+///   `invalid_request`, `invalid_redirect` and `too_many_redirects`. The
+///   response keeps the status it arrived with.
 /// - Each attempt starts again from the original request, sent as it is and
 ///   never copied, with the full `timeout`, timed on `timer`'s clock, and
 ///   uses the same session. Between attempts the step waits `backoff`
@@ -167,10 +169,18 @@ async fn repeat<A: Attempt, T: Timer>(
 
 fn is_retryable(outcome: Option<Outcome>) -> bool {
     match outcome {
-        Some(Outcome::Response { status, .. }) => (500..=599).contains(&status),
+        Some(Outcome::Response { status, .. }) => is_server_error(status),
         Some(Outcome::Failed { kind, .. }) => !is_requests_own(kind),
         None => false,
     }
+}
+
+/// Whether a response's `status` is a server error, which a step retries: a
+/// `5xx`, or a status from 600 to 999, which the HTTP libraries hand over and
+/// which RFC 9110 §15 says a client should treat as a `5xx`. The response
+/// keeps the status it arrived with.
+fn is_server_error(status: u16) -> bool {
+    status >= 500
 }
 
 /// Whether a failure of `kind` is the request's own error, which no retry
@@ -203,6 +213,23 @@ mod tests {
         }
     }
 
+    /// An attempt of one hop that ended with a `status` response.
+    fn answered(status: u16) -> AttemptRecord {
+        AttemptRecord::new(HopRecord {
+            timing: HopTiming {
+                to_headers: None,
+                total: Duration::ZERO,
+                setup: None,
+            },
+            connection: None,
+            sizes: BodySizes::default(),
+            outcome: Outcome::Response {
+                status,
+                truncated: false,
+            },
+        })
+    }
+
     /// A response that counts itself in `live` until it drops.
     struct Counted {
         live: Arc<AtomicUsize>,
@@ -227,24 +254,11 @@ mod tests {
         async fn attempt(&mut self) -> (AttemptRecord, Option<Counted>) {
             self.made += 1;
             self.live.fetch_add(1, Ordering::SeqCst);
-            let hop = HopRecord {
-                timing: HopTiming {
-                    to_headers: None,
-                    total: Duration::ZERO,
-                    setup: None,
-                },
-                connection: None,
-                sizes: BodySizes::default(),
-                outcome: Outcome::Response {
-                    status: 503,
-                    truncated: false,
-                },
-            };
             let response = Counted {
                 live: self.live.clone(),
                 attempt: self.made,
             };
-            (AttemptRecord::new(hop), Some(response))
+            (answered(503), Some(response))
         }
     }
 
@@ -288,5 +302,86 @@ mod tests {
         assert_eq!(live.load(Ordering::SeqCst), 1);
         drop(response);
         assert_eq!(live.load(Ordering::SeqCst), 0);
+    }
+
+    /// Answers each attempt with the next of `statuses`, and the status as
+    /// its response.
+    struct Statuses {
+        statuses: Vec<u16>,
+        made: usize,
+    }
+
+    impl Statuses {
+        fn new(statuses: &[u16]) -> Self {
+            Self {
+                statuses: statuses.to_vec(),
+                made: 0,
+            }
+        }
+    }
+
+    impl Attempt for Statuses {
+        type Response = u16;
+
+        async fn attempt(&mut self) -> (AttemptRecord, Option<u16>) {
+            let status = self.statuses[self.made];
+            self.made += 1;
+            (answered(status), Some(status))
+        }
+    }
+
+    /// A clock that stands still and never waits.
+    struct Still(Instant);
+
+    impl Timer for Still {
+        async fn sleep(&self, _duration: Duration) {}
+
+        fn now(&self) -> Instant {
+            self.0
+        }
+    }
+
+    /// Runs up to two attempts answered by `statuses`, and gives each
+    /// attempt's status and the step's response.
+    fn two_attempts(statuses: &[u16]) -> (Vec<u16>, Option<u16>) {
+        let mut answers = Statuses::new(statuses);
+        let timer = Still(Instant::now());
+        let (record, response) = block_on(repeat(2, Duration::ZERO, &timer, &mut answers));
+        let seen = record
+            .attempts()
+            .iter()
+            .map(|attempt| match attempt.outcome() {
+                Outcome::Response { status, .. } => status,
+                other => panic!("expected a response, got {other:?}"),
+            })
+            .collect();
+        (seen, response)
+    }
+
+    /// A status from 600 to 999 is retried like a `5xx`, as RFC 9110 §15
+    /// asks, and keeps the status it arrived with.
+    #[test]
+    fn a_600_then_a_200_takes_two_attempts() {
+        assert_eq!(two_attempts(&[600, 200]), (vec![600, 200], Some(200)));
+    }
+
+    #[test]
+    fn a_999_is_retried() {
+        assert_eq!(two_attempts(&[999, 200]), (vec![999, 200], Some(200)));
+    }
+
+    #[test]
+    fn a_599_is_retried() {
+        assert_eq!(two_attempts(&[599, 200]), (vec![599, 200], Some(200)));
+    }
+
+    #[test]
+    fn a_499_is_not_retried() {
+        assert_eq!(two_attempts(&[499, 200]), (vec![499], Some(499)));
+    }
+
+    #[test]
+    fn a_600_on_every_attempt_is_the_response() {
+        assert_eq!(two_attempts(&[600, 600]), (vec![600, 600], Some(600)));
     }
 }
