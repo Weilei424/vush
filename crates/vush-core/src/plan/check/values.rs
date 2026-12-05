@@ -94,6 +94,42 @@ fn is_host(name: &str) -> bool {
     name.eq_ignore_ascii_case("host")
 }
 
+/// The header names that carry credentials or cookies, in lowercase.
+const CREDENTIAL_HEADERS: [&str; 3] = ["authorization", "proxy-authorization", "cookie"];
+
+/// Whether `method` is `TRACE`.
+fn is_trace(method: &HttpMethod) -> bool {
+    method.as_str() == "TRACE"
+}
+
+/// Reports a header of a `TRACE` request that carries credentials or
+/// cookies: `Authorization`, `Proxy-Authorization` or `Cookie`, in any
+/// letter case, whatever its value, at its own place, `...headers.<name>`.
+/// RFC 9110 §9.3.8 says a client must not send one in a `TRACE` request,
+/// since the response echoes the request.
+pub(super) fn trace_credentials(
+    method: &HttpMethod,
+    name: &str,
+    at: &At<'_>,
+    errors: &mut Vec<PlanError>,
+) {
+    if is_trace(method)
+        && CREDENTIAL_HEADERS
+            .iter()
+            .any(|credential| name.eq_ignore_ascii_case(credential))
+    {
+        push(errors, at, PlanErrorKind::TraceCredentials);
+    }
+}
+
+/// Reports the body of a `TRACE` request, at its key: `json`, `body` or
+/// `form`. RFC 9110 §9.3.8 says a client must not send content in one.
+pub(super) fn trace_body(method: &HttpMethod, at: &At<'_>, errors: &mut Vec<PlanError>) {
+    if is_trace(method) {
+        push(errors, at, PlanErrorKind::TraceBody);
+    }
+}
+
 /// The text of a template with no `${...}`, or `None` when it holds one. An
 /// empty template has no parts, and is the empty text.
 fn whole_literal(template: &Template) -> Option<&str> {
