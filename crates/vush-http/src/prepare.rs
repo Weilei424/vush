@@ -1,7 +1,7 @@
 //! Checking and encoding a request before it is sent.
 
 use bytes::Bytes;
-use http::header::HOST;
+use http::header::{AUTHORIZATION, COOKIE, HOST, PROXY_AUTHORIZATION};
 use http::uri::Authority;
 use http::{HeaderMap, HeaderName, HeaderValue, Method, Uri};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
@@ -174,7 +174,19 @@ fn check_host(headers: &HeaderMap, value: &str) -> Result<(), Failure> {
     Ok(())
 }
 
+/// Whether `name` carries credentials or cookies, which RFC 9110 §9.3.8
+/// says a client must not send in a `TRACE` request: `Authorization`,
+/// `Proxy-Authorization` or `Cookie`. A `HeaderName` is lowercase, so any
+/// letter case matches.
+fn is_credential(name: &HeaderName) -> bool {
+    [AUTHORIZATION, PROXY_AUTHORIZATION, COOKIE].contains(name)
+}
+
 /// Checks `request` and encodes it. Nothing is sent.
+///
+/// A `TRACE` request can't set `Authorization`, `Proxy-Authorization` or
+/// `Cookie`, in any letter case, or have a body, as RFC 9110 §9.3.8 asks.
+/// `vush validate` checks the same rules.
 pub(crate) fn prepare(request: &HttpRequest) -> Result<Prepared, Failure> {
     let url = request_url(request)?;
     if request.method.as_str() == "CONNECT" {
@@ -182,6 +194,7 @@ pub(crate) fn prepare(request: &HttpRequest) -> Result<Prepared, Failure> {
     }
     let method = Method::from_bytes(request.method.as_str().as_bytes())
         .map_err(|_| invalid(text::METHOD_INVALID))?;
+    let trace = method == Method::TRACE;
 
     let mut headers = HeaderMap::new();
     let mut host = None;
@@ -190,6 +203,9 @@ pub(crate) fn prepare(request: &HttpRequest) -> Result<Prepared, Failure> {
             .map_err(|_| invalid(text::HEADER_NAME_INVALID))?;
         if FORBIDDEN.contains(&name.as_str()) {
             return Err(invalid(text::HEADER_FORBIDDEN));
+        }
+        if trace && is_credential(&name) {
+            return Err(invalid(text::TRACE_CREDENTIALS));
         }
         let trimmed = trim_ows(value);
         // `from_bytes` refuses 0x00-0x1F except tab, and 0x7F.
@@ -207,6 +223,9 @@ pub(crate) fn prepare(request: &HttpRequest) -> Result<Prepared, Failure> {
             return Err(too_many());
         }
         headers.try_append(name, value).map_err(|_| too_many())?;
+    }
+    if trace && request.body.is_some() {
+        return Err(invalid(text::TRACE_BODY));
     }
     let (body, content_type) = match &request.body {
         None => (Vec::new(), None),
@@ -965,6 +984,75 @@ mod tests {
             prepare(&r).err().unwrap(),
             invalid("CONNECT isn't supported")
         );
+    }
+
+    fn trace(headers: &[(&str, &str)], body: Option<HttpBody>) -> HttpRequest {
+        let mut r = with_headers(headers);
+        r.method = "TRACE".parse().unwrap();
+        r.body = body;
+        r
+    }
+
+    /// One body of each kind.
+    fn bodies() -> [HttpBody; 3] {
+        [
+            HttpBody::Json(JsonValue::Bool(true)),
+            HttpBody::Text("x".into()),
+            HttpBody::Form(pairs(&[("a", "1")])),
+        ]
+    }
+
+    #[test]
+    fn a_trace_request_sends_no_credentials() {
+        for name in [
+            "Authorization",
+            "AUTHORIZATION",
+            "Proxy-Authorization",
+            "proxy-AUTHORIZATION",
+            "Cookie",
+            "cOOKIE",
+        ] {
+            assert_eq!(
+                prepare(&trace(&[("x-a", "v"), (name, "x")], None)).err(),
+                Some(invalid("a TRACE request can't send credentials or cookies")),
+                "{name}"
+            );
+        }
+        for name in ["x-authorization", "cookies", "set-cookie"] {
+            assert!(prepare(&trace(&[(name, "x")], None)).is_ok(), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_trace_request_has_no_body() {
+        let mut all = bodies().to_vec();
+        all.push(HttpBody::Text(String::new()));
+        for body in all {
+            assert_eq!(
+                prepare(&trace(&[], Some(body.clone()))).err(),
+                Some(invalid("a TRACE request can't have a body")),
+                "{body:?}"
+            );
+        }
+        let p = prepare(&trace(&[], None)).unwrap();
+        assert_eq!(p.method, Method::TRACE);
+        assert!(p.body.is_empty());
+    }
+
+    #[test]
+    fn other_methods_may_send_credentials_and_a_body() {
+        let credentials = [
+            ("Authorization", "x"),
+            ("Proxy-Authorization", "x"),
+            ("Cookie", "a=1"),
+        ];
+        for method in ["GET", "POST", "OPTIONS"] {
+            for body in bodies() {
+                let mut r = trace(&credentials, Some(body));
+                r.method = method.parse().unwrap();
+                assert!(prepare(&r).is_ok(), "{method}");
+            }
+        }
     }
 
     #[test]
