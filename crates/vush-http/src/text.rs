@@ -21,6 +21,7 @@ pub(crate) const TOO_MANY_HEADERS: &str = "the request has too many headers";
 pub(crate) const JSON_NOT_FINITE: &str = "the JSON body holds a number that isn't finite";
 pub(crate) const TRACE_CREDENTIALS: &str = "a TRACE request can't send credentials or cookies";
 pub(crate) const TRACE_BODY: &str = "a TRACE request can't have a body";
+pub(crate) const EXPECT_WITHOUT_BODY: &str = "a request without a body can't expect 100-continue";
 pub(crate) const FOREIGN_SESSION: &str = "the session belongs to another executor";
 
 // `invalid_redirect`, from `follow`.
@@ -67,6 +68,7 @@ pub(crate) const ALL: &[&str] = &[
     JSON_NOT_FINITE,
     TRACE_CREDENTIALS,
     TRACE_BODY,
+    EXPECT_WITHOUT_BODY,
     FOREIGN_SESSION,
     REDIRECT_MANY_LOCATIONS,
     REDIRECT_UNPARSABLE,
@@ -104,6 +106,6 @@ mod tests {
             assert!(seen.insert(*text), "duplicate: {text}");
         }
         // Update the count when a text is added to or removed from `ALL`.
-        assert_eq!(ALL.len(), 34);
+        assert_eq!(ALL.len(), 35);
     }
 }
