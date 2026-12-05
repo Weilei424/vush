@@ -265,9 +265,13 @@ async fn http2_credentials_stay_out_of_a_shared_connections_table() {
         let second = send(&executor, &request).await;
         assert!(first.connection.is_some(), "{name}");
         assert_eq!(first.connection, second.connection, "{name}");
-        for (nth, hop) in [first, second].iter().enumerate() {
-            let block = server.next().await;
+        // Both answered, so the server has recorded both blocks, and waiting
+        // for them can't hang.
+        for hop in [&first, &second] {
             assert_eq!(Ok(200), hop.outcome.as_ref().map(|r| r.status), "{name}");
+        }
+        for nth in 0..2 {
+            let block = server.next().await;
             assert!(block >= 250, "{name}: block {nth} is {block} bytes");
         }
     }
