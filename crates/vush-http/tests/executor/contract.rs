@@ -23,8 +23,8 @@ use crate::common::{
     refused_port, response, send, send_within, settings, short_body_then_close, silent_after_head,
     slow_reply, spawn_h1, spawn_h1_dropper, spawn_h2_17_103s_then_an_ended_200,
     spawn_h2_101_on_an_open_stream, spawn_h2_103s_alone, spawn_h2_dropper, spawn_h2_mover,
-    spawn_h2_mover_tls, spawn_raw, spawn_tls, spawn_upload_staller, switching_protocols,
-    switching_protocols_bare, trusting, two_content_lengths,
+    spawn_h2_mover_tls, spawn_h2_silent_on_stream_3, spawn_raw, spawn_tls, spawn_upload_staller,
+    switching_protocols, switching_protocols_bare, trusting, two_content_lengths,
 };
 
 // ---- Point 1: one hop per call ----
@@ -309,29 +309,51 @@ async fn a_slow_response_still_succeeds_and_times_its_parts() {
 /// An HTTP/2 hop whose server takes the request and never sends a head
 /// fails as `timeout` in `headers`, and the next hop reuses the connection
 /// and gets its response.
+///
+/// A warm-up hop sets the connection up first, under the usual timeout, so
+/// the timed hop's 300 ms deadline holds only its hand-over to h2 on a
+/// ready connection and its wait for the head, never the connect or the
+/// server's `SETTINGS`: a server slow to set the connection up can't fail
+/// it in `connect`. What is left: a thread stalled longer than the deadline
+/// between the hop's start and its hand-over would still fail it in
+/// `connect`.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_http2_hop_with_no_head_times_out_in_headers_and_spares_the_connection() {
-    // With no `103`s, the server takes the request on stream 1 and sends
-    // nothing on it, and answers each later request `200` with `ok`.
-    let server = spawn_h2_103s_alone(0).await;
+    let mut server = spawn_h2_silent_on_stream_3().await;
     let executor = executor(HttpVersion::Http2);
     let request = get(format!("http://{}/", server.addr));
+    let warm_up = send(&executor, &request).await;
+    let got = response(&warm_up);
+    assert_eq!(got.status, 200);
+    assert_eq!(got.body, b"ok");
+
+    // On stream 3, which the server never answers.
     let short = send_within(&executor, &request, Duration::from_millis(300));
     // A guard against a hang, not a timing.
-    let first = tokio::time::timeout(TIMEOUT, short)
+    let timed = tokio::time::timeout(TIMEOUT, short)
         .await
         .expect("the hop ended at its timeout");
     assert_eq!(
-        failure(&first),
+        failure(&timed),
         (FailureKind::Timeout, FailureStage::Headers)
     );
+    // Waited for once the hop has ended, not raced against it: the hop's
+    // 300 ms may run out before the server's task gets to read stream 3,
+    // and a hop that rightly timed out in `headers` must not fail the test
+    // for that. Once h2 has taken a request, it sends its `HEADERS` even if
+    // the hop is dropped first, so the server reads them either way.
+    // A guard against a hang, not a timing.
+    tokio::time::timeout(TIMEOUT, server.opened())
+        .await
+        .expect("the server read the request on stream 3");
 
-    let second = send(&executor, &request).await;
-    let got = response(&second);
+    let next = send(&executor, &request).await;
+    let got = response(&next);
     assert_eq!(got.status, 200);
     assert_eq!(got.body, b"ok");
-    assert!(first.connection.is_some());
-    assert_eq!(first.connection, second.connection);
+    assert!(warm_up.connection.is_some());
+    assert_eq!(timed.connection, warm_up.connection);
+    assert_eq!(next.connection, warm_up.connection);
 }
 
 #[tokio::test(flavor = "multi_thread")]
