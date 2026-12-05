@@ -19,6 +19,8 @@ pub(crate) const HOST_INVALID: &str = "the Host header isn't a host with an opti
 pub(crate) const HOST_REPEATED: &str = "a request can hold only one Host header";
 pub(crate) const TOO_MANY_HEADERS: &str = "the request has too many headers";
 pub(crate) const JSON_NOT_FINITE: &str = "the JSON body holds a number that isn't finite";
+pub(crate) const TRACE_CREDENTIALS: &str = "a TRACE request can't send credentials or cookies";
+pub(crate) const TRACE_BODY: &str = "a TRACE request can't have a body";
 pub(crate) const FOREIGN_SESSION: &str = "the session belongs to another executor";
 
 // `invalid_redirect`, from `follow`.
@@ -63,6 +65,8 @@ pub(crate) const ALL: &[&str] = &[
     HOST_REPEATED,
     TOO_MANY_HEADERS,
     JSON_NOT_FINITE,
+    TRACE_CREDENTIALS,
+    TRACE_BODY,
     FOREIGN_SESSION,
     REDIRECT_MANY_LOCATIONS,
     REDIRECT_UNPARSABLE,
@@ -100,6 +104,6 @@ mod tests {
             assert!(seen.insert(*text), "duplicate: {text}");
         }
         // Update the count when a text is added to or removed from `ALL`.
-        assert_eq!(ALL.len(), 32);
+        assert_eq!(ALL.len(), 34);
     }
 }
