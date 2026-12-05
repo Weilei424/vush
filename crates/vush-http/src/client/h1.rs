@@ -8,13 +8,17 @@
 //!
 //! A request goes out as hyper-util sent it: with `Host` added when missing,
 //! in origin form, and with hyper's own framing from the body's exact size.
-//! hyper checks whether the hop was dropped just before it writes the head,
-//! so a hop dropped first sends nothing.
+//! The connection's task takes a request from hyper's channel when it is
+//! ready to write it, and commits to it then, unless the hop was dropped
+//! first: a request whose hop is gone is never written, and hyper closes the
+//! connection instead. That happens on the connection's task, where the hop
+//! can't see it, so the pool counts a hop's request as maybe sent from the
+//! moment it hands hyper the request.
 
 use http::header::HOST;
 use http::{HeaderValue, Request, Response, Uri};
 use hyper::body::Incoming;
-use hyper::client::conn::http1::{Builder, SendRequest};
+use hyper::client::conn::http1::{Builder, Connection, SendRequest};
 use hyper::rt::{Read, Write};
 
 use crate::body::CountingBody;
@@ -26,9 +30,9 @@ pub(super) struct Sender(SendRequest<CountingBody>);
 /// Why a connection didn't answer a request.
 pub(super) enum Refused {
     /// The request never reached the connection: it was closed, or hyper
-    /// handed the request back before writing it. Boxed, because a request
-    /// is far larger than an error.
-    Unsent(Box<Request<CountingBody>>),
+    /// handed the request back before writing it. hyper's copy is dropped,
+    /// because the hop keeps its own.
+    Unsent,
     /// The request failed after hyper took it.
     Failed(hyper::Error),
 }
@@ -39,15 +43,28 @@ pub(super) async fn handshake<I>(io: I) -> Result<Sender, hyper::Error>
 where
     I: Read + Write + Send + Unpin + 'static,
 {
-    let (sender, connection) = Builder::new()
-        .max_buf_size(HEAD_BUFFER_BYTES)
-        .handshake(io)
-        .await?;
+    let (sender, connection) = unspawned(io).await?;
     tokio::spawn(async move {
         // Each hop learns how the connection ended from its own request.
         let _ = connection.await;
     });
-    Ok(Sender(sender))
+    Ok(sender)
+}
+
+/// [`handshake`], with the connection's task left to the caller: hyper's
+/// connection future, which serves the connection only while it is polled.
+/// Tests drive it by hand.
+pub(super) async fn unspawned<I>(
+    io: I,
+) -> Result<(Sender, Connection<I, CountingBody>), hyper::Error>
+where
+    I: Read + Write + Send + Unpin + 'static,
+{
+    let (sender, connection) = Builder::new()
+        .max_buf_size(HEAD_BUFFER_BYTES)
+        .handshake(io)
+        .await?;
+    Ok((Sender(sender), connection))
 }
 
 impl Sender {
@@ -65,19 +82,19 @@ impl Sender {
 
     /// Sends `request`, a request already shaped by [`shape`], and waits for
     /// its head. A request refused because the connection is closed, or that
-    /// hyper hands back unsent, comes back as [`Refused::Unsent`].
+    /// hyper hands back unsent, fails as [`Refused::Unsent`].
     pub(super) async fn send(
         &mut self,
         request: Request<CountingBody>,
     ) -> Result<Response<Incoming>, Refused> {
         if self.0.is_closed() {
-            return Err(Refused::Unsent(Box::new(request)));
+            return Err(Refused::Unsent);
         }
         self.0
             .try_send_request(request)
             .await
             .map_err(|mut error| match error.take_message() {
-                Some(request) => Refused::Unsent(Box::new(request)),
+                Some(_) => Refused::Unsent,
                 None => Refused::Failed(error.into_error()),
             })
     }
@@ -181,7 +198,7 @@ mod tests {
             .body(CountingBody::new(Bytes::new(), Arc::default()))
             .unwrap();
         match sender.send(request).await {
-            Err(Refused::Unsent(request)) => assert_eq!(request.uri(), "/kept"),
+            Err(Refused::Unsent) => {}
             Err(Refused::Failed(_)) => panic!("the request failed instead"),
             Ok(_) => panic!("the request was answered"),
         }
