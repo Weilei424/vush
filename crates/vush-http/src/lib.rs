@@ -2,8 +2,13 @@
 //!
 //! [`Executor`] implements `vush_core::protocol::http::HttpExecutor` for
 //! HTTP/1.1, HTTP/2 and TLS. Each `send` hands at most one request to a
-//! connection, and none when it fails in `prepare` or `connect`. It never
-//! follows a redirect and never retries, because core's driver owns both loops.
+//! connection, and none when it fails in `prepare` or `connect`, so it sent
+//! nothing then. A hop that fails later handed its request over, which may or
+//! may not have reached the wire: under HTTP/1.1 the hop is in `headers` from
+//! the moment it hands hyper the request, because hyper may commit to it any
+//! time after, unseen, though hyper drops it unsent if the hop ends before it
+//! starts the request. `send` never follows a redirect and never retries,
+//! because core's driver owns both loops.
 //! This crate owns the redirect rules (`follow`), connection pooling, per-hop
 //! timeouts, response bounds, and the per-user session, which holds the user's
 //! cookie jar. A body is read to the end with at most `max_response_size` kept,
