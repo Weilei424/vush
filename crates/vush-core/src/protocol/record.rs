@@ -78,9 +78,11 @@ pub enum Outcome {
 /// A hop hands at most one request to a connection. One that failed in
 /// `prepare` or `connect` handed none and sent nothing, and its stage alone
 /// tells it apart, so Phases 5 and 6 can leave such hops out of wire counts.
-/// One that failed in a later stage handed its request over. That request
-/// normally reached the wire, but a connection that failed right after can
-/// have lost it.
+/// One that failed in a later stage handed its request over, which may or
+/// may not have reached the wire: it normally did, but a connection that
+/// failed right after can have lost it, and one that found the hop gone
+/// before it started the request dropped it unsent. So such a hop counts as
+/// maybe sent: an over-count, never an under-count.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HopRecord {
     /// How long the hop took.
