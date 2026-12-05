@@ -31,6 +31,13 @@
 //!   count falls below it.
 //! - **Closing.** [`Gate::close`] gives every take, waiting or made later,
 //!   [`Closed`]. Slots already held still free.
+//! - **Order.** Grants go to the oldest takes first and are withdrawn from
+//!   the newest first, and a take leaves the queue without reordering it,
+//!   so the granted takes are always the queue's first ones. The gate
+//!   counts them, so a grant starts after them and a withdrawal walks back
+//!   from them. Granting a take never walks the takes granted before it,
+//!   so takes made in a row, as the pool makes them under its lock for the
+//!   hops that waited on a connect, cost no more each as more are granted.
 //! - **Idle.** The gate is idle while no slot is held and no take waits in
 //!   its queue, whether granted, withdrawn or not yet granted, and
 //!   [`Gate::idle_since`] gives when it last became so. A gate with takes
@@ -60,11 +67,18 @@ pub(crate) struct Gate {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Closed;
 
+/// The gate's state. Its invariant: the takes in `queue` that are granted
+/// are exactly its first `granted`, and every take after them waits. Grants
+/// go oldest first, withdrawals newest first, and a take leaves without
+/// reordering the queue, so every change keeps it.
 struct State {
     /// The most slots that may be held, the server's limit.
     limit: usize,
     /// Slots held, and takes granted but not yet polled.
     open: usize,
+    /// The takes granted but not yet polled, which are the queue's first
+    /// ones. They are counted in `open` too.
+    granted: usize,
     closed: bool,
     /// The ID of the next take.
     next: u64,
@@ -91,6 +105,7 @@ impl Gate {
             state: Mutex::new(State {
                 limit,
                 open: 0,
+                granted: 0,
                 closed: false,
                 next: 0,
                 queue: VecDeque::new(),
@@ -161,6 +176,20 @@ impl Gate {
         self.lock().next
     }
 
+    /// Panics unless the granted takes are exactly the queue's first
+    /// `granted`, every take after them waits, and `open` counts them.
+    #[cfg(test)]
+    fn check(&self) {
+        let state = self.lock();
+        let prefix = state.queue.iter().take_while(|entry| entry.granted).count();
+        assert_eq!(prefix, state.granted, "the granted takes lead the queue");
+        assert!(
+            state.queue.iter().skip(prefix).all(|entry| !entry.granted),
+            "no take after the granted ones is granted"
+        );
+        assert!(state.granted <= state.open, "`open` counts the grants");
+    }
+
     /// When the gate last became idle, with no slot held and no take
     /// waiting, or when it was made, or `None` while it is busy.
     pub(crate) fn idle_since(&self) -> Option<Instant> {
@@ -174,16 +203,18 @@ impl Gate {
 
 impl State {
     /// Grants the takes that have waited longest while the count is below
-    /// the limit, and gives their wakers. A closed gate grants nothing.
+    /// the limit, and gives their wakers. A closed gate grants nothing. The
+    /// takes waiting start after the granted ones, so it starts there.
     fn admit(&mut self) -> Vec<Waker> {
         let mut woken = Vec::new();
         if !self.closed {
-            for entry in self.queue.iter_mut().filter(|entry| !entry.granted) {
+            for entry in self.queue.range_mut(self.granted..) {
                 if self.open >= self.limit {
                     break;
                 }
                 entry.granted = true;
                 self.open += 1;
+                self.granted += 1;
                 woken.extend(entry.waker.take());
             }
         }
@@ -194,14 +225,16 @@ impl State {
     /// Withdraws the grants of takes not yet polled, the newest first, while
     /// the count is above the limit. Each keeps its place in the queue, and
     /// its next poll waits. Its waker was taken when it was granted, so it
-    /// has none to give.
+    /// has none to give. The granted takes come first, so it walks back
+    /// from the last of them.
     fn withdraw(&mut self) {
-        for entry in self.queue.iter_mut().rev().filter(|entry| entry.granted) {
+        for entry in self.queue.range_mut(..self.granted).rev() {
             if self.open <= self.limit {
                 break;
             }
             entry.granted = false;
             self.open -= 1;
+            self.granted -= 1;
         }
         // The withdrawn takes wait in the queue, so the gate stays busy.
         self.track_idle();
@@ -223,7 +256,12 @@ impl State {
             .ok()
             .and_then(|at| self.queue.remove(at))
             .is_some_and(|entry| entry.granted);
-        let woken = if granted { self.release() } else { Vec::new() };
+        let woken = if granted {
+            self.granted -= 1;
+            self.release()
+        } else {
+            Vec::new()
+        };
         self.track_idle();
         woken
     }
@@ -279,6 +317,7 @@ impl Future for Take {
             // Its grant becomes the slot, still counted, so the gate stays
             // busy.
             state.queue.remove(at);
+            state.granted -= 1;
             state.track_idle();
             drop(state);
             self.id = None;
@@ -630,6 +669,80 @@ mod tests {
         let before = Instant::now();
         drop(consumed);
         assert!(gate.idle_since().is_some_and(|since| since >= before));
+    }
+
+    /// Ruling R86: the gate counts its granted takes, which are always the
+    /// queue's first ones, so a grant never walks them. Every way the queue
+    /// and the grants change keeps that, checked after each step: takes
+    /// under a high limit, a lowered limit that withdraws grants, a raised
+    /// limit, a granted take dropped before its poll, granted takes polled
+    /// out of order, a waiting take dropped, and a closed gate.
+    #[test]
+    fn the_granted_takes_are_always_the_queues_first() {
+        let gate = Gate::new(100);
+        let mut takes: Vec<Take> = (0..6).map(|_| gate.take()).collect();
+        gate.check();
+        assert_eq!(gate.open(), 6, "all six granted when made");
+
+        // Polled out of order: the fourth, then the second.
+        let s3 = slot(&mut takes[3]);
+        gate.check();
+        let s1 = slot(&mut takes[1]);
+        gate.check();
+        assert_eq!(gate.open(), 6, "two slots, four grants");
+
+        // A lower limit withdraws the newest grants: the sixth and fifth.
+        gate.set_limit(4);
+        gate.check();
+        assert_eq!(gate.open(), 4);
+        for i in [4, 5] {
+            assert!(poll_once(&mut takes[i]).is_pending(), "take {i}");
+            gate.check();
+        }
+        let mut late = gate.take();
+        gate.check();
+        assert!(poll_once(&mut late).is_pending());
+
+        // A granted take dropped before its poll passes its grant to the
+        // fifth, which waited longest.
+        drop(takes.remove(0));
+        gate.check();
+        assert_eq!(gate.open(), 4);
+
+        // A waiting take dropped: the sixth, now at index 4.
+        drop(takes.remove(4));
+        gate.check();
+
+        // A raised limit grants the waiting ones in turn: `late` now.
+        gate.set_limit(5);
+        gate.check();
+        assert_eq!(gate.open(), 5);
+        let s_late = slot(&mut late);
+        gate.check();
+
+        // The rest: the third, the fifth (now index 3), and the slots.
+        let s2 = slot(&mut takes[1]);
+        gate.check();
+        let s4 = slot(&mut takes[3]);
+        gate.check();
+        drop((s1, s3));
+        gate.check();
+
+        // Granted and waiting takes on a closed gate.
+        gate.set_limit(4);
+        gate.check();
+        let (mut granted, mut queued) = (gate.take(), gate.take());
+        gate.check();
+        assert_eq!(gate.open(), 4, "one granted, one waits");
+        gate.close();
+        gate.check();
+        for take in [&mut queued, &mut granted] {
+            assert!(matches!(poll_once(take), Poll::Ready(Err(Closed))));
+            gate.check();
+        }
+        drop((s2, s4, s_late));
+        gate.check();
+        assert_eq!(gate.open(), 0);
     }
 
     #[test]
