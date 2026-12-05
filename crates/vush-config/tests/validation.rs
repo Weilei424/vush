@@ -49,6 +49,7 @@ fn row(
 
 fn rows() -> Vec<Row> {
     let get = |extra: &str| request("GET", extra);
+    let trace = |extra: &str| request("TRACE", extra);
     let top = |extra: &str| format!("{BASE}{extra}");
     let step_hook = |hook: &str, place: &str| {
         format!("{BASE}{hook}:\n  - request:\n      method: GET\n      path: /\n      {place}\n")
@@ -256,6 +257,64 @@ fn rows() -> Vec<Row> {
             "can set Host only once",
         ),
         row(
+            "TraceCredentials (Authorization)",
+            file(
+                BASE,
+                LOAD,
+                &trace("          headers: {Authorization: \"Bearer x\"}\n"),
+            ),
+            "scenarios[0].steps[0].request.headers.Authorization",
+            "Authorization:",
+            "a TRACE request can't send credentials or cookies",
+        ),
+        row(
+            "TraceCredentials (Proxy-Authorization)",
+            file(
+                BASE,
+                LOAD,
+                &trace("          headers: {proxy-authorization: x}\n"),
+            ),
+            "scenarios[0].steps[0].request.headers.proxy-authorization",
+            "proxy-authorization:",
+            "a TRACE request can't send credentials or cookies",
+        ),
+        row(
+            "TraceCredentials (Cookie)",
+            file(
+                BASE,
+                LOAD,
+                &trace("          headers:\n            X-A: v\n            cOOKIE: a=1\n"),
+            ),
+            "scenarios[0].steps[0].request.headers.cOOKIE",
+            "cOOKIE: a=1",
+            "a TRACE request can't send credentials or cookies",
+        ),
+        row(
+            "TraceBody (json)",
+            file(BASE, LOAD, &trace("          json: {a: 1}\n")),
+            "scenarios[0].steps[0].request.json",
+            "json:",
+            "a TRACE request can't have a body",
+        ),
+        row(
+            "TraceBody (body)",
+            file(BASE, LOAD, &trace("          body: x\n")),
+            "scenarios[0].steps[0].request.body",
+            "body: x",
+            "a TRACE request can't have a body",
+        ),
+        row(
+            "TraceBody (form)",
+            file(
+                BASE,
+                LOAD,
+                &trace("          form:\n            a: \"1\"\n"),
+            ),
+            "scenarios[0].steps[0].request.form",
+            "form:",
+            "a TRACE request can't have a body",
+        ),
+        row(
             "UnsupportedScheme",
             file(
                 BASE,
@@ -448,6 +507,32 @@ fn json_files_report_the_same_rules() {
             LOAD,
             r#"{"method": "GET", "path": "/", "headers": {"Host": "a.test", "host": "b.test"}}"#
                 .to_owned(),
+        ),
+        (
+            vec![BASE_URL],
+            LOAD,
+            r#"{"method": "TRACE", "path": "/", "headers": {"Authorization": "x"}}"#.to_owned(),
+        ),
+        (
+            vec![BASE_URL],
+            LOAD,
+            r#"{"method": "TRACE", "path": "/", "headers": {"X-A": "v", "cookie": "a=1"}}"#
+                .to_owned(),
+        ),
+        (
+            vec![BASE_URL],
+            LOAD,
+            r#"{"method": "TRACE", "path": "/", "json": {"a": 1}}"#.to_owned(),
+        ),
+        (
+            vec![BASE_URL],
+            LOAD,
+            r#"{"method": "TRACE", "path": "/", "body": "x"}"#.to_owned(),
+        ),
+        (
+            vec![BASE_URL],
+            LOAD,
+            r#"{"method": "TRACE", "path": "/", "form": {"a": "1"}}"#.to_owned(),
         ),
         (
             vec![BASE_URL],
