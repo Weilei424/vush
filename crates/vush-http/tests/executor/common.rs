@@ -1881,6 +1881,67 @@ pub async fn spawn_h2_103s_alone(count: usize) -> ResetCode {
     ResetCode { addr, code }
 }
 
+/// A server for HTTP/2 (prior knowledge) that never answers stream 3. See
+/// [`spawn_h2_silent_on_stream_3`].
+pub struct SilentOnStream3 {
+    pub addr: SocketAddr,
+    opened: oneshot::Receiver<()>,
+}
+
+impl SilentOnStream3 {
+    /// Waits until the request on stream 3 arrived.
+    pub async fn opened(&mut self) {
+        (&mut self.opened).await.expect("the server ended");
+    }
+}
+
+/// A server for HTTP/2 (prior knowledge). It answers the request on stream
+/// 1 of its first connection `200` with the body `ok`, written at once with
+/// the `SETTINGS` ACK, in order on the socket, and then reads the client's
+/// frames: it reads the request on stream 3, signals that it did, and
+/// never answers it, and it answers each later request `200` with the body
+/// `ok`. It holds the connection until the client closes it.
+pub async fn spawn_h2_silent_on_stream_3() -> SilentOnStream3 {
+    let listener = bind().await;
+    let addr = listener.local_addr().unwrap();
+    let (opened_tx, opened) = oneshot::channel();
+    tokio::spawn(async move {
+        let Ok((stream, _)) = listener.accept().await else {
+            return;
+        };
+        if !settings_to_request_headers(&stream).await {
+            return;
+        }
+        let mut frames = SETTINGS_ACK.to_vec();
+        frames.extend_from_slice(&ok_on(1));
+        write_all(&stream, &frames).await;
+        let mut opened_tx = Some(opened_tx);
+        loop {
+            let header = read_exact(&stream, 9).await;
+            if header.len() < 9 {
+                return;
+            }
+            let len = u32::from_be_bytes([0, header[0], header[1], header[2]]) as usize;
+            if read_exact(&stream, len).await.len() < len {
+                return;
+            }
+            let id = u32::from_be_bytes([header[5], header[6], header[7], header[8]]) & 0x7fff_ffff;
+            match header[3] {
+                // HEADERS (0x1) on stream 3
+                0x1 if id == 3 => {
+                    if let Some(opened_tx) = opened_tx.take() {
+                        let _ = opened_tx.send(());
+                    }
+                }
+                // HEADERS (0x1) of a later request
+                0x1 if id != 1 => write_all(&stream, &ok_on(id)).await,
+                _ => {}
+            }
+        }
+    });
+    SilentOnStream3 { addr, opened }
+}
+
 /// A server for HTTP/2 (prior knowledge) that ends a stream right behind 17
 /// `103` responses. See [`spawn_h2_17_103s_then_an_ended_200`].
 pub struct EndedPastTheCap {
