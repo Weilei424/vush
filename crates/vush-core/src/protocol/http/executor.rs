@@ -18,9 +18,12 @@ use crate::protocol::http::{HttpHop, HttpRequest, HttpResponse};
 ///
 /// 1. **One hop per call.** `send` hands at most one request to a
 ///    connection. A hop that fails in `prepare` or `connect` hands none and
-///    sends nothing. One that fails in a later stage handed its request over:
-///    it normally reached the wire, but a connection that fails right after
-///    can lose it. `send` never follows a redirect and never retries.
+///    sends nothing. One that fails in a later stage handed its request over,
+///    and may or may not have sent it: it normally reached the wire, but a
+///    connection that fails right after can lose it, and one that finds the
+///    hop gone before it starts the request drops it unsent. Such a hop
+///    counts as maybe sent, an over-count, never an under-count. `send`
+///    never follows a redirect and never retries.
 /// 2. **Finite time.** `timeout` covers the whole hop: preparing the request,
 ///    connecting, sending, the response head and the body. The body is read to
 ///    the end within `timeout`, whatever its length. A hop that runs out of
