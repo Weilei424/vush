@@ -82,16 +82,43 @@ fn is_reg_name_byte(byte: u8) -> bool {
 /// `vush validate` and the HTTP client both check an `Expect` with this, so
 /// they agree on every value.
 ///
-/// The value is a comma-separated list. A member is a `100-continue`
-/// expectation when its part before any `=` or `;`, trimmed of spaces and
-/// tabs, is `100-continue` in any letter case.
+/// The value is a comma-separated list (RFC 9110 §5.6.1), whose members
+/// split only at commas outside a quoted string (§5.6.4). Inside one, a
+/// backslash escapes the next byte, so `\"` doesn't end the string, and a
+/// string with no closing quote runs to the end of the value. A member is a
+/// `100-continue` expectation when its part before any `=` or `;`, trimmed
+/// of spaces and tabs, is `100-continue` in any letter case. So
+/// `x-note="a, 100-continue"` holds none.
 pub fn expects_100_continue(value: &str) -> bool {
-    value.split(',').any(|member| {
+    let is_100_continue = |member: &str| {
         let token = member.split(['=', ';']).next().unwrap_or(member);
         token
             .trim_matches([' ', '\t'])
             .eq_ignore_ascii_case("100-continue")
-    })
+    };
+    let mut start = 0;
+    let mut quoted = false;
+    let mut escaped = false;
+    for (at, byte) in value.bytes().enumerate() {
+        if escaped {
+            escaped = false;
+        } else if quoted {
+            match byte {
+                b'\\' => escaped = true,
+                b'"' => quoted = false,
+                _ => {}
+            }
+        } else if byte == b'"' {
+            quoted = true;
+        } else if byte == b',' {
+            // A comma is ASCII, so `at` is a char boundary.
+            if is_100_continue(&value[start..at]) {
+                return true;
+            }
+            start = at + 1;
+        }
+    }
+    is_100_continue(&value[start..])
 }
 
 const METHOD_EXPECTED: &str = "an HTTP method such as GET, POST or M-SEARCH (uppercase A-Z, 0-9 and -, starting with a letter)";
@@ -454,6 +481,31 @@ mod tests {
             "100 continue",
             "\"100-continue\"",
             "100-continue\r",
+        ] {
+            assert!(!expects_100_continue(value), "{value:?}");
+        }
+    }
+
+    /// RFC 9110 §5.6.1 and §5.6.4: a comma inside a quoted string doesn't
+    /// end a member, and a backslash there escapes the next byte.
+    #[test]
+    fn a_comma_inside_a_quoted_string_doesnt_split_the_list() {
+        for value in [
+            // A genuine member after the closing quote.
+            r#"x-note="alpha", 100-continue"#,
+            // An escaped backslash, then the closing quote, then a member.
+            r#"x-note="a\\", 100-continue"#,
+        ] {
+            assert!(expects_100_continue(value), "{value:?}");
+        }
+        for value in [
+            r#"x-note="alpha, 100-continue, beta""#,
+            // Escaped quotes don't end the string.
+            r#"x-note="a \"b, 100-continue\" c""#,
+            // An unterminated quoted string runs to the end.
+            r#"x-note="a, 100-continue"#,
+            // So does one whose only closing quote is escaped.
+            r#"x-note="a\", 100-continue"#,
         ] {
             assert!(!expects_100_continue(value), "{value:?}");
         }
