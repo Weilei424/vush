@@ -443,6 +443,9 @@
     - Handing many waiting hops their places at a new HTTP/2 connection's gate walked every place already granted for each new one, under the pool's lock: quadratic in the number of waiters. The gate now counts its granted places, which are always the front of its queue, and starts after them. In a local release build, 4,000 grants went from 2.2 ms to 60 µs, and 16,000 from 34.2 ms to 0.4 ms.
     - A request with no content could send `Expect: 100-continue`, which RFC 9110 §10.1.1 forbids. `vush validate` refuses a literal one with no body, an empty `body` or an empty `form`, and the executor refuses one whose encoded body is empty, as `invalid_request`, with nothing sent.
     - The hop record and the executor contract said only a hop that failed in `prepare` sends nothing. A hop that fails in `connect` hands nothing over either, and the docs now say so, so later metrics don't count such hops as wire requests.
+  - [x] Fixes from Codex's twenty-first review of Phase 2 (2026-12-05, on `c7dd945`):
+    - An HTTP/1.1 hop moved to `headers` only once hyper had written the head, but hyper commits to a request earlier, on its connection's own task. A deadline in between reported `timeout` in `connect`, with no connection, for a request hyper then sent, which broke the rule that a hop failing in `connect` sent nothing. The hop now enters `headers` when the pool hands hyper the request, as under HTTP/2, and goes back to `connect` only if hyper hands the request back unsent. So `connect` means nothing was sent, and `headers` means maybe sent: a hop that times out just after the hand-over, before hyper took the request, counts as maybe sent.
+    - The `Expect` check split its list on every comma, so `x-note="alpha, 100-continue, beta"` on a request without a body was refused, by `vush validate` and when sent. Commas inside a quoted string no longer split members, and a backslash in one escapes the next character (RFC 9110 §5.6).
   - [ ] Deferred, needing an h2 change or upgrade (a dependency change that needs approval):
     - Accept an HTTP/2 `204` or `304` to a request other than `HEAD` that declares a `content-length` above 0 and ends with an empty `DATA` frame. h2 0.4.20 refuses it.
     - Cap a stream's queued interim responses as they arrive. What one read queues before Vush sees the 17th is still cleared at once.
@@ -492,6 +495,7 @@
   - From P2.2: `setup` goes to the first hop that asks for the connection's setup times. Under a shared pool, that may not be the hop that waited for the connection.
   - From P2.4: decide whether to count the cookies a full jar evicts and the `Set-Cookie` values it ignores. Today nothing counts them.
   - From P2.5: `received` counts body bytes on the wire, past the limit too, and before decoding. Decide whether to report the kept and decoded sizes, and whether a body was decoded or truncated.
+  - From P2.7: a hop that failed in `prepare` or `connect` sent nothing, and one past `connect` may have. An HTTP/1.1 hop that times out just after the pool hands hyper its request counts as maybe sent, though hyper may then drop it unsent. Decide how wire counts report hops in `headers` that may not have reached the wire.
 - [ ] P6.3 Add optional sampled detailed events with redaction and finite capacity.
 - [ ] P6.4 Add assertions, performance thresholds, dropped-work thresholds and pass/fail policy.
 - [ ] P6.5 Add human-readable summary, versioned JSON output and deterministic exit-code mapping.
