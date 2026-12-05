@@ -205,7 +205,7 @@
     - **One builder per run:** `vush_http::Executors::new(&plan, test_dir)`. `BuildError::Unsupported` goes away.
     - **A session belongs to its executor** (answers P2.1's question). Another executor's session fails at once with `invalid_request` in `prepare`.
     - **Time bounds:** idle connections close after 90 s. Background connects are bounded by the longest attempt timeout of the requests the pool serves.
-    - **Retries** run in `vush_core::runner::run_step`, which sleeps through a `Timer` trait that core defines. A `5xx`, or any failure except `invalid_request`, `invalid_redirect` and `too_many_redirects`, is retried. Each attempt gets the full `timeout`, starts again from the original request, and uses the same session. There is no backoff after the last attempt.
+    - **Retries** run in `vush_core::runner::run_step`, which sleeps through a `Timer` trait that core defines. A `5xx`, or any failure except `invalid_request`, `invalid_redirect` and `too_many_redirects`, is retried. Codex's seventeenth review of Phase 2 added a status from 600 to 999. Each attempt gets the full `timeout`, starts again from the original request, and uses the same session. There is no backoff after the last attempt.
     - **Caps:** `retry.attempts` is at most 10 and `redirects` at most 20, checked by `vush validate`. A step records at most 210 hops.
     - **Deferred:** the waiting hops' real kind after a failed shared connect (P2.6), retry accounting against `rate` (P5.1), and any backoff other than a fixed one.
     - Final review (2026-11-17): under `pool: vu` each user also has its own TLS session cache (8 servers), so users never resume each other's sessions.
@@ -428,6 +428,10 @@
   - [x] Fixes from Codex's sixteenth review of Phase 2 (2026-12-04, on `ddaddbf`), all in tests:
     - The HTTP/2 headers-timeout test passed even when the hop gave up before its deadline. It now checks that the hop took at least its 300 ms.
     - The idle-sweep test measured both connections' idle time from after the second request, so a pause between the two requests could expire the first connection, correctly, and fail the test. The check that keeps them now counts from before the first request, and the check that closes them from after the second.
+  - [x] Fixes from Codex's seventeenth review of Phase 2 (2026-12-04, on `e226b17`):
+    - A `TRACE` request could carry the session's cookies, explicit credentials and a body, which RFC 9110 §9.3.8 forbids, because a server reflects `TRACE` back. The executor no longer adds the jar's cookies to a `TRACE`, on either version, or on a redirect that keeps `TRACE`. `vush validate` and the executor refuse a `TRACE` that sets `Authorization`, `Proxy-Authorization` or `Cookie`, or has a body.
+    - A status from 600 to 999 was taken as a final response and never retried. RFC 9110 §15 says to treat it as a server error, so opt-in retries now retry it like a `5xx`. The response keeps its real status.
+    - The HTTP/1.1 idle-sweep test had the same flaw as the HTTP/2 one fixed in the sixteenth review. It now counts the keep check from before the first request, and the close check from after the second.
   - [ ] Deferred, needing an h2 change or upgrade (a dependency change that needs approval):
     - Accept an HTTP/2 `204` or `304` to a request other than `HEAD` that declares a `content-length` above 0 and ends with an empty `DATA` frame. h2 0.4.20 refuses it.
     - Cap a stream's queued interim responses as they arrive. What one read queues before Vush sees the 17th is still cleared at once.
