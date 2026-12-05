@@ -1,0 +1,5 @@
+error: a TRACE request can't have a body
+  --> trace-body.yaml:11:11
+   = at scenarios[0].steps[0].request.json
+
+trace-body.yaml: not valid, 1 problem
