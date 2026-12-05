@@ -93,6 +93,19 @@ pub(super) struct H1Conn {
     owner: u64,
 }
 
+#[cfg(test)]
+impl H1Conn {
+    /// A connection on `sender`, as if a connect of the hop whose owner ID
+    /// is `owner` had made it.
+    pub(super) fn new(sender: h1::Sender, info: Arc<ConnInfo>, owner: u64) -> Self {
+        Self {
+            sender,
+            info,
+            owner,
+        }
+    }
+}
+
 /// A connection a hop under `http1` or `auto` can send on.
 pub(super) enum Lent {
     /// An HTTP/1.1 connection.
