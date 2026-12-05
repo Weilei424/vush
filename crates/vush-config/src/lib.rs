@@ -131,7 +131,9 @@ pub fn parse(text: &str, format: Format) -> Result<WorkloadPlan, Vec<ConfigError
                         | PlanErrorKind::InvalidHeaderName
                         | PlanErrorKind::HeaderNameTooLong
                         | PlanErrorKind::ForbiddenHeader
-                        | PlanErrorKind::RepeatedHostHeader) => (kind.to_string(), true),
+                        | PlanErrorKind::RepeatedHostHeader
+                        | PlanErrorKind::TraceCredentials
+                        | PlanErrorKind::TraceBody) => (kind.to_string(), true),
                         // Core dropped the rest, so the list gets the closing note.
                         PlanErrorKind::TooManyErrors => {
                             errors.mark_overflowed();
