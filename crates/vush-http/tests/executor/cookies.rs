@@ -18,8 +18,9 @@ use vush_http::{Executor, Session};
 
 use crate::common::{
     CountingListener, Echo, LOCALHOST, MIB, NO_DIR, RealClock, ReplyFuture, TIMEOUT, TestCa,
-    cookie_then_cut_body, echo, executor, failure, get, header_values, pairs, raw_cookie, reply,
-    response, settings, spawn_auto, spawn_gated_h1, spawn_h1, spawn_raw, spawn_tls, trusting,
+    cookie_then_cut_body, echo, executor, failure, get, header_values, method, pairs, raw_cookie,
+    reply, response, settings, spawn_auto, spawn_gated_h1, spawn_h1, spawn_raw, spawn_tls,
+    trusting,
 };
 
 const H2_AND_H1: &[&[u8]] = &[b"h2", b"http/1.1"];
@@ -307,6 +308,88 @@ async fn the_requests_own_cookie_wins_on_names() {
     request.headers = pairs(&[("Cookie", "a=req")]);
     let hop = executor.send(&mut session, &request, TIMEOUT).await;
     assert_eq!(seen(&hop), ["a=req; b=jar"]);
+}
+
+/// The routes of the TRACE tests: `/set` sets `a=1`, `/trace-set` sets
+/// `t=1`, `/kept` redirects to `/echo` with `307` and `/seen` with `303`.
+fn trace_routes() -> impl Fn(Request<Incoming>) -> ReplyFuture + Send + Sync + 'static {
+    cookie_routes(&[
+        ("/set", 200, &[("set-cookie", "a=1")]),
+        ("/trace-set", 200, &[("set-cookie", "t=1")]),
+        ("/kept", 307, &[("location", "/echo")]),
+        ("/seen", 303, &[("location", "/echo")]),
+    ])
+}
+
+/// A `TRACE` to `url`.
+fn trace(url: String) -> HttpRequest {
+    let mut request = get(url);
+    request.method = method("TRACE");
+    request
+}
+
+/// RFC 9110 §9.3.8: a client must not send stored cookies in a `TRACE`
+/// request. On each transport, a session whose jar holds a cookie for the
+/// URL sends a `TRACE` with no `Cookie`, a `GET` after it still sends the
+/// cookie, and the `Set-Cookie` of a `TRACE`'s response is stored as on any
+/// other.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_trace_request_never_gets_the_jars_cookies() {
+    for version in [HttpVersion::Http1, HttpVersion::Http2] {
+        let addr = spawn_auto(trace_routes()).await;
+        let executor = executor(version);
+        let mut session = executor.new_session();
+        go(&executor, &mut session, format!("http://{addr}/set")).await;
+
+        let traced = executor
+            .send(&mut session, &trace(format!("http://{addr}/echo")), TIMEOUT)
+            .await;
+        assert_eq!(Echo::of(&traced).method, "TRACE", "{version:?}");
+        assert!(seen(&traced).is_empty(), "{version:?}");
+
+        let control = go(&executor, &mut session, format!("http://{addr}/echo")).await;
+        assert_eq!(seen(&control), ["a=1"], "{version:?}");
+
+        let stored = executor
+            .send(
+                &mut session,
+                &trace(format!("http://{addr}/trace-set")),
+                TIMEOUT,
+            )
+            .await;
+        assert_eq!(header_values(response(&stored), "set-cookie"), [b"t=1"]);
+        let next = go(&executor, &mut session, format!("http://{addr}/echo")).await;
+        assert_eq!(seen(&next), ["a=1; t=1"], "{version:?}");
+    }
+}
+
+/// Each hop is readied on its own: a `307` keeps `TRACE`, so its next hop
+/// gets no cookie either, and a `303` turns it into a `GET`, which gets the
+/// jar's cookies as usual.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_redirected_trace_gets_cookies_only_as_a_get() {
+    for version in [HttpVersion::Http1, HttpVersion::Http2] {
+        let addr = spawn_auto(trace_routes()).await;
+        let executor = executor(version);
+        let mut session = executor.new_session();
+        go(&executor, &mut session, format!("http://{addr}/set")).await;
+
+        for (path, method, cookies) in [("/kept", "TRACE", vec![]), ("/seen", "GET", vec!["a=1"])] {
+            let result = run_attempt(
+                &executor,
+                &RealClock,
+                &mut session,
+                &trace(format!("http://{addr}{path}")),
+                TIMEOUT,
+                5,
+            )
+            .await;
+            assert_eq!(result.record.hops().len(), 2, "{version:?}: {path}");
+            let last = Echo::of_response(result.response.as_ref().expect("a response"));
+            assert_eq!(last.method, method, "{version:?}: {path}");
+            assert_eq!(last.values("cookie"), cookies, "{version:?}: {path}");
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
