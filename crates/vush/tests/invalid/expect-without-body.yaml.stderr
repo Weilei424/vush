@@ -1,0 +1,5 @@
+error: a request without a body can't expect 100-continue
+  --> expect-without-body.yaml:13:21
+   = at scenarios[0].steps[0].request.headers.Expect
+
+expect-without-body.yaml: not valid, 1 problem
