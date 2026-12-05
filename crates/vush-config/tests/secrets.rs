@@ -85,6 +85,17 @@ fn a_secret_in_any_value_never_reaches_an_error() {
             "method: GET, path: /, retry: {attempts: 2, backoff: @}",
             None,
         ),
+        (
+            r#"method: TRACE, path: /, headers: {Authorization: "Bearer @"}"#,
+            Some("headers.Authorization"),
+        ),
+        (
+            r#"method: TRACE, path: /, headers: {cookie: "s=@"}"#,
+            Some("headers.cookie"),
+        ),
+        ("method: TRACE, path: /, body: @", Some("body")),
+        ("method: TRACE, path: /, json: {a: @}", Some("json")),
+        ("method: TRACE, path: /, form: {a: @}", Some("form")),
     ];
     for (fields, key) in requests {
         let text = document("", "", "", &request(fields));
