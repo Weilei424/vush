@@ -77,6 +77,23 @@ fn is_reg_name_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || b"-._~!$&'()*+,;=".contains(&byte)
 }
 
+/// Whether an `Expect` header value holds a `100-continue` expectation,
+/// which RFC 9110 §10.1.1 says a request without content must not send.
+/// `vush validate` and the HTTP client both check an `Expect` with this, so
+/// they agree on every value.
+///
+/// The value is a comma-separated list. A member is a `100-continue`
+/// expectation when its part before any `=` or `;`, trimmed of spaces and
+/// tabs, is `100-continue` in any letter case.
+pub fn expects_100_continue(value: &str) -> bool {
+    value.split(',').any(|member| {
+        let token = member.split(['=', ';']).next().unwrap_or(member);
+        token
+            .trim_matches([' ', '\t'])
+            .eq_ignore_ascii_case("100-continue")
+    })
+}
+
 const METHOD_EXPECTED: &str = "an HTTP method such as GET, POST or M-SEARCH (uppercase A-Z, 0-9 and -, starting with a letter)";
 
 /// One step of a step list.
@@ -408,6 +425,37 @@ mod tests {
             "h::80",
         ] {
             assert!(!is_host_and_port(host), "{host:?}");
+        }
+    }
+
+    #[test]
+    fn a_100_continue_member_is_found_in_any_case_and_place() {
+        for value in [
+            "100-continue",
+            "100-Continue",
+            "100-CONTINUE",
+            " \t100-continue\t ",
+            "foo, 100-Continue",
+            "100-continue,foo",
+            "foo,,100-continue",
+            "100-continue=1",
+            "100-continue ; x=1",
+            "foo=bar, 100-continue;q",
+        ] {
+            assert!(expects_100_continue(value), "{value:?}");
+        }
+        for value in [
+            "",
+            "foo",
+            "foo=100-continue",
+            "foo; 100-continue",
+            "x100-continue",
+            "100-continuex",
+            "100 continue",
+            "\"100-continue\"",
+            "100-continue\r",
+        ] {
+            assert!(!expects_100_continue(value), "{value:?}");
         }
     }
 
