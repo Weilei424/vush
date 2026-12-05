@@ -96,6 +96,14 @@ fn a_secret_in_any_value_never_reaches_an_error() {
         ("method: TRACE, path: /, body: @", Some("body")),
         ("method: TRACE, path: /, json: {a: @}", Some("json")),
         ("method: TRACE, path: /, form: {a: @}", Some("form")),
+        (
+            r#"method: GET, path: /, headers: {Expect: "100-continue, x=@"}"#,
+            Some("headers.Expect"),
+        ),
+        (
+            r#"method: POST, path: /, body: "", headers: {expect: "100-continue; @"}"#,
+            Some("headers.expect"),
+        ),
     ];
     for (fields, key) in requests {
         let text = document("", "", "", &request(fields));
