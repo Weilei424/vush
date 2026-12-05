@@ -184,6 +184,31 @@ async fn auto_over_tls_requests_arrive_as_today() {
     assert_eq!(seen, expected);
 }
 
+/// A `TRACE` can't have a body (RFC 9110 §9.3.8), and RFC 9110 §8.6 says a
+/// request with no content, whose method expects none, shouldn't send a
+/// `content-length`. None arrives on either version, though hyper's HTTP/2
+/// rule would send `content-length: 0`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_trace_arrives_with_no_content_length() {
+    let http1 = spawn_h1(wire).await;
+    let http2 = spawn_auto(wire).await;
+    for (version, addr, headers) in [
+        (
+            HttpVersion::Http1,
+            http1,
+            strings(&[USER_AGENT, "host: 127.0.0.1:PORT"]),
+        ),
+        (HttpVersion::Http2, http2, strings(&[USER_AGENT])),
+    ] {
+        let mut request = get(format!("http://{addr}/p"));
+        request.method = method("TRACE");
+        let seen = Wire::of(&send(&executor(version), &request).await);
+        assert_eq!(seen.method, "TRACE", "{version:?}");
+        assert_eq!(seen.headers, headers, "{version:?}");
+        assert!(seen.body.is_empty(), "{version:?}");
+    }
+}
+
 /// What the server receives for a request whose header values have spaces
 /// and tabs around them, and inside one, from `executor` to `base`.
 async fn padded(executor: &Executor, base: &str) -> Vec<String> {
