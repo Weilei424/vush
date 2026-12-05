@@ -175,6 +175,7 @@ With `decompress: true`, Vush asks for compressed bodies and decodes them.
 - A gzip body of up to 1024 members decodes as one body. A body with more members is corrupt.
 - These checks apply to what is decoded before the limit: the gzip checksum and length, the brotli end marker, a corrupt stream, bytes after the end and the member cap. Once the limit cuts a body, the rest is read to the end but neither decoded nor checked, so nothing after the cut can make the hop fail as corrupt.
 - A response with no body, such as the answer to a `HEAD`, has nothing to decode.
+- A `206 Partial Content` body is never decoded, whatever its `Content-Encoding`, `multipart/byteranges` included. A range is a slice of the encoded bytes, not a stream that decodes on its own (RFC 9110 §14.1.2), so it is kept as received.
 
 With `decompress: false`, nothing is asked for and nothing is decoded. A request's own `Accept-Encoding` is still sent, and its body comes back as received.
 
