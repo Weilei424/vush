@@ -12,8 +12,8 @@ use vush_core::protocol::{Failure, FailureKind, FailureStage, JsonValue};
 use vush_http::Executor;
 
 use crate::common::{
-    CountingListener, HEAD_BUFFER_BYTES, LOCALHOST, MIB, NO_DIR, TIMEOUT, TestCa, close_after_head,
-    echo, executor, failure, garbage_status, get, h2_204_of_length_0_with_data,
+    CountingListener, Echo, HEAD_BUFFER_BYTES, LOCALHOST, MIB, NO_DIR, TIMEOUT, TestCa,
+    close_after_head, echo, executor, failure, garbage_status, get, h2_204_of_length_0_with_data,
     h2_204_then_trailers, h2_204_with_data, h2_204_with_two_data_frames,
     h2_304_of_length_80_then_data, h2_304_of_length_80_then_protocol_reset, h2_304_then_trailers,
     h2_304_with_data, h2_no_error_reset_after_one_frame, h2_reset_after_one_frame, head_of_1_mb,
@@ -564,6 +564,65 @@ async fn a_trace_with_credentials_or_a_body_sends_nothing() {
         }
     }
     assert_eq!(listener.accepted().await, 0);
+}
+
+/// RFC 9110 §10.1.1: a request without content can't send a 100-continue
+/// expectation. On each transport, an `Expect` that holds one, in any
+/// letter case and anywhere in a list, with no body or an empty one, fails
+/// as `invalid_request` in `prepare` with its fixed text, and nothing
+/// reaches the server.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_expect_without_content_sends_nothing() {
+    let listener = CountingListener::bind().await;
+    let mut cases = Vec::new();
+    for (name, value) in [
+        ("Expect", "100-continue"),
+        ("expect", "100-Continue"),
+        ("EXPECT", "foo, 100-Continue"),
+    ] {
+        for body in [None, Some(HttpBody::Text(String::new()))] {
+            let mut request = get(format!("http://{}/", listener.addr));
+            request.method = method("POST");
+            request.headers = pairs(&[("X-A", "v"), (name, value)]);
+            request.body = body;
+            cases.push(request);
+        }
+    }
+    for version in [HttpVersion::Http1, HttpVersion::Http2] {
+        let executor = executor(version);
+        for request in &cases {
+            let hop = send(&executor, request).await;
+            assert_eq!(
+                hop.outcome.as_ref().err(),
+                Some(&Failure {
+                    kind: FailureKind::InvalidRequest,
+                    stage: FailureStage::Prepare,
+                    message: "a request without a body can't expect 100-continue",
+                }),
+                "{version:?}: {request:?}"
+            );
+            assert_eq!(hop.sizes.sent, 0, "{version:?}");
+            assert_eq!(hop.connection, None, "{version:?}");
+        }
+    }
+    assert_eq!(listener.accepted().await, 0);
+}
+
+/// The control for [`an_expect_without_content_sends_nothing`]: with
+/// content, the request goes out on each transport, and the server sees
+/// its `Expect` and its body.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_expect_with_content_is_sent() {
+    let addr = spawn_auto(echo).await;
+    for version in [HttpVersion::Http1, HttpVersion::Http2] {
+        let mut request = get(format!("http://{addr}/"));
+        request.method = method("POST");
+        request.headers = pairs(&[("Expect", "foo, 100-Continue")]);
+        request.body = Some(HttpBody::Text("x".to_owned()));
+        let seen = Echo::of(&send(&executor(version), &request).await);
+        assert_eq!(seen.values("expect"), ["foo, 100-Continue"], "{version:?}");
+        assert_eq!(seen.body, b"x", "{version:?}");
+    }
 }
 
 fn with_distinct_headers(url: String, count: usize) -> HttpRequest {
