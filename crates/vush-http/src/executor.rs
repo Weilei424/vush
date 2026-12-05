@@ -494,10 +494,12 @@ impl Executor {
         // body fails or runs out of time keeps them. The response keeps its
         // `Set-Cookie` headers.
         if let Some((jar, target)) = jar {
-            let now = SystemTime::now();
-            for value in head.headers().get_all(SET_COOKIE) {
-                jar.store(value.as_bytes(), target, now);
-            }
+            let values = head.headers().get_all(SET_COOKIE);
+            jar.store(
+                values.iter().map(HeaderValue::as_bytes),
+                target,
+                SystemTime::now(),
+            );
         }
 
         let (parts, mut body) = head.into_parts();
