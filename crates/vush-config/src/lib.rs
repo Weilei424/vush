@@ -120,6 +120,7 @@ pub fn parse(text: &str, format: Format) -> Result<WorkloadPlan, Vec<ConfigError
                         | PlanErrorKind::NonFiniteNumber
                         | PlanErrorKind::ControlCharacterInHeader
                         | PlanErrorKind::InvalidHostHeader
+                        | PlanErrorKind::ExpectWithoutBody
                         | PlanErrorKind::UnsupportedScheme
                         | PlanErrorKind::CredentialsInUrl
                         | PlanErrorKind::QueryInBaseUrl
