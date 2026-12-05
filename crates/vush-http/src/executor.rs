@@ -403,8 +403,8 @@ impl Executor {
         // `prepare` is done, so the hop is waiting for a connection: its own
         // connect, a pooled one, another hop's connect, or a free stream. The
         // pool moves the marker to `headers` when it hands the request over:
-        // through the request's mark under HTTP/1.1, when hyper writes the
-        // head, and itself under HTTP/2, when h2 takes the request.
+        // under HTTP/1.1 when it hands hyper the request, and under HTTP/2
+        // when h2 takes it. Every move is on this hop's task.
         let marker = Arc::new(StageMarker::new());
         marker.set(FailureStage::Connect);
         let hop = self.drive(sending, &marker, deadline, progress, jar);
@@ -415,8 +415,8 @@ impl Executor {
                 biased;
                 outcome = &mut hop => outcome,
                 () = tokio::time::sleep_until(deadline.into()) => {
-                    // Read before the hop is dropped, so nothing dropped
-                    // with it can move the marker first.
+                    // The hop isn't polled again, so the marker stays where
+                    // its last poll left it.
                     return Err(timeout(marker.get()));
                 }
             },
