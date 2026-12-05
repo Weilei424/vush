@@ -2,21 +2,30 @@
 //!
 //! `exchange` owns each hop's marker. The marker starts at `connect` once
 //! `prepare` is done, and moves to `headers` when the pool hands the hop's
-//! request to a connection: under HTTP/1.1 through the request's mark when
-//! hyper writes the head (see [`Unwritten`]), and under HTTP/2 when the pool
-//! hands h2 the request, which needs no mark. It moves to `body` when the
-//! head arrives.
+//! request to a connection: under HTTP/1.1 when it hands hyper the request,
+//! and under HTTP/2 when h2 takes it. It moves to `body` when the head
+//! arrives.
 //!
-//! A marker only moves forward, in the order `prepare`, `connect`, `headers`,
-//! `body`, so a move that comes late can't take a hop back to an earlier
-//! stage.
+//! The HTTP/1.1 move comes at the hand-over, the last point Vush controls,
+//! because hyper may commit to the request at any moment after, on its
+//! connection's own task, unseen. So `connect` means the request is known
+//! unsent, and `headers` that it was handed over and may have been sent. A
+//! hop that runs out of time after the hand-over, before hyper took the
+//! request, is in `headers` though hyper then drops the request unsent: an
+//! over-count, never an under-count.
+//!
+//! A marker moves forward, in the order `prepare`, `connect`, `headers`,
+//! `body`, with one exception: a request a connection hands back unsent takes
+//! the hop from `headers` back to `connect` (see [`StageMarker::unsent`]).
+//! Every move is made on the hop's own task, so that move back can't race
+//! with another.
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use vush_core::protocol::FailureStage;
 
-/// A hop's current stage. It only moves forward.
+/// A hop's current stage. It only moves forward, except through
+/// [`StageMarker::unsent`].
 pub(crate) struct StageMarker(AtomicU8);
 
 impl StageMarker {
@@ -30,60 +39,25 @@ impl StageMarker {
         self.0.fetch_max(encode(stage), Ordering::Relaxed);
     }
 
+    /// Moves `headers` back to `connect`, and leaves every other stage
+    /// where it is. Called only from the hop's own task, for a request a
+    /// connection handed back unsent, so the hop's request is known unsent
+    /// again.
+    pub(crate) fn unsent(&self) {
+        let _ = self.0.compare_exchange(
+            encode(FailureStage::Headers),
+            encode(FailureStage::Connect),
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        );
+    }
+
     pub(crate) fn get(&self) -> FailureStage {
         match self.0.load(Ordering::Relaxed) {
             0 => FailureStage::Prepare,
             1 => FailureStage::Connect,
             2 => FailureStage::Headers,
             _ => FailureStage::Body,
-        }
-    }
-}
-
-/// A mark an HTTP/1.1 request carries in its extensions. It serves HTTP/1.1
-/// only: under HTTP/2 the pool moves the marker itself. hyper drops a
-/// request's extensions once it has written the head into the connection's
-/// buffer. When the last copy of the mark drops, the hop's marker moves to
-/// `headers`, unless the mark was disarmed.
-///
-/// A request hyper hands back unsent keeps its extensions. The pool disarms
-/// its mark before it drops it, so the hop stays in `connect`. The next
-/// HTTP/1.1 connection the hop tries is handed a copy with a mark of its
-/// own.
-#[derive(Clone)]
-pub(crate) struct Unwritten {
-    mark: Arc<OnWritten>,
-}
-
-struct OnWritten {
-    marker: Arc<StageMarker>,
-    /// Cleared by [`Unwritten::disarm`].
-    armed: AtomicBool,
-}
-
-impl Unwritten {
-    /// A mark that moves `marker` to `headers` when its last copy drops.
-    pub(crate) fn new(marker: Arc<StageMarker>) -> Self {
-        Self {
-            mark: Arc::new(OnWritten {
-                marker,
-                armed: AtomicBool::new(true),
-            }),
-        }
-    }
-
-    /// Makes the mark leave its marker alone when its last copy drops, for a
-    /// request that drops without having reached a connection.
-    pub(crate) fn disarm(&self) {
-        self.mark.armed.store(false, Ordering::Relaxed);
-    }
-}
-
-/// Moves the marker once the request has left hyper's hands.
-impl Drop for OnWritten {
-    fn drop(&mut self) {
-        if *self.armed.get_mut() {
-            self.marker.set(FailureStage::Headers);
         }
     }
 }
@@ -125,32 +99,26 @@ mod tests {
     }
 
     #[test]
-    fn a_dropped_mark_moves_its_marker_to_headers() {
-        let marker = Arc::new(StageMarker::new());
-        marker.set(FailureStage::Connect);
-        let mark = Unwritten::new(marker.clone());
-        let copy = mark.clone();
-        drop(mark);
+    fn unsent_takes_headers_back_to_connect() {
+        let marker = StageMarker::new();
+        marker.set(FailureStage::Headers);
+        marker.unsent();
         assert_eq!(marker.get(), FailureStage::Connect);
-        drop(copy);
-        assert_eq!(marker.get(), FailureStage::Headers);
-
-        let marker = Arc::new(StageMarker::new());
-        let mark = Unwritten::new(marker.clone());
-        marker.set(FailureStage::Body);
-        drop(mark);
-        assert_eq!(marker.get(), FailureStage::Body);
+        marker.set(FailureStage::Headers);
+        assert_eq!(marker.get(), FailureStage::Headers, "it moves on again");
     }
 
     #[test]
-    fn a_disarmed_mark_leaves_its_marker_where_it_is() {
-        let marker = Arc::new(StageMarker::new());
-        marker.set(FailureStage::Connect);
-        let mark = Unwritten::new(marker.clone());
-        let copy = mark.clone();
-        copy.disarm();
-        drop(copy);
-        drop(mark);
-        assert_eq!(marker.get(), FailureStage::Connect);
+    fn unsent_leaves_every_other_stage_alone() {
+        for stage in [
+            FailureStage::Prepare,
+            FailureStage::Connect,
+            FailureStage::Body,
+        ] {
+            let marker = StageMarker::new();
+            marker.set(stage);
+            marker.unsent();
+            assert_eq!(marker.get(), stage);
+        }
     }
 }
