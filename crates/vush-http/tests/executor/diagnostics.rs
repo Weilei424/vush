@@ -132,6 +132,24 @@ async fn invalid_requests_never_show_the_canary() {
             assert_clean(&hop);
         }
     }
+
+    // A request without content fails on an `Expect` that holds
+    // `100-continue`, which carries the canary in its list.
+    for body in [None, Some(HttpBody::Text(String::new()))] {
+        let mut expecting = with_canary(get(format!("http://127.0.0.1:1/{CANARY}")), body);
+        expecting
+            .headers
+            .push(("Expect".into(), format!("100-continue; {CANARY}")));
+        assert_clean_text(&format!("{expecting:?}"));
+        let hop = send(&executor, &expecting).await;
+        assert_eq!(failure(&hop), invalid);
+        let message = hop.outcome.as_ref().err().map(|failure| failure.message);
+        assert_eq!(
+            message,
+            Some("a request without a body can't expect 100-continue")
+        );
+        assert_clean(&hop);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
