@@ -39,6 +39,8 @@ use crate::protocol::http::{HttpHop, HttpRequest, HttpResponse};
 ///    user live in the session. `send` stores every `Set-Cookie` from the
 ///    response in the session, including on a `3xx`. Under `cookies: false`,
 ///    the session keeps none, and it never holds more than `max_cookies`.
+///    A `TRACE` request never carries the session's cookies, as RFC 9110
+///    §9.3.8 asks, though its response's `Set-Cookie` is stored.
 /// 6. **Sessions.** `new_session` makes the state for one user or one hook
 ///    run. A copy made with `clone` has its own cookies, while a pool held for
 ///    `pool: vu` may be shared between copies. Core relies on this for
