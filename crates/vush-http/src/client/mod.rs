@@ -41,8 +41,11 @@
 //!   with its runtime or by a panic, lets its wait's hop go, or under
 //!   `http2` every hop waiting on it, and they connect anew.
 //! - **Sending over HTTP/1.1.** The hop hands hyper a copy of its request,
-//!   with hyper's `try_send_request`, and its [`Handed`] names the
-//!   connection from then on.
+//!   with hyper's `try_send_request`. In the same poll, just before, it
+//!   moves to `headers`, and its [`Handed`] names the connection from then
+//!   on. hyper may commit to the request at any moment after, on the
+//!   connection's own task, where the hop can't see it, so the hand-over is
+//!   the last point at which the hop knows its request unsent.
 //! - **Sending over HTTP/2.** The hop waits at the connection's stream gate,
 //!   in `connect` and naming no connection. In the poll that gives it a
 //!   slot, it hands h2 its request, so a hop that ends while it waits never
@@ -56,14 +59,18 @@
 //!   the request that hyper or h2 is handed is built before the check, and
 //!   under HTTP/2 before the wait at the gate, so a deadline that passes
 //!   while the copy is made stops the request too: only the hand-over
-//!   follows the check.
+//!   follows the check. A hop whose deadline passes after the hand-over is
+//!   in `headers` and names its connection, even when hyper then finds the
+//!   hop gone before it takes the request, and drops it unsent: an
+//!   over-count of requests maybe sent, never an under-count.
 //! - **Unsent requests.** A request that never reached its connection, because
 //!   the connection closed, died, or was retired by a `GOAWAY`, goes to
 //!   another connection, or fails the hop as `connection_closed` in
-//!   `connect`, as [`after_unsent`] says. A `GOAWAY`, a connection error, or
-//!   the connection's task dropping with its runtime retires an HTTP/2
-//!   connection: it leaves its origin and its gate closes, while its open
-//!   streams go on.
+//!   `connect`, as [`after_unsent`] says. A request hyper hands back unsent
+//!   first takes its hop back to `connect`, naming no connection. A
+//!   `GOAWAY`, a connection error, or the connection's task dropping with
+//!   its runtime retires an HTTP/2 connection: it leaves its origin and its
+//!   gate closes, while its open streams go on.
 //! - **Returning.** When an HTTP/1.1 body yields its end, its connection goes
 //!   to the longest-waiting hop, or else to the idle list. One still writing
 //!   its request, because the server answered early, goes back from a task
@@ -115,7 +122,7 @@ use crate::body::CountingBody;
 use crate::classify::{classify, timeout};
 use crate::connector::{ConnInfo, Connector};
 use crate::executor::IDLE_TIMEOUT;
-use crate::stage::{StageMarker, Unwritten};
+use crate::stage::StageMarker;
 use crate::text;
 
 /// The error of a response body.
@@ -123,9 +130,9 @@ pub(crate) type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
 /// What a hop lends the pool for one `send`.
 pub(crate) struct Hop<'a> {
-    /// The hop's stage. Under HTTP/1.1, the request's mark moves it to
-    /// `headers` when hyper writes the head. Under HTTP/2, the pool moves it
-    /// when h2 takes the request.
+    /// The hop's stage. The pool moves it to `headers` when it hands the
+    /// request over, to hyper under HTTP/1.1 or to h2 under HTTP/2, and
+    /// back to `connect` when hyper hands the request back unsent.
     pub marker: &'a Arc<StageMarker>,
     /// The body bytes handed to hyper or h2 so far.
     pub sent: &'a Arc<AtomicU64>,
@@ -201,8 +208,9 @@ impl Pool {
     /// `hop.sent` counts the body bytes handed over, and `hop.handed` names
     /// the connection from the moment the request is handed to it, with the
     /// connection's setup if no hop took it first. The hop's marker moves to
-    /// `headers` then: under HTTP/1.1 through the request's mark, when hyper
-    /// writes the head, and under HTTP/2 when h2 takes the request.
+    /// `headers` then: under HTTP/1.1 when the pool hands hyper the request,
+    /// and under HTTP/2 when h2 takes it. So `headers` means handed over,
+    /// and maybe sent, and `connect` means unsent.
     ///
     /// A connect failure is the connector's own. A failure after the
     /// request was handed over is classified in `headers`.
@@ -275,9 +283,12 @@ impl Pool {
     /// ready for it, and waits for the head. hyper is handed a copy, shaped
     /// for HTTP/1.1 (see [`h1_request`]). A hop whose deadline has passed by
     /// then hands it nothing and fails as `timeout` in `connect`, and the
-    /// connection, unused, goes back to the pool. It gives `None` when the
-    /// request never reached the connection and [`after_unsent`] sends the
-    /// hop on to another.
+    /// connection, unused, goes back to the pool. Otherwise, in the same
+    /// poll, the hop moves to `headers` and names the connection, then hands
+    /// hyper the copy, which hyper may send from then on. A copy hyper hands
+    /// back unsent takes the hop back to `connect`, naming no connection. It
+    /// gives `None` when the request never reached the connection and
+    /// [`after_unsent`] sends the hop on to another.
     async fn try_h1(
         &self,
         key: &Key,
@@ -297,15 +308,16 @@ impl Pool {
         };
         let copy = h1_request(request, hop);
         if hop.expired() {
-            // The copy drops without moving the hop to `headers`.
-            disarm(&copy);
             self.put(key.clone(), conn);
             return Err(timeout(FailureStage::Connect));
         }
+        // Before hyper has the copy, in the poll that hands it over: hyper
+        // may commit to it on the connection's own task at any moment after.
         *hop.handed = Some(Handed {
             info: conn.info.clone(),
             setup: conn.info.take_setup(),
         });
+        hop.marker.set(FailureStage::Headers);
         match conn.sender.send(copy).await {
             Ok(head) => {
                 let lease = Lease {
@@ -320,10 +332,10 @@ impl Pool {
                     })
                 })))
             }
-            Err(h1::Refused::Unsent(back)) => {
+            Err(h1::Refused::Unsent) => {
+                // Known unsent, so the hop is back in `connect`.
                 *hop.handed = None;
-                // The copy drops without moving the hop to `headers`.
-                disarm(&back);
+                hop.marker.unsent();
                 after_unsent(fresh, false).map_or(Ok(None), Err)
             }
             Err(h1::Refused::Failed(error)) => Err(classify(&error, FailureStage::Headers)),
@@ -474,8 +486,7 @@ fn origin(uri: &Uri) -> Option<Key> {
 }
 
 /// The copy of `request` an HTTP/1.1 connection is handed, shaped by
-/// [`h1::shape`]. Its body counts into `hop.sent` as hyper pulls it, and its
-/// mark moves `hop.marker` to `headers` when hyper writes the head. The hop
+/// [`h1::shape`]. Its body counts into `hop.sent` as hyper pulls it. The hop
 /// keeps `request`, so that if the connection hands the copy back unsent,
 /// another connection can take it, under HTTP/1.1 or HTTP/2.
 fn h1_request(request: &Request<Bytes>, hop: &Hop<'_>) -> Request<CountingBody> {
@@ -486,17 +497,7 @@ fn h1_request(request: &Request<Bytes>, hop: &Hop<'_>) -> Request<CountingBody> 
     *copy.version_mut() = request.version();
     *copy.headers_mut() = request.headers().clone();
     h1::shape(&mut copy);
-    copy.extensions_mut()
-        .insert(Unwritten::new(hop.marker.clone()));
     copy
-}
-
-/// Disarms the mark of `request`, a copy that never reached hyper's
-/// connection, so it drops without moving the hop to `headers`.
-fn disarm(request: &Request<CountingBody>) {
-    if let Some(mark) = request.extensions().get::<Unwritten>() {
-        mark.disarm();
-    }
 }
 
 /// A connection a hop holds until hyper is ready for its request. If the
@@ -629,6 +630,7 @@ mod tests {
     use bytes::Bytes;
     use http::{Request, Response};
     use http_body_util::{BodyExt, Full};
+    use hyper::client::conn::http1::Connection;
     use hyper::service::service_fn;
     use hyper_util::rt::{TokioExecutor, TokioIo};
     use rustls::RootCertStore;
@@ -638,7 +640,7 @@ mod tests {
     use vush_core::protocol::{Failure, FailureKind, FailureStage};
 
     use super::*;
-    use crate::connector::Connector;
+    use crate::connector::{Conn, Connector};
     use crate::executor::IDLE_TIMEOUT;
     use crate::stage::StageMarker;
     use crate::tls::{Verification, client_config};
@@ -791,10 +793,10 @@ mod tests {
 
     /// A hop whose deadline has passed by the time its connection is free
     /// hands it nothing: it fails as `timeout` in `connect`, names no
-    /// connection, and its marker stays in `connect`, so under HTTP/1.1 the
-    /// request copy it dropped was disarmed. Under HTTP/1.1 the connection,
-    /// unused, goes back to the pool, where the next hop takes it. Under
-    /// HTTP/2 the slot goes on, so the next hop gets the server's one stream.
+    /// connection, and its marker stays in `connect`. Under HTTP/1.1 the
+    /// connection, unused, goes back to the pool, where the next hop takes
+    /// it. Under HTTP/2 the slot goes on, so the next hop gets the server's
+    /// one stream.
     async fn an_expired_hop_hands_nothing_over(version: HttpVersion) {
         let (addr, requests) = spawn_counted(version).await;
         let pool = pool(version);
@@ -838,6 +840,138 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn an_expired_hop_hands_an_http2_stream_nothing() {
         an_expired_hop_hands_nothing_over(HttpVersion::Http2).await;
+    }
+
+    /// Polls `future` once.
+    async fn poll_once<F: Future + Unpin>(future: &mut F) -> Poll<F::Output> {
+        std::future::poll_fn(|cx| Poll::Ready(Pin::new(&mut *future).poll(cx))).await
+    }
+
+    /// hyper's future for an HTTP/1.1 connection the test drives by hand.
+    type ByHand = Pin<Box<Connection<Conn, CountingBody>>>;
+
+    /// An HTTP/1.1 connection to `listener`, made by `pool`'s connector, that
+    /// no task serves: the test drives hyper's connection future by hand.
+    /// It gives the connection, as if no hop's connect had made it, its
+    /// future, and the server's end. The future has been polled once, so
+    /// hyper is ready for a request: its sender is ready only once the
+    /// connection's task has asked for one. Nothing polls it again until the
+    /// test does.
+    async fn by_hand(pool: &Pool, listener: &TcpListener) -> (H1Conn, ByHand, TcpStream) {
+        let addr = listener.local_addr().unwrap();
+        let conn = pool
+            .shared
+            .connector
+            .connect_to(format!("http://{addr}/").parse().unwrap())
+            .await
+            .unwrap();
+        let (server, _) = listener.accept().await.unwrap();
+        let info = conn.info();
+        let (sender, connection) = h1::unspawned(conn).await.unwrap();
+        let mut connection = Box::pin(connection);
+        assert!(poll_once(&mut connection).await.is_pending());
+        (H1Conn::new(sender, info, u64::MAX), connection, server)
+    }
+
+    /// A listener on 127.0.0.1 that serves nothing by itself.
+    async fn listener() -> TcpListener {
+        TcpListener::bind((IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+            .await
+            .unwrap()
+    }
+
+    /// Codex's case, made deterministic. hyper's connection task commits to
+    /// an HTTP/1.1 request on its own, when it takes the request from its
+    /// channel, at a moment the hop can't see. So the hop is in `headers`,
+    /// and names its connection, from the poll that hands hyper the
+    /// request. Here the connection's task is driven by hand: the hop takes
+    /// the idle connection, hands hyper its request and waits for its head,
+    /// and the task hasn't run since. The hop is then dropped, as its
+    /// timeout would drop it, and hyper finds the request cancelled when it
+    /// takes it, so it closes the connection and sends nothing: a hop
+    /// reported as maybe sent that wasn't, an over-count.
+    #[tokio::test]
+    async fn an_http1_hop_is_in_headers_once_hyper_is_handed_its_request() {
+        let listener = listener().await;
+        let pool = pool(HttpVersion::Http1);
+        let (conn, mut connection, mut server) = by_hand(&pool, &listener).await;
+        let id = conn.info.id;
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        pool.put(origin(&url.parse().unwrap()).unwrap(), conn);
+
+        let marker = Arc::new(StageMarker::new());
+        marker.set(FailureStage::Connect);
+        let sent = Arc::new(AtomicU64::new(0));
+        let mut handed = None;
+        let hop = Hop {
+            marker: &marker,
+            sent: &sent,
+            handed: &mut handed,
+            deadline: None,
+        };
+        let request = Request::get(&url).body(Bytes::new()).unwrap();
+        let mut sending = Box::pin(pool.send(request, hop));
+        assert!(
+            poll_once(&mut sending).await.is_pending(),
+            "the hop waits for its head"
+        );
+        assert_eq!(marker.get(), FailureStage::Headers);
+        drop(sending);
+        let handed = handed.expect("the hop names its connection");
+        assert_eq!(handed.info.id, id);
+
+        // A guard against a hang, not a timing.
+        tokio::time::timeout(Duration::from_secs(5), &mut connection)
+            .await
+            .expect("hyper closed the connection")
+            .expect("a cancelled request closes the connection cleanly");
+        let mut bytes = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), server.read_to_end(&mut bytes))
+            .await
+            .expect("the server saw the connection close")
+            .unwrap();
+        assert!(bytes.is_empty(), "hyper sent {} bytes", bytes.len());
+    }
+
+    /// A request hyper hands back unsent was never sent, so the hop goes
+    /// back to `connect` and names no connection before it moves on, or, on
+    /// a connection fresh for it, before it fails as `connection_closed` in
+    /// `connect`. Here the hop hands hyper its request, and the connection's
+    /// task, driven by hand, drops with the request still in its channel, as
+    /// it does with its runtime, so hyper hands the request back.
+    #[tokio::test]
+    async fn a_request_handed_back_unsent_takes_the_hop_back_to_connect() {
+        for fresh in [false, true] {
+            let listener = listener().await;
+            let pool = pool(HttpVersion::Http1);
+            let (conn, connection, _server) = by_hand(&pool, &listener).await;
+            let url = format!("http://{}/", listener.local_addr().unwrap());
+            let key = origin(&url.parse().unwrap()).unwrap();
+            let request = Request::get(&url).body(Bytes::new()).unwrap();
+
+            let marker = Arc::new(StageMarker::new());
+            marker.set(FailureStage::Connect);
+            let sent = Arc::new(AtomicU64::new(0));
+            let mut handed = None;
+            let mut hop = Hop {
+                marker: &marker,
+                sent: &sent,
+                handed: &mut handed,
+                deadline: None,
+            };
+            let mut sending = Box::pin(pool.try_h1(&key, conn, fresh, &request, &mut hop));
+            assert!(poll_once(&mut sending).await.is_pending(), "{fresh}");
+            assert_eq!(marker.get(), FailureStage::Headers, "{fresh}: handed over");
+            drop(connection);
+            let failure = match sending.await {
+                Ok(Some(_)) => panic!("{fresh}: the request was answered"),
+                Ok(None) => None,
+                Err(failure) => Some(failure),
+            };
+            assert_eq!(failure, after_unsent(fresh, false), "{fresh}");
+            assert_eq!(marker.get(), FailureStage::Connect, "{fresh}");
+            assert!(handed.is_none(), "{fresh}: no connection is named");
+        }
     }
 
     /// An HTTP/2 server with prior knowledge on 127.0.0.1, spoken frame by
