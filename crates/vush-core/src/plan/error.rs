@@ -213,6 +213,11 @@ pub enum PlanErrorKind {
     InvalidHostHeader,
     /// A request sets `Host` again, in any letter case.
     RepeatedHostHeader,
+    /// A `TRACE` request sets `Authorization`, `Proxy-Authorization` or
+    /// `Cookie`, in any letter case.
+    TraceCredentials,
+    /// A `TRACE` request has a `json`, `body` or `form` body.
+    TraceBody,
     /// A URL doesn't start with `http://` or `https://`.
     UnsupportedScheme,
     /// A URL holds a user name or password.
@@ -335,6 +340,10 @@ impl fmt::Display for PlanErrorKind {
                 f.write_str("the Host header must be a host with an optional port")
             }
             Self::RepeatedHostHeader => f.write_str("a request can set Host only once"),
+            Self::TraceCredentials => {
+                f.write_str("a TRACE request can't send credentials or cookies")
+            }
+            Self::TraceBody => f.write_str("a TRACE request can't have a body"),
             Self::UnsupportedScheme => f.write_str("the URL must start with http:// or https://"),
             Self::CredentialsInUrl => f.write_str(
                 "a URL can't hold a user name or password; send credentials in a header instead",
