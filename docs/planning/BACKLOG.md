@@ -432,6 +432,10 @@
     - A `TRACE` request could carry the session's cookies, explicit credentials and a body, which RFC 9110 §9.3.8 forbids, because a server reflects `TRACE` back. The executor no longer adds the jar's cookies to a `TRACE`, on either version, or on a redirect that keeps `TRACE`. `vush validate` and the executor refuse a `TRACE` that sets `Authorization`, `Proxy-Authorization` or `Cookie`, or has a body.
     - A status from 600 to 999 was taken as a final response and never retried. RFC 9110 §15 says to treat it as a server error, so opt-in retries now retry it like a `5xx`. The response keeps its real status.
     - The HTTP/1.1 idle-sweep test had the same flaw as the HTTP/2 one fixed in the sixteenth review. It now counts the keep check from before the first request, and the close check from after the second.
+  - [x] Fixes from Codex's eighteenth review of Phase 2 (2026-12-05, on `52ce8f8`):
+    - The jar removed expired cookies only before a hop and when full, so a `Set-Cookie` could replace an expired cookie in place and keep its creation order. After a `TRACE` hop, which skips that step, a cookie set again after it expired was sent before older ones, and a full jar could drop it first on a tie. The jar now removes expired cookies before it stores each `Set-Cookie`, as RFC 6265 §5.3 asks.
+    - The schema said a `TRACE` "can't send credentials", though only `Authorization`, `Proxy-Authorization` and `Cookie` are refused. It now names the three, and says to leave out any other header that holds a secret.
+    - An HTTP/2 `TRACE` was sent with `content-length: 0`, by hyper's rule, while HTTP/1.1 sends none. RFC 9110 §8.6 says not to send one when there is no content and the method expects none, so a `TRACE` now gets none on either version.
   - [ ] Deferred, needing an h2 change or upgrade (a dependency change that needs approval):
     - Accept an HTTP/2 `204` or `304` to a request other than `HEAD` that declares a `content-length` above 0 and ends with an empty `DATA` frame. h2 0.4.20 refuses it.
     - Cap a stream's queued interim responses as they arrive. What one read queues before Vush sees the 17th is still cleared at once.
