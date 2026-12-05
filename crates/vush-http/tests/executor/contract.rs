@@ -313,8 +313,8 @@ async fn a_slow_response_still_succeeds_and_times_its_parts() {
 }
 
 /// An HTTP/2 hop whose server takes the request and never sends a head
-/// fails as `timeout` in `headers`, and the next hop reuses the connection
-/// and gets its response.
+/// fails as `timeout` in `headers`, no sooner than its deadline, and the
+/// next hop reuses the connection and gets its response.
 ///
 /// A warm-up hop sets the connection up first, under the usual timeout, so
 /// the timed hop's 300 ms deadline holds only its hand-over to h2 on a
@@ -334,7 +334,8 @@ async fn an_http2_hop_with_no_head_times_out_in_headers_and_spares_the_connectio
     assert_eq!(got.body, b"ok");
 
     // On stream 3, which the server never answers.
-    let short = send_within(&executor, &request, Duration::from_millis(300));
+    let timeout = Duration::from_millis(300);
+    let short = send_within(&executor, &request, timeout);
     // A guard against a hang, not a timing.
     let timed = tokio::time::timeout(TIMEOUT, short)
         .await
@@ -343,6 +344,7 @@ async fn an_http2_hop_with_no_head_times_out_in_headers_and_spares_the_connectio
         failure(&timed),
         (FailureKind::Timeout, FailureStage::Headers)
     );
+    assert!(timed.timing.total >= timeout, "{:?}", timed.timing);
     // Waited for once the hop has ended, not raced against it: the hop's
     // 300 ms may run out before the server's task gets to read stream 3,
     // and a hop that rightly timed out in `headers` must not fail the test
