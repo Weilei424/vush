@@ -86,9 +86,13 @@ pub enum FailureStage {
     /// Before the request is handed to a connection: resolving the name,
     /// connecting and the TLS handshake, waiting for a connection or for an
     /// HTTP/2 stream, and a deadline that passed just before the hand-over.
-    /// A hop that fails here sent nothing.
+    /// A request a connection handed back unsent counts as never handed
+    /// over. A hop that fails here sent nothing.
     Connect,
-    /// Sending the request and waiting for the response head.
+    /// From the hand-over of the request to a connection: sending it and
+    /// waiting for the response head. A hop that fails here may or may not
+    /// have sent its request, because the connection can still drop it
+    /// unsent, as when the hop ended before the connection started it.
     Headers,
     /// Reading the response body.
     Body,
