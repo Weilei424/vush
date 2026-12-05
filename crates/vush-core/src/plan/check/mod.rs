@@ -414,14 +414,23 @@ fn check_request(
     let mut host_seen = false;
     for (name, value) in &request.headers {
         values::repeated_host(name, &mut host_seen, &headers.key(name), errors);
+        values::trace_credentials(&request.method, name, &headers.key(name), errors);
         values::header(name, value, &headers.key(name), errors);
         check_template(value, &headers.key(name), scope, errors);
     }
-    match &request.body {
-        Some(Body::Json(json)) => check_json(json, &at.key("json"), scope, errors),
-        Some(Body::Text(template)) => check_template(template, &at.key("body"), scope, errors),
-        Some(Body::Form(pairs)) => check_pairs(pairs, &at.key("form"), scope, errors),
-        None => {}
+    if let Some(body) = &request.body {
+        let key = match body {
+            Body::Json(_) => "json",
+            Body::Text(_) => "body",
+            Body::Form(_) => "form",
+        };
+        let body_at = at.key(key);
+        values::trace_body(&request.method, &body_at, errors);
+        match body {
+            Body::Json(json) => check_json(json, &body_at, scope, errors),
+            Body::Text(template) => check_template(template, &body_at, scope, errors),
+            Body::Form(pairs) => check_pairs(pairs, &body_at, scope, errors),
+        }
     }
     values::inherited(
         request.timeout,
@@ -2025,6 +2034,194 @@ mod tests {
             );
         }
         assert_eq!(found[MAX_PLAN_ERRORS].1, PlanErrorKind::TooManyErrors);
+    }
+
+    /// The header names a `TRACE` request can't set, each in several letter
+    /// cases.
+    const CREDENTIAL_NAMES: [&str; 9] = [
+        "Authorization",
+        "authorization",
+        "AUTHORIZATION",
+        "Proxy-Authorization",
+        "proxy-authorization",
+        "PROXY-Authorization",
+        "Cookie",
+        "cookie",
+        "cOOKIE",
+    ];
+
+    /// A `method` request with each of `pairs` as a header and `body`.
+    fn with_method(method: &str, pairs: &[(&str, &str)], body: Option<Body>) -> PlanDraft {
+        let mut r = request(method, url());
+        r.headers = pairs
+            .iter()
+            .map(|(name, value)| (name.to_string(), tpl(value)))
+            .collect();
+        r.body = body;
+        one_request(r)
+    }
+
+    /// One body of each kind, with the key it sits at.
+    fn bodies() -> [(&'static str, Body); 3] {
+        [
+            ("json", Body::Json(JsonTemplate::Bool(true))),
+            ("body", Body::Text(tpl("x"))),
+            ("form", Body::Form(vec![("a".to_string(), tpl("1"))])),
+        ]
+    }
+
+    #[test]
+    fn trace_texts_are_fixed() {
+        assert_eq!(
+            PlanErrorKind::TraceCredentials.to_string(),
+            "a TRACE request can't send credentials or cookies"
+        );
+        assert_eq!(
+            PlanErrorKind::TraceBody.to_string(),
+            "a TRACE request can't have a body"
+        );
+    }
+
+    /// RFC 9110 §9.3.8: a `TRACE` request carries no credentials or
+    /// cookies, whatever their values, so each such header is reported at
+    /// its own key.
+    #[test]
+    fn a_trace_request_sends_no_credentials() {
+        for name in CREDENTIAL_NAMES {
+            for value in ["x", "", "${vu.id}"] {
+                assert_eq!(
+                    errors(&with_method("TRACE", &[(name, value)], None)),
+                    [at(
+                        &format!("{REQ}.headers.{name}"),
+                        PlanErrorKind::TraceCredentials
+                    )],
+                    "{name}: {value:?}"
+                );
+            }
+        }
+        // Other headers are fine.
+        for name in [
+            "X-Authorization",
+            "Cookies",
+            "Set-Cookie",
+            "WWW-Authenticate",
+        ] {
+            assert!(
+                errors(&with_method("TRACE", &[(name, "x")], None)).is_empty(),
+                "{name}"
+            );
+        }
+    }
+
+    /// RFC 9110 §9.3.8: a `TRACE` request has no content, so each kind of
+    /// body is reported at its key.
+    #[test]
+    fn a_trace_request_has_no_body() {
+        for (key, body) in bodies() {
+            assert_eq!(
+                errors(&with_method("TRACE", &[], Some(body))),
+                [at(&format!("{REQ}.{key}"), PlanErrorKind::TraceBody)],
+                "{key}"
+            );
+        }
+        // An empty body is a body all the same.
+        assert_eq!(
+            errors(&with_method("TRACE", &[], Some(Body::Text(tpl(""))))),
+            [at(&format!("{REQ}.body"), PlanErrorKind::TraceBody)]
+        );
+        assert!(errors(&with_method("TRACE", &[("X-A", "v")], None)).is_empty());
+    }
+
+    /// The same headers and bodies pass on any other method.
+    #[test]
+    fn other_methods_may_send_credentials_and_a_body() {
+        let pairs: Vec<(&str, &str)> = CREDENTIAL_NAMES
+            .iter()
+            .filter(|name| name.starts_with(char::is_uppercase))
+            .map(|name| (*name, "x"))
+            .collect();
+        for method in ["GET", "POST", "OPTIONS", "TRACES"] {
+            for (key, body) in bodies() {
+                assert!(
+                    errors(&with_method(method, &pairs, Some(body))).is_empty(),
+                    "{method}: {key}"
+                );
+            }
+        }
+    }
+
+    /// The TRACE errors are reported where they stand among the request's
+    /// other problems: each header in its order, then the body at its key
+    /// before what is inside it.
+    #[test]
+    fn trace_errors_keep_plan_order() {
+        use super::super::value::JsonNumber::Float;
+
+        let body = Body::Json(JsonTemplate::Object(vec![(
+            "a".to_string(),
+            JsonTemplate::Number(Float(f64::NAN)),
+        )]));
+        assert_eq!(
+            errors(&with_method(
+                "TRACE",
+                &[("Cookie", "c"), ("a b", "v"), ("Authorization", "x")],
+                Some(body),
+            )),
+            [
+                at(
+                    &format!("{REQ}.headers.Cookie"),
+                    PlanErrorKind::TraceCredentials
+                ),
+                at(
+                    &format!("{REQ}.headers.a b"),
+                    PlanErrorKind::InvalidHeaderName
+                ),
+                at(
+                    &format!("{REQ}.headers.Authorization"),
+                    PlanErrorKind::TraceCredentials
+                ),
+                at(&format!("{REQ}.json"), PlanErrorKind::TraceBody),
+                at(&format!("{REQ}.json.a"), PlanErrorKind::NonFiniteNumber),
+            ]
+        );
+
+        // With as many bad names before it as are kept, the `Cookie` is past
+        // the limit and pushes none of them out.
+        let bad: Vec<String> = (0..MAX_PLAN_ERRORS).map(|i| format!("a b{i}")).collect();
+        let mut pairs: Vec<(&str, &str)> = bad.iter().map(|name| (name.as_str(), "v")).collect();
+        pairs.push(("Cookie", "c"));
+        let found = errors(&with_method("TRACE", &pairs, None));
+        assert_eq!(found.len(), MAX_PLAN_ERRORS + 1);
+        for (error, name) in found.iter().zip(&bad) {
+            assert_eq!(
+                error,
+                &at(
+                    &format!("{REQ}.headers.{name}"),
+                    PlanErrorKind::InvalidHeaderName
+                )
+            );
+        }
+        assert_eq!(found[MAX_PLAN_ERRORS].1, PlanErrorKind::TooManyErrors);
+    }
+
+    /// Hooks run requests too, so their `TRACE` requests are checked alike.
+    #[test]
+    fn trace_requests_in_hooks_are_checked() {
+        let mut r = request("TRACE", url());
+        r.headers = vec![("proxy-authorization".to_string(), tpl("x"))];
+        r.body = Some(Body::Form(vec![]));
+        let mut d = draft(vec![scenario("a")]);
+        d.teardown = vec![Step::Request(Box::new(r))];
+        assert_eq!(
+            errors(&d),
+            [
+                at(
+                    "teardown[0].request.headers.proxy-authorization",
+                    PlanErrorKind::TraceCredentials
+                ),
+                at("teardown[0].request.form", PlanErrorKind::TraceBody),
+            ]
+        );
     }
 
     #[test]
