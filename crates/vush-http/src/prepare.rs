@@ -1157,7 +1157,14 @@ mod tests {
             r.body = Some(body.clone());
             assert!(prepare(&r).is_ok(), "{body:?}");
         }
-        for value in ["foo", "foo=100-continue", ""] {
+        // The last value's commas are inside a quoted string, so its only
+        // expectation is `x-note`.
+        for value in [
+            "foo",
+            "foo=100-continue",
+            "",
+            r#"x-note="alpha, 100-continue, beta""#,
+        ] {
             assert!(
                 prepare(&with_headers(&[("Expect", value)])).is_ok(),
                 "{value:?}"
