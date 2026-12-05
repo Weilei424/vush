@@ -6,7 +6,7 @@ use http::uri::Authority;
 use http::{HeaderMap, HeaderName, HeaderValue, Method, Uri};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use url::Url;
-use vush_core::plan::{MAX_REQUEST_HEADERS, is_host_and_port};
+use vush_core::plan::{MAX_REQUEST_HEADERS, expects_100_continue, is_host_and_port};
 use vush_core::protocol::http::{HttpBody, HttpRequest, RequestUrl};
 use vush_core::protocol::{Failure, FailureKind, FailureStage};
 
@@ -188,6 +188,12 @@ fn is_credential(name: &HeaderName) -> bool {
 /// `Cookie`, in any letter case, or have a body, as RFC 9110 §9.3.8 asks.
 /// `vush validate` checks the same rules.
 ///
+/// A request whose encoded body is empty can't set an `Expect` value that
+/// holds a `100-continue` expectation, in any letter case of the name, as
+/// RFC 9110 §10.1.1 asks. `vush validate` checks a literal value against a
+/// body known to be empty, and this checks the rest, such as a value or a
+/// body from a variable.
+///
 /// The values of `Authorization`, `Proxy-Authorization` and `Cookie` are
 /// marked sensitive. Under HTTP/2, h2 then sends each as a never-indexed
 /// literal (RFC 7541 §7.1.3), so it never enters the connection's header
@@ -252,6 +258,12 @@ pub(crate) fn prepare(request: &HttpRequest) -> Result<Prepared, Failure> {
             Some("application/x-www-form-urlencoded"),
         ),
     };
+    let expects_continue = |(name, value): &(String, String)| {
+        name.eq_ignore_ascii_case("expect") && expects_100_continue(value)
+    };
+    if body.is_empty() && request.headers.iter().any(expects_continue) {
+        return Err(invalid(text::EXPECT_WITHOUT_BODY));
+    }
     if let Some(content_type) = content_type
         && !headers.contains_key(http::header::CONTENT_TYPE)
     {
@@ -1107,6 +1119,51 @@ mod tests {
                 assert!(prepare(&r).is_ok(), "{method}");
             }
         }
+    }
+
+    /// RFC 9110 §10.1.1: a request without content can't send a
+    /// 100-continue expectation.
+    #[test]
+    fn a_request_without_content_cant_expect_100_continue() {
+        let empties = [
+            None,
+            Some(HttpBody::Text(String::new())),
+            Some(HttpBody::Form(vec![])),
+        ];
+        for (name, value) in [
+            ("Expect", "100-continue"),
+            ("expect", "foo, 100-Continue"),
+            ("EXPECT", " 100-CONTINUE ; a=b "),
+        ] {
+            for body in &empties {
+                let mut r = with_headers(&[("x-a", "v"), ("expect", "foo"), (name, value)]);
+                r.method = "POST".parse().unwrap();
+                r.body = body.clone();
+                assert_eq!(
+                    prepare(&r).err(),
+                    Some(invalid(
+                        "a request without a body can't expect 100-continue"
+                    )),
+                    "{name}: {value:?}, {body:?}"
+                );
+            }
+        }
+        // With content, or with another expectation, it passes.
+        let mut with_content = bodies().to_vec();
+        with_content.push(HttpBody::Json(JsonValue::String(String::new())));
+        for body in with_content {
+            let mut r = with_headers(&[("Expect", "100-continue")]);
+            r.method = "POST".parse().unwrap();
+            r.body = Some(body.clone());
+            assert!(prepare(&r).is_ok(), "{body:?}");
+        }
+        for value in ["foo", "foo=100-continue", ""] {
+            assert!(
+                prepare(&with_headers(&[("Expect", value)])).is_ok(),
+                "{value:?}"
+            );
+        }
+        assert!(prepare(&with_headers(&[("X-Expect", "100-continue")])).is_ok());
     }
 
     #[test]
