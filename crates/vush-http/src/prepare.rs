@@ -174,10 +174,10 @@ fn check_host(headers: &HeaderMap, value: &str) -> Result<(), Failure> {
     Ok(())
 }
 
-/// Whether `name` carries credentials or cookies, which RFC 9110 §9.3.8
-/// says a client must not send in a `TRACE` request: `Authorization`,
+/// Whether `name` carries credentials or cookies: `Authorization`,
 /// `Proxy-Authorization` or `Cookie`. A `HeaderName` is lowercase, so any
-/// letter case matches.
+/// letter case matches. RFC 9110 §9.3.8 says a client must not send them in
+/// a `TRACE` request, and their values are marked sensitive.
 fn is_credential(name: &HeaderName) -> bool {
     [AUTHORIZATION, PROXY_AUTHORIZATION, COOKIE].contains(name)
 }
@@ -187,6 +187,13 @@ fn is_credential(name: &HeaderName) -> bool {
 /// A `TRACE` request can't set `Authorization`, `Proxy-Authorization` or
 /// `Cookie`, in any letter case, or have a body, as RFC 9110 §9.3.8 asks.
 /// `vush validate` checks the same rules.
+///
+/// The values of `Authorization`, `Proxy-Authorization` and `Cookie` are
+/// marked sensitive. Under HTTP/2, h2 then sends each as a never-indexed
+/// literal (RFC 7541 §7.1.3), so it never enters the connection's header
+/// compression table, which every user of a shared pool writes through. h2
+/// keeps `Authorization` and `Cookie` out by name, but not
+/// `Proxy-Authorization`. HTTP/1.1 ignores the mark.
 pub(crate) fn prepare(request: &HttpRequest) -> Result<Prepared, Failure> {
     let url = request_url(request)?;
     if request.method.as_str() == "CONNECT" {
@@ -204,13 +211,15 @@ pub(crate) fn prepare(request: &HttpRequest) -> Result<Prepared, Failure> {
         if FORBIDDEN.contains(&name.as_str()) {
             return Err(invalid(text::HEADER_FORBIDDEN));
         }
-        if trace && is_credential(&name) {
+        let credential = is_credential(&name);
+        if trace && credential {
             return Err(invalid(text::TRACE_CREDENTIALS));
         }
         let trimmed = trim_ows(value);
         // `from_bytes` refuses 0x00-0x1F except tab, and 0x7F.
-        let value = HeaderValue::from_bytes(trimmed.as_bytes())
+        let mut value = HeaderValue::from_bytes(trimmed.as_bytes())
             .map_err(|_| invalid(text::HEADER_VALUE_CONTROL))?;
+        value.set_sensitive(credential);
         if name == HOST {
             check_host(&headers, trimmed)?;
             host = Some(trimmed);
@@ -281,7 +290,9 @@ pub(crate) fn prepare(request: &HttpRequest) -> Result<Prepared, Failure> {
 /// Adds the jar's `pairs` to `prepared` as one `Cookie` header: the
 /// request's own values in their order, then `pairs`, joined with `; `. The
 /// jar's header is added by Vush, so it never counts toward the cap on the
-/// request's own header names.
+/// request's own header names. Its value is marked sensitive, as `prepare`
+/// marks the request's own, so under HTTP/2 it never enters a connection's
+/// header compression table.
 pub(crate) fn add_cookies(prepared: &mut Prepared, pairs: &[u8]) -> Result<(), Failure> {
     let headers = &mut prepared.headers;
     let mut merged = Vec::new();
@@ -292,8 +303,9 @@ pub(crate) fn add_cookies(prepared: &mut Prepared, pairs: &[u8]) -> Result<(), F
     merged.extend_from_slice(pairs);
     // Both halves are valid header bytes, since the jar keeps no control
     // character, so this can't fail on any input that reaches it.
-    let merged =
+    let mut merged =
         HeaderValue::from_bytes(&merged).map_err(|_| invalid(text::HEADER_VALUE_CONTROL))?;
+    merged.set_sensitive(true);
     headers
         .try_insert(http::header::COOKIE, merged)
         .map_err(|_| too_many())?;
@@ -965,6 +977,48 @@ mod tests {
         add_cookies(&mut p, b"c=3").unwrap();
         assert_eq!(cookie_values(&p), [b"c=3".as_slice()]);
         assert_eq!(without_cookie(&p), others);
+    }
+
+    /// Ruling R85: under HTTP/2, h2 sends a sensitive value as a
+    /// never-indexed literal, so no credential stays in a shared
+    /// connection's header compression table.
+    #[test]
+    fn credential_values_are_marked_sensitive() {
+        for name in [
+            "Authorization",
+            "aUTHORIZATION",
+            "Proxy-Authorization",
+            "PROXY-authorization",
+            "Cookie",
+            "cOOKIE",
+        ] {
+            let p = prepare(&with_headers(&[("x-a", "v"), (name, "x")])).unwrap();
+            let value = p.headers.get(name.to_ascii_lowercase()).unwrap();
+            assert!(value.is_sensitive(), "{name}");
+        }
+        let mut r = with_headers(&[
+            ("x-authorization", "x"),
+            ("cookies", "x"),
+            ("set-cookie", "x"),
+            ("Accept", "x"),
+        ]);
+        r.body = Some(HttpBody::Text("x".into()));
+        let p = prepare(&r).unwrap();
+        // The four, `Content-Type` and `User-Agent`.
+        assert_eq!(p.headers.len(), 6);
+        for (name, value) in &p.headers {
+            assert!(!value.is_sensitive(), "{name}");
+        }
+    }
+
+    #[test]
+    fn the_merged_cookie_is_marked_sensitive() {
+        for own in [&[][..], &[("Cookie", "a=1")]] {
+            let mut p = prepare(&with_headers(own)).unwrap();
+            add_cookies(&mut p, b"c=3").unwrap();
+            let value = p.headers.get(http::header::COOKIE).unwrap();
+            assert!(value.is_sensitive(), "{own:?}");
+        }
     }
 
     #[test]
