@@ -218,6 +218,9 @@ pub enum PlanErrorKind {
     TraceCredentials,
     /// A `TRACE` request has a `json`, `body` or `form` body.
     TraceBody,
+    /// A request with no body, an empty `body` or a `form` with no fields
+    /// sets a literal `Expect` value that holds `100-continue`.
+    ExpectWithoutBody,
     /// A URL doesn't start with `http://` or `https://`.
     UnsupportedScheme,
     /// A URL holds a user name or password.
@@ -344,6 +347,9 @@ impl fmt::Display for PlanErrorKind {
                 f.write_str("a TRACE request can't send credentials or cookies")
             }
             Self::TraceBody => f.write_str("a TRACE request can't have a body"),
+            Self::ExpectWithoutBody => {
+                f.write_str("a request without a body can't expect 100-continue")
+            }
             Self::UnsupportedScheme => f.write_str("the URL must start with http:// or https://"),
             Self::CredentialsInUrl => f.write_str(
                 "a URL can't hold a user name or password; send credentials in a header instead",
