@@ -122,12 +122,31 @@ impl Jar {
         self.counter
     }
 
-    /// Stores one `Set-Cookie` value received from `target` (RFC 6265 §5.3).
-    /// Removes expired cookies first, as RFC 6265 §5.3 asks at any time, so a
-    /// cookie set again after it expired is new and gets a new creation order,
-    /// even when no pick removed the old one, as after a `TRACE` hop.
-    pub(crate) fn store(&mut self, set_cookie: &[u8], target: &Target, now: SystemTime) {
+    /// Stores, in order, the `Set-Cookie` values of one response received from
+    /// `target` (RFC 6265 §5.3). Removes expired cookies first, as RFC 6265
+    /// §5.3 asks at any time, so a cookie set again after it expired is new
+    /// and gets a new creation order, even when no pick removed the old one,
+    /// as after a `TRACE` hop. One sweep serves every value: none is stored
+    /// already expired at `now`, so none expires between them. A response
+    /// with no value sweeps nothing: a pick removes expired cookies anyway.
+    pub(crate) fn store<'a>(
+        &mut self,
+        set_cookies: impl IntoIterator<Item = &'a [u8]>,
+        target: &Target,
+        now: SystemTime,
+    ) {
+        let mut set_cookies = set_cookies.into_iter().peekable();
+        if set_cookies.peek().is_none() {
+            return;
+        }
         self.cookies.retain(|c| !c.expired(now));
+        for set_cookie in set_cookies {
+            self.store_one(set_cookie, target, now);
+        }
+    }
+
+    /// Stores one `Set-Cookie` value. `store` has removed expired cookies.
+    fn store_one(&mut self, set_cookie: &[u8], target: &Target, now: SystemTime) {
         let Some(parsed) = parse::parse(set_cookie, now) else {
             return;
         };
@@ -272,7 +291,12 @@ mod tests {
     }
 
     fn put(jar: &mut Jar, url: &str, set_cookie: &str) {
-        jar.store(set_cookie.as_bytes(), &target(url), now());
+        put_at(jar, url, set_cookie, now());
+    }
+
+    /// Stores one response's single `Set-Cookie` value at `at`.
+    fn put_at(jar: &mut Jar, url: &str, set_cookie: &str, at: SystemTime) {
+        jar.store([set_cookie.as_bytes()], &target(url), at);
     }
 
     fn sent(jar: &mut Jar, url: &str) -> String {
@@ -457,8 +481,36 @@ mod tests {
         let mut j = jar(64);
         put(&mut j, "http://h.test/", "a=1; Max-Age=10");
         put(&mut j, "http://h.test/", "b=1");
-        j.store(b"a=2", &target("http://h.test/"), later(10));
+        put_at(&mut j, "http://h.test/", "a=2", later(10));
         assert_eq!(sent_at(&mut j, "http://h.test/", later(10)), "b=1; a=2");
+    }
+
+    /// One response's values are stored in order after one sweep: a key
+    /// that expired is new again, and a later value can replace an earlier
+    /// one, which keeps the earlier one's creation order.
+    #[test]
+    fn a_response_stores_its_values_in_order_after_one_sweep() {
+        let mut j = jar(64);
+        put(&mut j, "http://h.test/", "a=1; Max-Age=10");
+        put(&mut j, "http://h.test/", "b=1");
+        let values: [&[u8]; 3] = [b"a=2", b"c=1", b"a=3"];
+        j.store(values, &target("http://h.test/"), later(10));
+        assert_eq!(
+            sent_at(&mut j, "http://h.test/", later(10)),
+            "b=1; a=3; c=1"
+        );
+    }
+
+    /// Most responses set no cookie, so one with no `Set-Cookie` costs no
+    /// sweep. The expired cookie it leaves is never sent: a pick removes it.
+    #[test]
+    fn a_response_with_no_set_cookie_sweeps_nothing() {
+        let mut j = jar(64);
+        put(&mut j, "http://h.test/", "a=1; Max-Age=10");
+        j.store([], &target("http://h.test/"), later(10));
+        assert_eq!(j.cookies.len(), 1);
+        assert_eq!(sent_at(&mut j, "http://h.test/", later(10)), "");
+        assert!(j.cookies.is_empty());
     }
 
     /// The new cookie is also newer when a full jar breaks a tie on last
@@ -469,12 +521,11 @@ mod tests {
         put(&mut j, "http://h.test/", "a=1; Max-Age=10");
         put(&mut j, "http://h.test/", "b=1");
         put(&mut j, "http://h.test/", "c=1");
-        let t = target("http://h.test/");
-        j.store(b"a=2", &t, later(10));
+        put_at(&mut j, "http://h.test/", "a=2", later(10));
         // One pick counts all three as last used together.
         let all = sent_at(&mut j, "http://h.test/", later(10));
         assert_eq!(all.split("; ").count(), 3);
-        j.store(b"d=1", &t, later(10));
+        put_at(&mut j, "http://h.test/", "d=1", later(10));
         assert_eq!(
             sent_at(&mut j, "http://h.test/", later(10)),
             "c=1; a=2; d=1"
@@ -499,7 +550,7 @@ mod tests {
         let mut j = jar(2);
         put(&mut j, "http://h.test/", "b=1");
         put(&mut j, "http://h.test/", "a=1; Max-Age=5");
-        j.store(b"c=1", &target("http://h.test/"), later(6));
+        put_at(&mut j, "http://h.test/", "c=1", later(6));
         assert_eq!(sent_at(&mut j, "http://h.test/", later(6)), "b=1; c=1");
         let mut j = jar(2);
         put(&mut j, "http://h.test/", "a=1; Path=/x");
