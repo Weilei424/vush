@@ -315,6 +315,45 @@ fn rows() -> Vec<Row> {
             "a TRACE request can't have a body",
         ),
         row(
+            "ExpectWithoutBody (no body)",
+            file(
+                BASE,
+                LOAD,
+                &get("          headers: {X-A: v, Expect: 100-continue}\n"),
+            ),
+            "scenarios[0].steps[0].request.headers.Expect",
+            "Expect: 100-continue",
+            "a request without a body can't expect 100-continue",
+        ),
+        row(
+            "ExpectWithoutBody (empty body)",
+            file(
+                BASE,
+                LOAD,
+                &request(
+                    "POST",
+                    "          headers:\n            X-A: v\n            expect: \"foo, 100-Continue\"\n          body: \"\"\n",
+                ),
+            ),
+            "scenarios[0].steps[0].request.headers.expect",
+            "100-Continue",
+            "a request without a body can't expect 100-continue",
+        ),
+        row(
+            "ExpectWithoutBody (empty form)",
+            file(
+                BASE,
+                LOAD,
+                &request(
+                    "POST",
+                    "          form: {}\n          headers:\n            EXPECT: 100-continue\n",
+                ),
+            ),
+            "scenarios[0].steps[0].request.headers.EXPECT",
+            "EXPECT: 100-continue",
+            "a request without a body can't expect 100-continue",
+        ),
+        row(
             "UnsupportedScheme",
             file(
                 BASE,
@@ -537,6 +576,23 @@ fn json_files_report_the_same_rules() {
         (
             vec![BASE_URL],
             LOAD,
+            r#"{"method": "GET", "path": "/", "headers": {"Expect": "100-continue"}}"#.to_owned(),
+        ),
+        (
+            vec![BASE_URL],
+            LOAD,
+            r#"{"method": "POST", "path": "/", "headers": {"expect": "foo, 100-Continue"}, "body": ""}"#
+                .to_owned(),
+        ),
+        (
+            vec![BASE_URL],
+            LOAD,
+            r#"{"method": "POST", "path": "/", "form": {}, "headers": {"EXPECT": "100-continue"}}"#
+                .to_owned(),
+        ),
+        (
+            vec![BASE_URL],
+            LOAD,
             r#"{"method": "GET", "url": "ftp://h/x"}"#.to_owned(),
         ),
         (
@@ -583,6 +639,23 @@ fn json_files_report_the_same_rules() {
         let from_json = key(errors(&json, Format::Json));
         assert_eq!(from_yaml.len(), 1, "{request}: {from_yaml:?}");
         assert_eq!(from_yaml, from_json, "{request}");
+    }
+}
+
+/// `Expect: 100-continue` is fine with content, and a value or body that
+/// holds `${...}` is checked only when the request is sent.
+#[test]
+fn an_expect_with_content_or_a_variable_is_valid() {
+    for extra in [
+        "          headers: {Expect: 100-continue}\n          body: x\n",
+        "          headers: {Expect: 100-continue}\n          json: \"\"\n",
+        "          headers: {Expect: 100-continue}\n          form: {a: \"\"}\n",
+        "          headers: {Expect: 100-continue}\n          body: \"${vu.id}\"\n",
+        "          headers: {Expect: \"${vu.id}\"}\n",
+        "          headers: {Expect: foo}\n",
+    ] {
+        let text = file(BASE, LOAD, &request("POST", extra));
+        assert!(parse(&text, Format::Yaml).is_ok(), "{extra}");
     }
 }
 
