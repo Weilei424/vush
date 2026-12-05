@@ -514,6 +514,58 @@ async fn a_json_body_with_a_non_finite_number_sends_nothing() {
     assert_eq!(listener.accepted().await, 0);
 }
 
+/// RFC 9110 §9.3.8: a `TRACE` request carries no credentials, cookies or
+/// content. On each transport, one that sets `Authorization`,
+/// `Proxy-Authorization` or `Cookie`, in any letter case, or has a body of
+/// any kind, fails as `invalid_request` in `prepare` with its fixed text,
+/// and nothing reaches the server.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_trace_with_credentials_or_a_body_sends_nothing() {
+    const CREDENTIALS: &str = "a TRACE request can't send credentials or cookies";
+    const BODY: &str = "a TRACE request can't have a body";
+    let listener = CountingListener::bind().await;
+    let url = format!("http://{}/", listener.addr);
+    let trace = |headers: &[(&str, &str)], body: Option<HttpBody>| {
+        let mut request = get(url.clone());
+        request.method = method("TRACE");
+        request.headers = pairs(headers);
+        request.body = body;
+        request
+    };
+    let cases = [
+        (trace(&[("Authorization", "Bearer x")], None), CREDENTIALS),
+        (
+            trace(&[("proxy-authorization", "Basic x")], None),
+            CREDENTIALS,
+        ),
+        (trace(&[("X-A", "v"), ("COOKIE", "a=1")], None), CREDENTIALS),
+        (trace(&[], Some(HttpBody::Text("x".to_owned()))), BODY),
+        (trace(&[], Some(HttpBody::Form(pairs(&[("a", "1")])))), BODY),
+        (
+            trace(&[], Some(HttpBody::Json(JsonValue::Bool(true)))),
+            BODY,
+        ),
+    ];
+    for version in [HttpVersion::Http1, HttpVersion::Http2] {
+        let executor = executor(version);
+        for (request, message) in &cases {
+            let hop = send(&executor, request).await;
+            assert_eq!(
+                hop.outcome.as_ref().err(),
+                Some(&Failure {
+                    kind: FailureKind::InvalidRequest,
+                    stage: FailureStage::Prepare,
+                    message,
+                }),
+                "{version:?}: {request:?}"
+            );
+            assert_eq!(hop.sizes.sent, 0, "{version:?}");
+            assert_eq!(hop.connection, None, "{version:?}");
+        }
+    }
+    assert_eq!(listener.accepted().await, 0);
+}
+
 fn with_distinct_headers(url: String, count: usize) -> HttpRequest {
     let mut request = get(url);
     request.headers = (0..count).map(|n| (format!("x-{n}"), "v".into())).collect();
