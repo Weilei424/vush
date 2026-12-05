@@ -425,6 +425,9 @@
     - Two HTTP/2 tests waited on a request with no time limit: the cancellation test while it set up, and the idle-sweep test for each of its requests. Each wait now gives up after 5 seconds and fails the test, so a request that stalls can't hang CI.
     - The HTTP/2 headers-timeout test started its 300 ms deadline on a cold connection, so a slow connection setup could make it time out in `connect`. An earlier request now sets the connection up, so the deadline covers only the hop's hand-over and its wait for a head, and the server confirms it read the request. A deadline the test controls would need tokio's `test-util` feature, a manifest change that isn't approved.
     - The test that an ended stream gets no reset past the cap stopped watching at the next request. It now watches until the connection closes.
+  - [x] Fixes from Codex's sixteenth review of Phase 2 (2026-12-04, on `ddaddbf`), all in tests:
+    - The HTTP/2 headers-timeout test passed even when the hop gave up before its deadline. It now checks that the hop took at least its 300 ms.
+    - The idle-sweep test measured both connections' idle time from after the second request, so a pause between the two requests could expire the first connection, correctly, and fail the test. The check that keeps them now counts from before the first request, and the check that closes them from after the second.
   - [ ] Deferred, needing an h2 change or upgrade (a dependency change that needs approval):
     - Accept an HTTP/2 `204` or `304` to a request other than `HEAD` that declares a `content-length` above 0 and ends with an empty `DATA` frame. h2 0.4.20 refuses it.
     - Cap a stream's queued interim responses as they arrive. What one read queues before Vush sees the 17th is still cleared at once.
