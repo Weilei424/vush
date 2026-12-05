@@ -123,7 +123,11 @@ impl Jar {
     }
 
     /// Stores one `Set-Cookie` value received from `target` (RFC 6265 §5.3).
+    /// Removes expired cookies first, as RFC 6265 §5.3 asks at any time, so a
+    /// cookie set again after it expired is new and gets a new creation order,
+    /// even when no pick removed the old one, as after a `TRACE` hop.
     pub(crate) fn store(&mut self, set_cookie: &[u8], target: &Target, now: SystemTime) {
+        self.cookies.retain(|c| !c.expired(now));
         let Some(parsed) = parse::parse(set_cookie, now) else {
             return;
         };
@@ -174,9 +178,6 @@ impl Jar {
             c.expires = expires;
             c.used = used;
             return;
-        }
-        if self.cookies.len() >= self.max {
-            self.cookies.retain(|c| !c.expired(now));
         }
         while self.cookies.len() >= self.max {
             let Some(oldest) = (0..self.cookies.len())
@@ -446,6 +447,38 @@ mod tests {
             "a=1; Expires=Thu, 01 Jan 1970 00:00:00 GMT",
         );
         assert!(j.cookies.is_empty());
+    }
+
+    /// RFC 6265 §5.3 evicts expired cookies at any time, so a cookie set
+    /// again after it expired is a new one and goes after older ones, even
+    /// with no pick in between, as after a `TRACE` hop.
+    #[test]
+    fn a_cookie_set_again_after_expiring_is_new() {
+        let mut j = jar(64);
+        put(&mut j, "http://h.test/", "a=1; Max-Age=10");
+        put(&mut j, "http://h.test/", "b=1");
+        j.store(b"a=2", &target("http://h.test/"), later(10));
+        assert_eq!(sent_at(&mut j, "http://h.test/", later(10)), "b=1; a=2");
+    }
+
+    /// The new cookie is also newer when a full jar breaks a tie on last
+    /// use, so an older one goes first.
+    #[test]
+    fn a_cookie_set_again_after_expiring_is_evicted_as_new() {
+        let mut j = jar(3);
+        put(&mut j, "http://h.test/", "a=1; Max-Age=10");
+        put(&mut j, "http://h.test/", "b=1");
+        put(&mut j, "http://h.test/", "c=1");
+        let t = target("http://h.test/");
+        j.store(b"a=2", &t, later(10));
+        // One pick counts all three as last used together.
+        let all = sent_at(&mut j, "http://h.test/", later(10));
+        assert_eq!(all.split("; ").count(), 3);
+        j.store(b"d=1", &t, later(10));
+        assert_eq!(
+            sent_at(&mut j, "http://h.test/", later(10)),
+            "c=1; a=2; d=1"
+        );
     }
 
     #[test]
