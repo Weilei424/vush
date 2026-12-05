@@ -683,7 +683,7 @@ impl Progress {
 /// stored cookies in a `TRACE` request. A hop is readied on its own, so a
 /// redirect that keeps `TRACE` adds no cookie either, and one that turns it
 /// into `GET` adds them as usual. Its response's `Set-Cookie` is still
-/// stored.
+/// stored, and storing one removes the expired cookies first.
 fn ready(
     request: &HttpRequest,
     jar: Option<&mut Jar>,
