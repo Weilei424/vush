@@ -973,20 +973,25 @@ mod tests {
         );
     }
 
+    /// Each connection became idle once its hop had read its body to the
+    /// end, between `before` and `after`, however long the hops took. So at
+    /// `before` + 89 s neither has been idle 90 s, and at `after` + 90 s both
+    /// have.
     #[tokio::test(flavor = "multi_thread")]
     async fn the_sweep_closes_connections_idle_for_90_s() {
         let (a, b) = (spawn_h1().await, spawn_h1().await);
         let pool = pool(HttpVersion::Http1);
+        let before = Instant::now();
         for addr in [a, b] {
             assert!(hop(&pool, addr).await.setup.is_some());
         }
-        let t0 = Instant::now();
+        let after = Instant::now();
         assert_eq!(pool.origins(), 2);
 
-        pool.sweep(t0 + Duration::from_secs(89));
+        pool.sweep(before + Duration::from_secs(89));
         assert_eq!(pool.origins(), 2, "both connections were kept");
 
-        pool.sweep(t0 + IDLE_TIMEOUT + Duration::from_millis(1));
+        pool.sweep(after + IDLE_TIMEOUT + Duration::from_millis(1));
         assert_eq!(pool.origins(), 0);
         for addr in [a, b] {
             assert!(hop(&pool, addr).await.setup.is_some(), "a new connection");
