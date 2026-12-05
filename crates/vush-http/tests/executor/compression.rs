@@ -276,6 +276,46 @@ async fn an_http2_204_or_304_payload_is_never_decoded() {
     }
 }
 
+/// Codex's case (ruling R84). A byte range is a range of the
+/// representation's encoded bytes (RFC 9110 §14.1.2), so bytes 12 to 27 of
+/// a gzip stream are no gzip stream. Served as a `206` labelled `gzip`,
+/// they come back under `decompress` exactly as sent, with the response's
+/// headers as received. Decoded, the slice failed as `protocol` in `body`.
+async fn a_partial_body_is_never_decoded(version: HttpVersion, wire: WireVersion) {
+    let stream = gzip(HELLO);
+    assert!(stream.len() > 28, "the stream holds bytes 12 to 27");
+    let slice = stream[12..28].to_vec();
+    let range = format!("bytes 12-27/{}", stream.len());
+    let addr = spawn_auto({
+        let range = range.clone();
+        move |_: Request<Incoming>| {
+            let headers = [("content-encoding", "gzip"), ("content-range", &*range)];
+            ready(reply(206, &headers, slice.clone()))
+        }
+    })
+    .await;
+    let executor = decoding(version, true, RootCertStore::empty());
+    let hop = send(&executor, &get(format!("http://{addr}/"))).await;
+    let got = response(&hop);
+    assert_eq!(got.version, wire);
+    assert_eq!(got.status, 206);
+    assert_eq!(got.body, stream[12..28]);
+    assert!(!got.truncated);
+    assert_eq!(hop.sizes.received, 16);
+    assert_eq!(header_values(got, "content-encoding"), [b"gzip"]);
+    assert_eq!(header_values(got, "content-range"), [range.as_bytes()]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_partial_body_is_never_decoded_over_http1() {
+    a_partial_body_is_never_decoded(HttpVersion::Http1, WireVersion::Http11).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_partial_body_is_never_decoded_over_http2() {
+    a_partial_body_is_never_decoded(HttpVersion::Http2, WireVersion::Http2).await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn other_encodings_are_kept_raw() {
     let raw = [0x28, 0xb5, 0x2f, 0xfd, 0x00, 0x01, 0xff, 0x7f];
