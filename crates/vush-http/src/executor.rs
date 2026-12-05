@@ -217,9 +217,11 @@ pub(crate) enum Transport {
 ///   runs in steps with a yield after each, so `timeout` covers it. A step
 ///   hands back at most 64 KiB of output, but a br step can decode up to
 ///   the stream's window, at most 16 MiB, first, because brotli writes its
-///   ring buffer out only when it fills. Any other body is kept raw, and the
-///   headers are left as received. A corrupt compressed body fails as `protocol` in
-///   `body`. `decompress` doesn't change pool sharing.
+///   ring buffer out only when it fills. A `206` body is never decoded,
+///   because a range is a slice of the encoded bytes. It and any other body
+///   are kept raw, and the headers are left as received. A corrupt
+///   compressed body fails as `protocol` in `body`. `decompress` doesn't
+///   change pool sharing.
 /// - `pool` says where connections live. Under `shared` and `scenario`, all
 ///   the sessions of an executor use its one pool, which [`Executors`] shares
 ///   with other executors under `shared`. Under `vu`, each session holds its
@@ -505,9 +507,12 @@ impl Executor {
         let (parts, mut body) = head.into_parts();
         let version = wire_version(parts.version)
             .ok_or_else(|| failure(FailureKind::Protocol, FailureStage::Headers))?;
-        // The encoding is known only now, from the head.
-        let encoding = self
-            .decompress
+        // The encoding is known only now, from the head. A `206` body is
+        // never decoded: a byte range is a range of the representation's
+        // encoded bytes (RFC 9110 §14.1.2), so a slice of a gzip or br
+        // stream, or a `multipart/byteranges` body of such slices, is no
+        // stream to decode. It is kept as received.
+        let encoding = (self.decompress && parts.status != StatusCode::PARTIAL_CONTENT)
             .then(|| decode::encoding(&parts.headers))
             .flatten();
         let capture = progress.capture.insert(Capture::new(self.limit, encoding));
