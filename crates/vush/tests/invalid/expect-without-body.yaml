@@ -1,0 +1,14 @@
+# a request without a body that expects 100-continue
+schema_version: 1
+name: broken
+scenarios:
+  - name: upload
+    load: { model: closed_vus, vus: 1, iterations: 1 }
+    steps:
+      - request:
+          method: POST
+          url: "http://localhost:8080/upload"
+          headers:
+            X-A: v
+            Expect: "100-continue"
+          body: ""
