@@ -17,7 +17,8 @@
 //! - **A request** is handed to h2 as hyper's HTTP/2 client handed it, but
 //!   for its `Host`: the URI stays absolute, for h2 to turn into the
 //!   pseudo-headers, the headers go as `prepare` made them, `content-length`
-//!   follows hyper's rule, and an empty body ends the stream with the head.
+//!   follows hyper's rule but is never added to a `TRACE`, and an empty body
+//!   ends the stream with the head.
 //!   A `Host` the request sets is the URI's authority instead of the URL's,
 //!   and isn't sent as a header (RFC 9113 §8.3.1). The hop builds this head
 //!   before it waits at the gate. Each request goes on a fresh clone of the
@@ -131,7 +132,9 @@ pub(super) async fn handshake(conn: Conn) -> Result<(SendRequest<Bytes>, H2Conne
 /// everything else that follows the URL, keep the URL's authority. It sets
 /// `content-length` when the request has none and either the body isn't
 /// empty or the method defines a body, which `GET`, `HEAD`, `DELETE` and
-/// `CONNECT` don't: hyper's rule.
+/// `CONNECT` don't: hyper's rule. Nor does `TRACE`, which can't have one
+/// (RFC 9110 §9.3.8), so a `TRACE` gets no `content-length`, as RFC 9110
+/// §8.6 asks and as over HTTP/1.1. Hyper's rule would send `0`.
 pub(super) fn h2_request(request: &Request<Bytes>) -> Request<()> {
     let mut head = Request::new(());
     *head.method_mut() = request.method().clone();
@@ -146,7 +149,7 @@ pub(super) fn h2_request(request: &Request<Bytes>) -> Request<()> {
     let len = request.body().len();
     let defines_a_body = !matches!(
         *request.method(),
-        Method::GET | Method::HEAD | Method::DELETE | Method::CONNECT
+        Method::GET | Method::HEAD | Method::DELETE | Method::CONNECT | Method::TRACE
     );
     if (len != 0 || defines_a_body) && !head.headers().contains_key(CONTENT_LENGTH) {
         // `prepare` caps the headers far below the map's limit, so the
@@ -854,12 +857,13 @@ mod tests {
     }
 
     #[test]
-    fn content_length_follows_hypers_rule() {
+    fn content_length_follows_hypers_rule_and_skips_trace() {
         assert_eq!(content_length("GET", b""), None);
         assert_eq!(content_length("POST", b""), Some("0".to_owned()));
         assert_eq!(content_length("POST", b"{\"a\":1}"), Some("7".to_owned()));
         assert_eq!(content_length("DELETE", b""), None);
         assert_eq!(content_length("DELETE", b"abc"), Some("3".to_owned()));
+        assert_eq!(content_length("TRACE", b""), None);
     }
 
     /// The URI and the `host` values of the head h2 is handed for a `GET` to
