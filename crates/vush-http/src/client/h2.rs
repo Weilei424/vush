@@ -951,7 +951,8 @@ mod tests {
         let (a, b) = (spawn_h2c().await, spawn_h2c().await);
         let pool = pool(HttpVersion::Http2);
         for addr in [a, b] {
-            assert!(hop(&pool, addr).await.setup.is_some());
+            let handed = within("a hop before the sweep got no answer", hop(&pool, addr)).await;
+            assert!(handed.setup.is_some());
         }
         let t0 = Instant::now();
         assert_eq!(pool.origins(), 2);
@@ -962,7 +963,8 @@ mod tests {
         pool.sweep(t0 + IDLE_TIMEOUT + Duration::from_millis(1));
         assert_eq!(pool.origins(), 0);
         for addr in [a, b] {
-            assert!(hop(&pool, addr).await.setup.is_some(), "a new connection");
+            let handed = within("a hop after the sweep got no answer", hop(&pool, addr)).await;
+            assert!(handed.setup.is_some(), "a new connection");
         }
     }
 
@@ -1464,12 +1466,17 @@ mod tests {
 
         let mut first = Box::pin(send_get(pool.clone(), url.clone()));
         // Biased: a hop that has ended always wins, so it fails the test
-        // even when the server's signal is ready too.
-        tokio::select! {
-            biased;
-            _ = &mut first => panic!("the hop on stream 1 ended before any answer"),
-            seen = opened => seen.expect("the server read the request on stream 1"),
-        }
+        // even when the server's signal is ready too. The hop has no
+        // deadline, so a hop that stalls before its request goes out would
+        // leave both waiting: the guard ends that.
+        within("the server never read the request on stream 1", async {
+            tokio::select! {
+                biased;
+                _ = &mut first => panic!("the hop on stream 1 ended before any answer"),
+                seen = opened => seen.expect("the server read the request on stream 1"),
+            }
+        })
+        .await;
 
         let mut body = within("stream 3 got no head", send_get(pool.clone(), url))
             .await
