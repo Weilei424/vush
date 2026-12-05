@@ -75,9 +75,12 @@ pub enum Outcome {
 
 /// One hop: one `send` call and how it ended.
 ///
-/// A hop sends one request on the wire, unless it failed in `prepare`: then
-/// it sent nothing. Its stage and `sizes.sent == 0` tell it apart, so Phases 5
-/// and 6 can leave such hops out of wire counts.
+/// A hop hands at most one request to a connection. One that failed in
+/// `prepare` or `connect` handed none and sent nothing, and its stage alone
+/// tells it apart, so Phases 5 and 6 can leave such hops out of wire counts.
+/// One that failed in a later stage handed its request over. That request
+/// normally reached the wire, but a connection that failed right after can
+/// have lost it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HopRecord {
     /// How long the hop took.
