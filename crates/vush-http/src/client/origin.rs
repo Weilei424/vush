@@ -887,6 +887,7 @@ async fn open_h2(
         connection,
         info,
         owner,
+        h2::CLOSE_GRACE,
         move |link, goaway| {
             if let Some(pool) = Pool::upgrade(&pool) {
                 pool.retire(&key, link, goaway);
