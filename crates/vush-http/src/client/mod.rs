@@ -1170,8 +1170,10 @@ mod tests {
     /// blocking pool hands h2 that head, on a sender it keeps: h2 takes the
     /// lock more than once to take a request, and once more to drop a
     /// sender, so the connection's task may block on the value between, and
-    /// the test's own thread must never wait for the lock. Only once the
-    /// hop's deadline has passed does the test let the value go.
+    /// the test's own thread must never wait for the lock. The hop's task
+    /// sets its deadline as it starts and tells the test, so a task first
+    /// polled late still reaches its check before the deadline. Only once
+    /// that deadline has passed does the test let the value go.
     ///
     /// The hop fails as `timeout` in `connect` and names no connection, its
     /// marker stays in `connect`, and the server never sees its stream: the
@@ -1181,12 +1183,20 @@ mod tests {
         let (addr, streams) = spawn_h2_frames().await;
         let pool = pool(HttpVersion::Http2);
         // The connection is made and its gate open, so no hop waits there.
-        hop(&pool, addr).await;
+        tokio::time::timeout(HANG, hop(&pool, addr))
+            .await
+            .expect("the first hop ended");
 
         let uri: Uri = format!("http://{addr}/").parse().unwrap();
         let key = origin(&uri).unwrap();
-        let (conn, take, _) = pool.checkout_h2(&key, &uri).await.unwrap();
-        let Ok(slot) = take.await else {
+        let (conn, take, _) = tokio::time::timeout(HANG, pool.checkout_h2(&key, &uri))
+            .await
+            .expect("the checkout ended")
+            .unwrap();
+        let Ok(slot) = tokio::time::timeout(HANG, take)
+            .await
+            .expect("the take ended")
+        else {
             panic!("the gate is open");
         };
         let (entered_tx, entered) = tokio::sync::oneshot::channel();
@@ -1214,11 +1224,14 @@ mod tests {
             .expect("h2 dropped the value")
             .unwrap();
 
-        // Enough for the hop to reach its check, had it cloned after it.
-        let deadline = Instant::now() + Duration::from_millis(200);
+        let (started, deadline) = tokio::sync::oneshot::channel();
         let late = {
             let pool = pool.clone();
             tokio::spawn(async move {
+                // Enough for the hop to reach its check, had it cloned after
+                // it.
+                let deadline = Instant::now() + Duration::from_millis(200);
+                let _ = started.send(deadline);
                 let marker = StageMarker::new();
                 marker.set(FailureStage::Connect);
                 let url = format!("http://{addr}/");
@@ -1226,6 +1239,10 @@ mod tests {
                 (outcome, handed.is_none(), marker.get())
             })
         };
+        let deadline = tokio::time::timeout(HANG, deadline)
+            .await
+            .expect("the hop started")
+            .unwrap();
         while Instant::now() < deadline {
             tokio::task::yield_now().await;
         }
@@ -1251,7 +1268,9 @@ mod tests {
             .unwrap();
         assert!(holder.is_some(), "h2 takes the test's stream");
         drop((sender, holder, slot));
-        hop(&pool, addr).await;
+        tokio::time::timeout(HANG, hop(&pool, addr))
+            .await
+            .expect("the last hop ended");
         assert_eq!(
             *streams.lock().unwrap(),
             [1, 3, 5],
