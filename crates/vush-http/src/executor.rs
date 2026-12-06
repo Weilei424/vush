@@ -127,8 +127,13 @@ pub struct Session {
 /// builder.
 pub(crate) const HEAD_BUFFER_BYTES: usize = 417_792;
 
-/// The most bytes an HTTP/2 response header list may hold: 16 KiB. The
-/// client advertises it, so a server that honors it sends no more.
+/// The most bytes an HTTP/2 response header list may hold: 16 KiB. Its size
+/// is counted as RFC 9113 §6.5.2 counts it: each field's name and value plus
+/// 32 bytes, `:status` included. A list of up to this size passes, and a
+/// larger one fails. h2 refuses a list whose size reaches the setting it is
+/// given, so the setting the client advertises is one byte above this
+/// limit. The setting is advisory, and a list of exactly that size is still
+/// refused.
 pub(crate) const H2_HEADER_LIST_BYTES: u32 = 16_384;
 
 /// A hop's request, and the pool it goes through, which counts the body
