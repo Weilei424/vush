@@ -405,7 +405,7 @@ impl Executor {
         // pool moves the marker to `headers` when it hands the request over:
         // under HTTP/1.1 when it hands hyper the request, and under HTTP/2
         // when h2 takes it. Every move is on this hop's task.
-        let marker = Arc::new(StageMarker::new());
+        let marker = StageMarker::new();
         marker.set(FailureStage::Connect);
         let hop = self.drive(sending, &marker, deadline, progress, jar);
         let mut hop = std::pin::pin!(hop);
@@ -434,7 +434,7 @@ impl Executor {
     async fn drive(
         &self,
         sending: Sending<'_>,
-        marker: &Arc<StageMarker>,
+        marker: &StageMarker,
         deadline: Option<Instant>,
         progress: &mut Progress,
         jar: Option<(&mut Jar, &Target)>,
