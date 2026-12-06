@@ -45,6 +45,9 @@
 //!   connection's allows none until the server's first `SETTINGS`. So the
 //!   pool's idle timeout closes only connections no hop uses or waits on,
 //!   and the hops' own deadlines bound how long they wait.
+//!   [`Gate::poll_idle`] waits for the gate to be idle: its waker is woken
+//!   when the gate becomes so, after the last slot or take, whatever order
+//!   h2's own handles drop in.
 //!
 //! It is built on a std mutex, held only to change the count and the queue,
 //! never across an `.await`. Withdrawal and polling both run under it, so a
@@ -87,6 +90,9 @@ struct State {
     /// When the gate last became idle, with no slot held and no take in the
     /// queue, or when it was made. `None` while it is busy.
     idle_since: Option<Instant>,
+    /// The waker of the last `Pending` [`Gate::poll_idle`], woken when the
+    /// gate next becomes idle.
+    idle_waker: Option<Waker>,
 }
 
 struct Entry {
@@ -110,6 +116,7 @@ impl Gate {
                 next: 0,
                 queue: VecDeque::new(),
                 idle_since: Some(Instant::now()),
+                idle_waker: None,
             }),
         })
     }
@@ -196,6 +203,21 @@ impl Gate {
         self.lock().idle_since
     }
 
+    /// Ready while the gate is idle. While it is busy, it keeps the waker,
+    /// in place of the last one kept, and wakes it once the gate becomes
+    /// idle.
+    pub(crate) fn poll_idle(&self, cx: &mut Context<'_>) -> Poll<()> {
+        let mut state = self.lock();
+        if state.idle_since.is_some() {
+            return Poll::Ready(());
+        }
+        match &mut state.idle_waker {
+            Some(waker) => waker.clone_from(cx.waker()),
+            none => *none = Some(cx.waker().clone()),
+        }
+        Poll::Pending
+    }
+
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -218,7 +240,7 @@ impl State {
                 woken.extend(entry.waker.take());
             }
         }
-        self.track_idle();
+        woken.extend(self.track_idle());
         woken
     }
 
@@ -226,7 +248,8 @@ impl State {
     /// the count is above the limit. Each keeps its place in the queue, and
     /// its next poll waits. Its waker was taken when it was granted, so it
     /// has none to give. The granted takes come first, so it walks back
-    /// from the last of them.
+    /// from the last of them. The withdrawn takes wait in the queue, so the
+    /// gate stays busy, and `idle_since` stays right.
     fn withdraw(&mut self) {
         for entry in self.queue.range_mut(..self.granted).rev() {
             if self.open <= self.limit {
@@ -236,8 +259,6 @@ impl State {
             self.open -= 1;
             self.granted -= 1;
         }
-        // The withdrawn takes wait in the queue, so the gate stays busy.
-        self.track_idle();
     }
 
     /// Frees one counted slot, which goes to the take that has waited
@@ -248,7 +269,8 @@ impl State {
     }
 
     /// Takes the take `id` out of the queue. A grant it held goes to the
-    /// take that has waited longest, whose waker it gives.
+    /// take that has waited longest, whose waker it gives. So does the
+    /// waker of [`Gate::poll_idle`], if the gate becomes idle.
     fn leave(&mut self, id: u64) -> Vec<Waker> {
         let granted = self
             .queue
@@ -256,25 +278,30 @@ impl State {
             .ok()
             .and_then(|at| self.queue.remove(at))
             .is_some_and(|entry| entry.granted);
-        let woken = if granted {
+        let mut woken = if granted {
             self.granted -= 1;
             self.release()
         } else {
             Vec::new()
         };
-        self.track_idle();
+        woken.extend(self.track_idle());
         woken
     }
 
     /// Keeps `idle_since` right after the count or the queue changed. The
     /// gate is busy while a slot is held, or a take waits in the queue,
-    /// granted or not, and idle from the moment neither is so.
-    fn track_idle(&mut self) {
-        self.idle_since = if self.open > 0 || !self.queue.is_empty() {
-            None
-        } else {
-            Some(self.idle_since.unwrap_or_else(Instant::now))
-        };
+    /// granted or not, and idle from the moment neither is so. It gives the
+    /// waker of [`Gate::poll_idle`] when the gate has just become idle.
+    fn track_idle(&mut self) -> Option<Waker> {
+        if self.open > 0 || !self.queue.is_empty() {
+            self.idle_since = None;
+            return None;
+        }
+        if self.idle_since.is_some() {
+            return None;
+        }
+        self.idle_since = Some(Instant::now());
+        self.idle_waker.take()
     }
 }
 
@@ -302,9 +329,11 @@ impl Future for Take {
         };
         let mut state = self.gate.lock();
         if state.closed {
-            // A closed gate grants nothing, so a freed slot wakes no one.
-            drop(state.leave(id));
+            // A closed gate grants nothing, so a freed slot wakes no take,
+            // but the gate may become idle.
+            let woken = state.leave(id);
             drop(state);
+            wake(woken);
             self.id = None;
             return Poll::Ready(Err(Closed));
         }
@@ -315,10 +344,9 @@ impl Future for Take {
         let entry = &mut state.queue[at];
         if entry.granted {
             // Its grant becomes the slot, still counted, so the gate stays
-            // busy.
+            // busy, and `idle_since` stays right.
             state.queue.remove(at);
             state.granted -= 1;
-            state.track_idle();
             drop(state);
             self.id = None;
             return Poll::Ready(Ok(Slot {
@@ -757,5 +785,69 @@ mod tests {
         let before = Instant::now();
         drop(two);
         assert!(gate.idle_since().is_some_and(|since| since >= before));
+    }
+
+    /// Polls `gate`'s [`Gate::poll_idle`] once with `woken`'s waker.
+    fn poll_idle(gate: &Gate, woken: &Arc<Woken>) -> Poll<()> {
+        gate.poll_idle(&mut Context::from_waker(&Waker::from(woken.clone())))
+    }
+
+    /// Ruling R94. `poll_idle` is ready on an idle gate. On a busy one it
+    /// keeps its waker, which nothing wakes while the gate stays busy, and
+    /// which the end of the last slot wakes.
+    #[test]
+    fn the_end_of_the_last_slot_wakes_the_idle_waiter() {
+        let gate = Gate::new(2);
+        let woken = Arc::new(Woken::default());
+        assert!(poll_idle(&gate, &woken).is_ready(), "a new gate is idle");
+
+        let one = slot(&mut gate.take());
+        let two = slot(&mut gate.take());
+        assert!(poll_idle(&gate, &woken).is_pending());
+        drop(one);
+        assert!(!woken.0.load(Ordering::SeqCst), "a slot is still held");
+        assert!(poll_idle(&gate, &woken).is_pending());
+        drop(two);
+        assert!(woken.0.load(Ordering::SeqCst), "the last slot wakes it");
+        assert!(poll_idle(&gate, &woken).is_ready());
+    }
+
+    /// Ruling R94. Every way a gate becomes idle wakes the idle waiter: a
+    /// queued take dropped, a take polled on a closed gate, and a granted
+    /// take dropped before its poll. A freed slot that goes to a queued take
+    /// leaves the gate busy and wakes nothing, and only the newest waker is
+    /// kept.
+    #[test]
+    fn each_way_to_idle_wakes_the_idle_waiter() {
+        let gate = Gate::new(0);
+        let mut queued = gate.take();
+        assert!(poll_once(&mut queued).is_pending());
+        let woken = Arc::new(Woken::default());
+        assert!(poll_idle(&gate, &woken).is_pending());
+        drop(queued);
+        assert!(woken.0.load(Ordering::SeqCst), "a queued take dropped");
+
+        let mut queued = gate.take();
+        assert!(poll_once(&mut queued).is_pending());
+        let woken = Arc::new(Woken::default());
+        assert!(poll_idle(&gate, &woken).is_pending());
+        gate.close();
+        assert!(!woken.0.load(Ordering::SeqCst), "the take is still queued");
+        assert!(matches!(poll_once(&mut queued), Poll::Ready(Err(Closed))));
+        assert!(woken.0.load(Ordering::SeqCst), "a take polled closed");
+
+        let gate = Gate::new(1);
+        let held = slot(&mut gate.take());
+        let mut queued = gate.take();
+        assert!(poll_once(&mut queued).is_pending());
+        let stale = Arc::new(Woken::default());
+        assert!(poll_idle(&gate, &stale).is_pending());
+        let woken = Arc::new(Woken::default());
+        assert!(poll_idle(&gate, &woken).is_pending());
+        drop(held);
+        assert!(!woken.0.load(Ordering::SeqCst), "the slot went to the take");
+        drop(queued);
+        assert!(woken.0.load(Ordering::SeqCst), "a granted take dropped");
+        assert!(!stale.0.load(Ordering::SeqCst), "only the newest is kept");
     }
 }
