@@ -97,13 +97,13 @@
 //! idle on another runtime closes only at the next checkout of its origin.
 //! Vush's CLI runs one runtime.
 //!
-//! However an HTTP/2 connection leaves the pool, by the sweep, a retire or
-//! the pool's drop, it has [`CLOSE_GRACE`](self::h2::CLOSE_GRACE) to close
-//! once no stream is left on it, and then its own task drops it, which
-//! closes the socket even when the peer has stopped reading. An HTTP/1.1
-//! connection needs no such bound: hyper shuts it down once it is dropped,
-//! and its writes, its flushes and its shutdown fail once one waits past
-//! the connector's write-stall limit.
+//! However the pool lets an HTTP/2 connection go (by the sweep, at a checkout,
+//! as a spare, by a retire, or with the pool), it has
+//! [`CLOSE_GRACE`](self::h2::CLOSE_GRACE) to close once no stream is left on
+//! it, and then its own task drops it, which closes the socket even when the
+//! peer has stopped reading. An HTTP/1.1 connection needs no such bound: hyper
+//! shuts it down once it is dropped, and its writes, its flushes and its
+//! shutdown fail once one waits past the connector's write-stall limit.
 //!
 //! A pool's lock is never held across an `.await`, or while calling into
 //! hyper or h2: connections are checked, cloned and dropped outside it.
