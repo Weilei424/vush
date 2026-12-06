@@ -12,15 +12,15 @@ use vush_core::protocol::{Failure, FailureKind, FailureStage, JsonValue};
 use vush_http::Executor;
 
 use crate::common::{
-    CountingListener, Echo, HEAD_BUFFER_BYTES, LOCALHOST, MIB, NO_DIR, TIMEOUT, TestCa,
+    CountingListener, Echo, H2Answer, HEAD_BUFFER_BYTES, LOCALHOST, MIB, NO_DIR, TIMEOUT, TestCa,
     close_after_head, echo, executor, failure, garbage_status, get, h2_204_of_length_0_with_data,
     h2_204_then_trailers, h2_204_with_data, h2_204_with_two_data_frames,
     h2_304_of_length_80_then_data, h2_304_of_length_80_then_protocol_reset, h2_304_then_trailers,
     h2_304_with_data, h2_no_error_reset_after_one_frame, h2_reset_after_one_frame, head_of_1_mb,
-    head_of_len, head_of_the_buffer, hold, http10_to_close, hundred_and_one_headers,
-    hundred_headers, limited, malformed_chunk, method, pairs, poll_once, refused_port, reply, send,
-    send_within, silent_after_head, spawn_auto, spawn_h2_204_then_trailers,
-    spawn_h2_204_with_open_data, spawn_raw, spawn_tls, stalled_body, trusting,
+    head_of_len, head_of_the_buffer, header_values, hold, http10_to_close, hundred_and_one_headers,
+    hundred_headers, limited, malformed_chunk, method, pairs, poll_once, refused_port, response,
+    send, send_within, silent_after_head, spawn_auto, spawn_h2_204_then_trailers,
+    spawn_h2_204_with_open_data, spawn_h2_answers, spawn_raw, spawn_tls, stalled_body, trusting,
     two_mib_promised_then_stall,
 };
 
@@ -811,20 +811,36 @@ async fn a_head_that_fills_the_buffer_passes_and_1_mb_is_too_large() {
     assert_eq!(failed.message, "the response head is too large");
 }
 
-/// The client advertises a 16 KiB header list, so a larger head is a
-/// protocol failure rather than a reset or a hang.
+/// Ruling R96. An HTTP/2 head may hold 16 KiB, counted as RFC 9113 §6.5.2
+/// counts it: each field's name and value plus 32 bytes, `:status`
+/// included. h2's own server sends only the fields it is given, so the count
+/// is exact: `:status: 200` is 42 bytes, and `x-big` with a value of `n`
+/// bytes is 37 + `n`. A head of 16,384 bytes passes whole, and one of 16,385
+/// is a protocol failure in `headers`, not a reset or a hang.
 #[tokio::test(flavor = "multi_thread")]
-async fn an_http2_head_over_16_kib_is_a_protocol_failure() {
-    let addr =
-        spawn_auto(|_request| async { reply(200, &[("x-big", &"a".repeat(17_000))], Vec::new()) })
-            .await;
-    let hop = send(
-        &executor(HttpVersion::Http2),
-        &get(format!("http://{addr}/")),
-    )
+async fn an_http2_head_of_16_kib_passes_and_one_byte_more_fails() {
+    let addr = spawn_h2_answers(|parts| {
+        let size: usize = parts.uri.path()[1..].parse().unwrap();
+        H2Answer {
+            head: vec![("x-big", "a".repeat(size - 42 - 37))],
+            ..H2Answer::default()
+        }
+    })
     .await;
+    let executor = executor(HttpVersion::Http2);
+
+    let hop = send(&executor, &get(format!("http://{addr}/16384"))).await;
+    let got = response(&hop);
+    assert_eq!(got.status, 200);
+    assert_eq!(header_values(got, "x-big"), [b"a".repeat(16_305)]);
+
+    let hop = send(&executor, &get(format!("http://{addr}/16385"))).await;
     assert_eq!(
-        failure(&hop),
-        (FailureKind::Protocol, FailureStage::Headers)
+        hop.outcome,
+        Err(Failure {
+            kind: FailureKind::Protocol,
+            stage: FailureStage::Headers,
+            message: "the response broke HTTP rules",
+        })
     );
 }
