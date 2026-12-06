@@ -52,7 +52,9 @@ pub enum RequestUrl {
 /// A resolved request body.
 #[derive(Clone, PartialEq)]
 pub enum HttpBody {
-    /// A JSON value, which the executor serializes.
+    /// A JSON value, which the executor serializes. One nested deeper than
+    /// [`MAX_JSON_DEPTH`](crate::protocol::MAX_JSON_DEPTH) fails `send` as
+    /// `invalid_request`.
     Json(JsonValue),
     /// Text, sent as it is.
     Text(String),
