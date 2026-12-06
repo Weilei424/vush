@@ -133,7 +133,7 @@ pub(crate) struct Hop<'a> {
     /// The hop's stage. The pool moves it to `headers` when it hands the
     /// request over, to hyper under HTTP/1.1 or to h2 under HTTP/2, and
     /// back to `connect` when hyper hands the request back unsent.
-    pub marker: &'a Arc<StageMarker>,
+    pub marker: &'a StageMarker,
     /// The body bytes handed to hyper or h2 so far.
     pub sent: &'a Arc<AtomicU64>,
     /// The connection the request is handed to, set by the pool.
@@ -737,7 +737,7 @@ mod tests {
         url: &str,
         deadline: Option<Instant>,
     ) -> (Result<(), Failure>, Option<Handed>) {
-        let marker = Arc::new(StageMarker::new());
+        let marker = StageMarker::new();
         marker.set(FailureStage::Connect);
         try_hop_marked(pool, url, deadline, &marker).await
     }
@@ -748,7 +748,7 @@ mod tests {
         pool: &Pool,
         url: &str,
         deadline: Option<Instant>,
-        marker: &Arc<StageMarker>,
+        marker: &StageMarker,
     ) -> (Result<(), Failure>, Option<Handed>) {
         let request = Request::get(url).body(Bytes::new()).unwrap();
         try_request(pool, request, deadline, marker).await
@@ -759,7 +759,7 @@ mod tests {
         pool: &Pool,
         request: Request<Bytes>,
         deadline: Option<Instant>,
-        marker: &Arc<StageMarker>,
+        marker: &StageMarker,
     ) -> (Result<(), Failure>, Option<Handed>) {
         let sent = Arc::new(AtomicU64::new(0));
         let mut handed = None;
@@ -805,7 +805,7 @@ mod tests {
         assert_eq!(requests.load(Ordering::SeqCst), 1);
 
         // Passed by the time the pool checks it.
-        let marker = Arc::new(StageMarker::new());
+        let marker = StageMarker::new();
         marker.set(FailureStage::Connect);
         let (outcome, handed) = try_hop_marked(&pool, &url, Some(Instant::now()), &marker).await;
         assert_eq!(
@@ -899,7 +899,7 @@ mod tests {
         let url = format!("http://{}/", listener.local_addr().unwrap());
         pool.put(origin(&url.parse().unwrap()).unwrap(), conn);
 
-        let marker = Arc::new(StageMarker::new());
+        let marker = StageMarker::new();
         marker.set(FailureStage::Connect);
         let sent = Arc::new(AtomicU64::new(0));
         let mut handed = None;
@@ -950,7 +950,7 @@ mod tests {
             let key = origin(&url.parse().unwrap()).unwrap();
             let request = Request::get(&url).body(Bytes::new()).unwrap();
 
-            let marker = Arc::new(StageMarker::new());
+            let marker = StageMarker::new();
             marker.set(FailureStage::Connect);
             let sent = Arc::new(AtomicU64::new(0));
             let mut handed = None;
@@ -1085,7 +1085,7 @@ mod tests {
             .min()
             .unwrap();
 
-        let marker = Arc::new(StageMarker::new());
+        let marker = StageMarker::new();
         marker.set(FailureStage::Connect);
         let deadline = Instant::now() + copy / 4;
         let (outcome, handed) = try_request(&pool, request, Some(deadline), &marker).await;
