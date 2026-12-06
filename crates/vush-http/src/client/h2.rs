@@ -42,7 +42,9 @@
 //!   interim or final head fails the hop as `protocol` before the executor
 //!   sees the head, so none of its `Set-Cookie` values reach the jar, and
 //!   malformed trailers fail its body as `protocol`. Either resets the
-//!   stream with `PROTOCOL_ERROR` while it is still open. HTTP/1.1 needs no
+//!   stream with `PROTOCOL_ERROR` while it is still open. h2 cuts trailers
+//!   that reach its header list setting to the fields that fit, without a
+//!   word, so a field past the cut is never seen here. HTTP/1.1 needs no
 //!   such check: hyper trims a value's outer spaces and tabs, and `TE` is a
 //!   legal hop-by-hop field there.
 //! - **The body** goes in chunks of the capacity h2 assigns, inside the hop:
