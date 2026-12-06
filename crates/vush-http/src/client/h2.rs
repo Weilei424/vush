@@ -427,16 +427,17 @@ pub(super) const CLOSE_GRACE: Duration = Duration::from_secs(1);
 
 /// An HTTP/2 connection's task.
 ///
-/// Once every [`H2Conn`] handle is gone, by the pool's idle sweep, by a
-/// retire after a `GOAWAY` or a connection error, or with the pool, the
+/// Once every [`H2Conn`] handle is gone, however the pool let the connection go
+/// (by its idle sweep, at a checkout that finds it stale, as a spare from ALPN,
+/// by a retire after a `GOAWAY` or a connection error, or with the pool), the
 /// task drops its probe, so h2 sees its last sender gone and closes the
-/// connection once its streams end. Streams still open then go on, bounded
-/// by their hops' deadlines. Once none is left, when the gate is idle, the
-/// task gives the connection `grace` to close. If it hasn't ended by then,
-/// the task drops it, which closes the socket. The gate wakes the task when
-/// it becomes idle (see [`Gate::poll_idle`]), so the task needn't rely on
-/// the order h2's handles and the slot drop in, and it never wakes itself
-/// while a stream is open.
+/// connection once its streams end. Streams still open then go on, bounded by
+/// their hops' deadlines. Once none is left, when the gate is idle, the task
+/// gives the connection `grace` to close. If it hasn't ended by then, the task
+/// drops it, which closes the socket. The gate wakes the task when it becomes
+/// idle (see [`Gate::poll_idle`]), so the task needn't rely on the order h2's
+/// handles and the slot drop in, and it never wakes itself while a stream is
+/// open.
 struct Task<R: FnMut(&Arc<Link>, bool)> {
     connection: H2Connection,
     /// A sender of the task's own, polled after each poll of the connection.
@@ -1219,10 +1220,10 @@ mod tests {
         opener.join().unwrap().unwrap();
     }
 
-    /// Codex's case. Opens never wait for each other: a second open on a
-    /// connection ends while the first is still in progress, so a hop hands
-    /// h2 its request in the poll that checked its deadline, whatever
-    /// another hop's open is doing.
+    /// Codex's case. The count of opens in progress never makes one open
+    /// wait for another: a second open on a connection ends while the first
+    /// is still in progress. Only h2's `send_request` waits, for the
+    /// connection's lock, which this test replaces with a closure.
     #[test]
     fn an_open_never_waits_for_another() {
         let link = link();
