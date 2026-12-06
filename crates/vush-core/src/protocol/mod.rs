@@ -22,7 +22,7 @@ mod json;
 mod record;
 
 pub use failure::{Failure, FailureKind, FailureStage};
-pub use json::JsonValue;
+pub use json::{JsonValue, MAX_JSON_DEPTH};
 pub use record::{
     AttemptRecord, BodySizes, ConnectionId, ConnectionSetup, HopRecord, HopTiming, Outcome,
     StepRecord,
