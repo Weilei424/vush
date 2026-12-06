@@ -2828,6 +2828,83 @@ pub async fn spawn_h2_ids() -> StreamIds {
     StreamIds { addr, paths, open }
 }
 
+// ---- Exact HTTP/2 fields ----
+
+/// A response for [`spawn_h2_answers`]: `200` with these fields. h2's own
+/// server sends each field as it is given, adds none of its own, keeps a
+/// value's outer spaces and tabs, and lets a response carry `te: trailers`.
+#[derive(Default)]
+pub struct H2Answer {
+    /// The fields of a `103` sent before the final head, if any.
+    pub interim: Option<Vec<(&'static str, String)>>,
+    /// The final head's fields.
+    pub head: Vec<(&'static str, String)>,
+    /// Trailers sent after a body of `ok`, if any. With none, the final head
+    /// ends the stream.
+    pub trailers: Option<Vec<(&'static str, String)>>,
+}
+
+/// Serves HTTP/2 with prior knowledge on h2's own server. Each request gets
+/// what `answer` gives for its head.
+pub async fn spawn_h2_answers<F>(answer: F) -> SocketAddr
+where
+    F: Fn(&http::request::Parts) -> H2Answer + Send + Sync + 'static,
+{
+    let listener = bind().await;
+    let addr = listener.local_addr().unwrap();
+    let answer = Arc::new(answer);
+    tokio::spawn(async move {
+        while let Ok((tcp, _)) = listener.accept().await {
+            let answer = answer.clone();
+            tokio::spawn(async move {
+                let Ok(mut connection) = h2::server::handshake(tcp).await else {
+                    return;
+                };
+                while let Some(Ok((request, mut respond))) = connection.accept().await {
+                    let (parts, _) = request.into_parts();
+                    let _ = send_h2_answer(&mut respond, answer(&parts));
+                }
+            });
+        }
+    });
+    addr
+}
+
+/// Sends `answer` on `respond`'s stream.
+fn send_h2_answer(
+    respond: &mut h2::server::SendResponse<Bytes>,
+    answer: H2Answer,
+) -> Result<(), h2::Error> {
+    if let Some(fields) = answer.interim {
+        let mut interim = Response::new(());
+        *interim.status_mut() = StatusCode::EARLY_HINTS;
+        *interim.headers_mut() = field_map(fields);
+        respond.send_informational(interim)?;
+    }
+    let mut head = Response::new(());
+    *head.headers_mut() = field_map(answer.head);
+    let Some(trailers) = answer.trailers else {
+        respond.send_response(head, true)?;
+        return Ok(());
+    };
+    let mut stream = respond.send_response(head, false)?;
+    stream.send_data(Bytes::from_static(b"ok"), false)?;
+    stream.send_trailers(field_map(trailers))
+}
+
+/// `fields` as a header map, each value as it is given.
+fn field_map(fields: Vec<(&'static str, String)>) -> http::HeaderMap {
+    fields
+        .into_iter()
+        .map(|(name, value)| {
+            (
+                HeaderName::from_static(name),
+                HeaderValue::from_str(&value).unwrap(),
+            )
+        })
+        .collect()
+}
+
 // ---- Raw HTTP/2 servers ----
 
 /// What a raw HTTP/2 server does with each connection. See
