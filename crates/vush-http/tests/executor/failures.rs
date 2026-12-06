@@ -7,9 +7,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use vush_core::plan::{HttpSettings, HttpVersion, JsonNumber, MAX_REQUEST_HEADERS, ResourceLimits};
-use vush_core::protocol::http::{HttpBody, HttpRequest};
+use vush_core::protocol::http::{HttpBody, HttpExecutor, HttpRequest};
 use vush_core::protocol::{Failure, FailureKind, FailureStage, JsonValue};
-use vush_http::Executor;
+use vush_http::{Executor, Session};
 
 use crate::common::{
     CountingListener, Echo, H2Answer, HEAD_BUFFER_BYTES, LOCALHOST, MIB, NO_DIR, TIMEOUT, TestCa,
@@ -20,8 +20,8 @@ use crate::common::{
     head_of_len, head_of_the_buffer, header_values, hold, http10_to_close, hundred_and_one_headers,
     hundred_headers, limited, malformed_chunk, method, pairs, poll_once, refused_port, response,
     send, send_within, silent_after_head, spawn_auto, spawn_h2_204_then_trailers,
-    spawn_h2_204_with_open_data, spawn_h2_answers, spawn_raw, spawn_tls, stalled_body, trusting,
-    two_mib_promised_then_stall,
+    spawn_h2_204_with_open_data, spawn_h2_answers, spawn_h2_head_with_te, spawn_raw, spawn_tls,
+    stalled_body, trusting, two_mib_promised_then_stall,
 };
 
 #[tokio::test(flavor = "multi_thread")]
@@ -438,6 +438,174 @@ async fn an_http2_304_with_a_length_and_content_is_protocol() {
         );
         assert!(hop.timing.to_headers.is_some(), "{name}");
     }
+}
+
+/// The answers of the server the HTTP/2 field tests share. Each path but
+/// the last sets a cookie on its final head, and `/seen` reports the
+/// request's cookies, joined with `; `, in `x-seen-cookie`.
+///
+/// - `/trailing-space`, `/leading-tab` and `/te`: a final head with a value
+///   that ends with a space, one that starts with a tab, or `te: trailers`.
+/// - `/interim`: a `103` with a value that ends with a space, then a sound
+///   final head.
+/// - `/inner`: a `103` and a final head whose values hold spaces and tabs
+///   only inside them, the control.
+/// - `/trailers` and `/sound-trailers`: a sound head, a body, and trailers
+///   with a value that ends with a space, or with spaces only inside it.
+fn h2_fields(parts: &http::request::Parts) -> H2Answer {
+    let cookie = || ("set-cookie", "a=1".to_owned());
+    let value = |text: &str| ("x-v", text.to_owned());
+    match parts.uri.path() {
+        "/trailing-space" => H2Answer {
+            head: vec![cookie(), value("v ")],
+            ..H2Answer::default()
+        },
+        "/leading-tab" => H2Answer {
+            head: vec![cookie(), value("\tv")],
+            ..H2Answer::default()
+        },
+        "/te" => H2Answer {
+            head: vec![cookie(), ("te", "trailers".to_owned())],
+            ..H2Answer::default()
+        },
+        "/interim" => H2Answer {
+            interim: Some(vec![("link", "</a> ".to_owned())]),
+            head: vec![cookie()],
+            ..H2Answer::default()
+        },
+        "/inner" => H2Answer {
+            interim: Some(vec![("link", "</a>; rel=preload".to_owned())]),
+            head: vec![cookie(), value("a b\tc")],
+            ..H2Answer::default()
+        },
+        "/trailers" => H2Answer {
+            trailers: Some(vec![value("t ")]),
+            ..H2Answer::default()
+        },
+        "/sound-trailers" => H2Answer {
+            trailers: Some(vec![value("a b")]),
+            ..H2Answer::default()
+        },
+        _ => {
+            let seen: Vec<&str> = parts
+                .headers
+                .get_all("cookie")
+                .iter()
+                .map(|value| value.to_str().unwrap())
+                .collect();
+            H2Answer {
+                head: vec![("x-seen-cookie", seen.join("; "))],
+                ..H2Answer::default()
+            }
+        }
+    }
+}
+
+/// The cookies `session` sends to the [`h2_fields`] server at `addr`.
+async fn seen_cookie(executor: &Executor, session: &mut Session, addr: SocketAddr) -> String {
+    let hop = executor
+        .send(session, &get(format!("http://{addr}/seen")), TIMEOUT)
+        .await;
+    let values = header_values(response(&hop), "x-seen-cookie");
+    String::from_utf8(values.concat()).unwrap()
+}
+
+/// How a hop fails at a response that breaks HTTP rules, in `stage`.
+fn broke_rules(stage: FailureStage) -> Failure {
+    Failure {
+        kind: FailureKind::Protocol,
+        stage,
+        message: "the response broke HTTP rules",
+    }
+}
+
+/// Ruling R95. Under HTTP/2, a field value that starts or ends with a space
+/// or a tab (RFC 9113 §8.2.1), or a `te` field (§8.2.2), makes a response
+/// malformed, and a client must not accept it (§8.1.1). h2 lets both
+/// through, so the hop checks the head: each such head fails it as
+/// `protocol` in `headers`, before its `Set-Cookie` reaches the jar, so the
+/// next request to the same origin, on the same session, carries no cookie.
+/// The control, a head from the same server with spaces and tabs only inside
+/// a value, passes and stores its cookie.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_http2_head_with_malformed_fields_fails_and_sets_no_cookie() {
+    let addr = spawn_h2_answers(h2_fields).await;
+    let executor = executor(HttpVersion::Http2);
+    for path in ["/trailing-space", "/leading-tab", "/te"] {
+        let mut session = executor.new_session();
+        let url = format!("http://{addr}{path}");
+        let hop = executor.send(&mut session, &get(url), TIMEOUT).await;
+        assert_eq!(
+            hop.outcome.err(),
+            Some(broke_rules(FailureStage::Headers)),
+            "{path}"
+        );
+        assert!(hop.connection.is_some(), "{path}");
+        assert_eq!(
+            seen_cookie(&executor, &mut session, addr).await,
+            "",
+            "{path}"
+        );
+    }
+
+    let mut session = executor.new_session();
+    let url = format!("http://{addr}/inner");
+    let hop = executor.send(&mut session, &get(url), TIMEOUT).await;
+    assert_eq!(header_values(response(&hop), "x-v"), [b"a b\tc"]);
+    assert_eq!(seen_cookie(&executor, &mut session, addr).await, "a=1");
+}
+
+/// Ruling R95. A malformed head on a stream the server leaves open fails the
+/// hop as `protocol` in `headers`, and the client resets the stream with
+/// `PROTOCOL_ERROR` (0x1), as RFC 9113 §8.1.1 asks, not `CANCEL` (0x8).
+#[tokio::test(flavor = "multi_thread")]
+async fn an_http2_head_with_te_resets_its_stream_with_protocol_error() {
+    let server = spawn_h2_head_with_te().await;
+    let executor = executor(HttpVersion::Http2);
+    let hop = send(&executor, &get(format!("http://{}/", server.addr))).await;
+    assert_eq!(hop.outcome.err(), Some(broke_rules(FailureStage::Headers)));
+    // With the executor gone, h2 closes the connection, which ends the
+    // server's read if no reset came first.
+    drop(executor);
+    // A guard against a hang, not a timing.
+    let code = tokio::time::timeout(TIMEOUT, server.code())
+        .await
+        .expect("the server saw a reset or the close");
+    assert_eq!(code, Some(0x1));
+}
+
+/// Ruling R95. An interim response is a field section too, so a `103` with a
+/// value that ends with a space fails the hop as `protocol` in `headers`,
+/// though a sound final head follows it, and the jar keeps none of that
+/// head's cookies. The control's `103` holds spaces only inside a value, and
+/// its hop passes (see
+/// [`an_http2_head_with_malformed_fields_fails_and_sets_no_cookie`]).
+#[tokio::test(flavor = "multi_thread")]
+async fn an_http2_interim_head_with_malformed_fields_fails_the_hop() {
+    let addr = spawn_h2_answers(h2_fields).await;
+    let executor = executor(HttpVersion::Http2);
+    let mut session = executor.new_session();
+    let url = format!("http://{addr}/interim");
+    let hop = executor.send(&mut session, &get(url), TIMEOUT).await;
+    assert_eq!(hop.outcome.err(), Some(broke_rules(FailureStage::Headers)));
+    assert_eq!(seen_cookie(&executor, &mut session, addr).await, "");
+}
+
+/// Ruling R95. Trailers are a field section too: a value in them that ends
+/// with a space fails the hop's body as `protocol` in `body`, while trailers
+/// with spaces only inside a value pass, and are dropped as ever.
+#[tokio::test(flavor = "multi_thread")]
+async fn http2_trailers_with_malformed_fields_fail_the_body() {
+    let addr = spawn_h2_answers(h2_fields).await;
+    let executor = executor(HttpVersion::Http2);
+    let hop = send(&executor, &get(format!("http://{addr}/trailers"))).await;
+    assert_eq!(hop.outcome.err(), Some(broke_rules(FailureStage::Body)));
+    assert!(hop.timing.to_headers.is_some());
+
+    let hop = send(&executor, &get(format!("http://{addr}/sound-trailers"))).await;
+    let got = response(&hop);
+    assert_eq!(got.body, b"ok");
+    assert!(header_values(got, "x-v").is_empty(), "trailers are dropped");
 }
 
 /// A reset the server sends on a `204` or `304` that declares a length
