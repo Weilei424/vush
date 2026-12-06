@@ -1227,7 +1227,7 @@ mod tests {
 
     /// Sends a `GET` to `url` through `pool` and gives its failure, if any.
     async fn failure(pool: &Pool, url: &str) -> Option<Failure> {
-        let marker = Arc::new(StageMarker::new());
+        let marker = StageMarker::new();
         let sent = Arc::default();
         let mut handed = None;
         let request = Request::get(url).body(Bytes::new()).unwrap();
@@ -1292,7 +1292,7 @@ mod tests {
         for version in [HttpVersion::Http2, HttpVersion::Auto] {
             let (connector, lookups) = flaky(version);
             let pool = new_pool(connector, version);
-            let marker = Arc::new(StageMarker::new());
+            let marker = StageMarker::new();
             let sent = Arc::default();
             let mut handed = None;
             let request = Request::get("http://flaky.vush.test/")
@@ -1739,7 +1739,7 @@ mod tests {
         let pool = new_pool(connector, HttpVersion::Http1);
 
         const UPLOAD: usize = 32 << 20;
-        let marker = Arc::new(StageMarker::new());
+        let marker = StageMarker::new();
         marker.set(FailureStage::Connect);
         let sent = Arc::default();
         let mut handed = None;
