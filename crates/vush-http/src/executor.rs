@@ -129,11 +129,14 @@ pub(crate) const HEAD_BUFFER_BYTES: usize = 417_792;
 
 /// The most bytes an HTTP/2 response header list may hold: 16 KiB. Its size
 /// is counted as RFC 9113 §6.5.2 counts it: each field's name and value plus
-/// 32 bytes, `:status` included. A list of up to this size passes, and a
-/// larger one fails. h2 refuses a list whose size reaches the setting it is
-/// given, so the setting the client advertises is one byte above this
-/// limit. The setting is advisory, and a list of exactly that size is still
-/// refused.
+/// 32 bytes, `:status` included. A head, interim or final, of up to this
+/// size passes, and a larger one fails. h2 refuses a head whose size reaches
+/// the setting it is given, so the setting the client advertises is one byte
+/// above this limit. The setting is advisory, and a head of exactly that
+/// size is still refused. h2 0.4.20 doesn't refuse trailers that reach the
+/// setting: it keeps their fields while they fit and drops the rest without
+/// a word, though a much larger section can end the connection. So
+/// trailers are checked only as far as h2 keeps them.
 pub(crate) const H2_HEADER_LIST_BYTES: u32 = 16_384;
 
 /// A hop's request, and the pool it goes through, which counts the body
