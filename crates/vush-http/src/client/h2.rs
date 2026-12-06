@@ -33,6 +33,16 @@
 //!   goes out only while the stream is still open: once the request has
 //!   gone and the server has ended the stream, h2 sends none, and the
 //!   connection stays usable (see [`Exchange::poll_interim`]).
+//! - **Field sections** that h2 hands over for a response are checked for
+//!   what h2 lets through: a value that starts or ends with a space or a
+//!   tab (RFC 9113 §8.2.1), or a `te` field, which only a request may carry
+//!   (§8.2.2). Either makes the response malformed (§8.1.1). A malformed
+//!   interim or final head fails the hop as `protocol` before the executor
+//!   sees the head, so none of its `Set-Cookie` values reach the jar, and
+//!   malformed trailers fail its body as `protocol`. Either resets the
+//!   stream with `PROTOCOL_ERROR` while it is still open. HTTP/1.1 needs no
+//!   such check: hyper trims a value's outer spaces and tabs, and `TE` is a
+//!   legal hop-by-hop field there.
 //! - **The body** goes in chunks of the capacity h2 assigns, inside the hop:
 //!   alongside the wait for the head, then inside the response body. A hop
 //!   that ends stops its upload.
@@ -73,9 +83,9 @@ use std::task::{Context, Poll, Waker, ready};
 use bytes::Bytes;
 use h2::client::{Builder, Connection, ResponseFuture, SendRequest};
 use h2::{Reason, RecvStream, SendStream};
-use http::header::{CONTENT_LENGTH, HOST};
+use http::header::{CONTENT_LENGTH, HOST, TE};
 use http::uri::Authority;
-use http::{HeaderValue, Method, Request, Response, StatusCode, Uri};
+use http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode, Uri};
 use hyper::body::Frame;
 use hyper_util::rt::TokioIo;
 
@@ -496,6 +506,14 @@ impl Future for Exchange {
         }
         ready!(this.poll_interim(cx))?;
         let head = ready!(Pin::new(&mut this.response).poll(cx))?;
+        // Before anyone sees the head, so none of its `Set-Cookie` values
+        // reach the jar.
+        if malformed_fields(head.headers()) {
+            if let Some(send) = &mut this.send {
+                send.send_reset(Reason::PROTOCOL_ERROR);
+            }
+            return Poll::Ready(Err(BoxError::from(h2::Error::from(Reason::PROTOCOL_ERROR))));
+        }
         let (Some(send), Some(slot)) = (this.send.take(), this.slot.take()) else {
             unreachable!("an exchange is polled until its head");
         };
@@ -526,6 +544,8 @@ impl Exchange {
     ///
     /// - **A `101`** fails the exchange as `protocol` and resets the stream
     ///   with `PROTOCOL_ERROR`, since HTTP/2 has no `101` (RFC 9113 §8.6).
+    /// - **One with malformed fields** (see [`malformed_fields`]) fails it
+    ///   the same way, as RFC 9113 §8.1.1 asks.
     /// - **Any other** is skipped, up to [`MAX_INTERIMS`] over the whole
     ///   exchange. The next one fails it with [`TooManyInterims`], and resets
     ///   the stream with `ENHANCE_YOUR_CALM`: the server is generating
@@ -560,13 +580,16 @@ impl Exchange {
             response
                 .poll_informational(cx)
                 .map(|interim| match interim {
-                    Some(Ok(interim)) => Some(interim.status()),
+                    Some(Ok(interim)) if malformed_fields(interim.headers()) => {
+                        Some(Err(Malformed))
+                    }
+                    Some(Ok(interim)) => Some(Ok(interim.status())),
                     Some(Err(_)) | None => None,
                 })
         }));
         let (reason, error) = match found {
             Interims::Done => return Poll::Ready(Ok(())),
-            Interims::SwitchingProtocols => (
+            Interims::SwitchingProtocols | Interims::Malformed => (
                 Reason::PROTOCOL_ERROR,
                 BoxError::from(h2::Error::from(Reason::PROTOCOL_ERROR)),
             ),
@@ -605,30 +628,55 @@ enum Interims {
     Done,
     /// A `101`, which HTTP/2 doesn't have.
     SwitchingProtocols,
+    /// An interim response whose fields are malformed.
+    Malformed,
     /// One interim response past [`MAX_INTERIMS`].
     TooMany,
 }
 
+/// An interim response whose fields are malformed (see
+/// [`malformed_fields`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Malformed;
+
+/// Whether `fields`, a field section h2 handed over for a response, breaks
+/// a rule h2 doesn't check there: a value that starts or ends with a space
+/// or a tab (RFC 9113 §8.2.1), or a `te` field, which only a request may
+/// carry (§8.2.2). h2 builds each value with `HeaderValue::from_bytes`,
+/// which allows both, and lets `te: trailers` through on a response as on
+/// a request. Either makes the response malformed (§8.1.1).
+fn malformed_fields(fields: &HeaderMap) -> bool {
+    fields.contains_key(TE)
+        || fields.values().any(|value| {
+            let bytes = value.as_bytes();
+            matches!(bytes.first(), Some(b' ' | b'\t'))
+                || matches!(bytes.last(), Some(b' ' | b'\t'))
+        })
+}
+
 /// Looks at the interim responses `next` gives, in order: each one's
-/// status, then `None` once the final response is next or the stream can
-/// give none. h2's `poll_informational` is `next` for an exchange. It skips
-/// each one other than a `101`, counted in `skipped` across polls, and is
-/// `Pending` when `next` is. It is ready at a `101`, at a `None`, or at an
-/// interim response with [`MAX_INTERIMS`] skipped already, so it never looks
-/// at more than one past the cap. A `101` comes first, so one past the cap
-/// fails as a `101` all the same.
+/// status, or [`Malformed`] for one whose fields are, then `None` once the
+/// final response is next or the stream can give none. h2's
+/// `poll_informational` is `next` for an exchange. It skips each one other
+/// than a `101` or a malformed one, counted in `skipped` across polls, and
+/// is `Pending` when `next` is. It is ready at a `101`, at a malformed one,
+/// at a `None`, or at an interim response with [`MAX_INTERIMS`] skipped
+/// already, so it never looks at more than one past the cap. A `101` and a
+/// malformed one come first, so one past the cap fails as either all the
+/// same.
 fn look_at_interims(
     cx: &mut Context<'_>,
     skipped: &mut usize,
-    mut next: impl FnMut(&mut Context<'_>) -> Poll<Option<StatusCode>>,
+    mut next: impl FnMut(&mut Context<'_>) -> Poll<Option<Result<StatusCode, Malformed>>>,
 ) -> Poll<Interims> {
     loop {
         match ready!(next(cx)) {
-            Some(StatusCode::SWITCHING_PROTOCOLS) => {
+            Some(Err(Malformed)) => return Poll::Ready(Interims::Malformed),
+            Some(Ok(StatusCode::SWITCHING_PROTOCOLS)) => {
                 return Poll::Ready(Interims::SwitchingProtocols);
             }
-            Some(_) if *skipped >= MAX_INTERIMS => return Poll::Ready(Interims::TooMany),
-            Some(_) => *skipped += 1,
+            Some(Ok(_)) if *skipped >= MAX_INTERIMS => return Poll::Ready(Interims::TooMany),
+            Some(Ok(_)) => *skipped += 1,
             None => return Poll::Ready(Interims::Done),
         }
     }
@@ -746,8 +794,12 @@ impl H2Body {
 }
 
 impl Streaming {
-    /// The body's next frame, from [`Streaming::poll_h2`], with the rules
-    /// for a response that has no content:
+    /// The body's next frame, from [`Streaming::poll_h2`]. Trailers with
+    /// malformed fields (see [`malformed_fields`]) fail the body as
+    /// `protocol` on any response, and reset the stream with
+    /// `PROTOCOL_ERROR`, which h2 sends only while the request is still going
+    /// out, since trailers end the stream. Then come the rules for a response
+    /// that has no content:
     ///
     /// - **A payload fails it at once.** A `DATA` frame that isn't empty is
     ///   malformed on it (RFC 9113 §8.1.1), so it fails the body as
@@ -779,6 +831,14 @@ impl Streaming {
     ///   either way, though h2 still refuses any payload on it.
     fn poll_frame(&mut self, cx: &mut Context<'_>) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
         let polled = ready!(self.poll_h2(cx));
+        if let Some(Ok(frame)) = &polled
+            && frame.trailers_ref().is_some_and(malformed_fields)
+        {
+            self.send.send_reset(Reason::PROTOCOL_ERROR);
+            return Poll::Ready(Some(Err(BoxError::from(h2::Error::from(
+                Reason::PROTOCOL_ERROR,
+            )))));
+        }
         if !self.no_content {
             return Poll::Ready(polled.map(|frame| frame.map_err(BoxError::from)));
         }
@@ -1142,36 +1202,48 @@ mod tests {
         }
     }
 
+    /// One step of [`Queued`]: an interim response as the exchange maps it,
+    /// its status or [`Malformed`], or a [`WAIT`].
+    type Step = Option<Result<StatusCode, Malformed>>;
+
     /// Where [`Queued`] has nothing queued yet.
-    const WAIT: Option<StatusCode> = None;
+    const WAIT: Step = None;
+
+    /// An interim response with `status` and sound fields.
+    fn interim(status: StatusCode) -> Step {
+        Some(Ok(status))
+    }
+
+    /// An interim response with malformed fields.
+    const MALFORMED: Step = Some(Err(Malformed));
 
     /// `count` queued `103`s.
-    fn hints(count: usize) -> impl Iterator<Item = Option<StatusCode>> {
-        std::iter::repeat_n(Some(StatusCode::EARLY_HINTS), count)
+    fn hints(count: usize) -> impl Iterator<Item = Step> {
+        std::iter::repeat_n(interim(StatusCode::EARLY_HINTS), count)
     }
 
     /// A stand-in for h2's queue of interim responses: each of `steps` in
-    /// turn, a status, or `Pending` at a [`WAIT`], then the final response.
-    /// It counts every look.
+    /// turn, a status, [`Malformed`], or `Pending` at a [`WAIT`], then the
+    /// final response. It counts every look.
     struct Queued {
-        steps: std::collections::VecDeque<Option<StatusCode>>,
+        steps: std::collections::VecDeque<Step>,
         looks: usize,
     }
 
     impl Queued {
-        fn new(steps: impl IntoIterator<Item = Option<StatusCode>>) -> Self {
+        fn new(steps: impl IntoIterator<Item = Step>) -> Self {
             Self {
                 steps: steps.into_iter().collect(),
                 looks: 0,
             }
         }
 
-        /// As the exchange maps `poll_informational`: the next status,
-        /// `Pending`, or `None` with the final response next.
-        fn next(&mut self) -> Poll<Option<StatusCode>> {
+        /// As the exchange maps `poll_informational`: the next status or
+        /// [`Malformed`], `Pending`, or `None` with the final response next.
+        fn next(&mut self) -> Poll<Option<Result<StatusCode, Malformed>>> {
             self.looks += 1;
             match self.steps.pop_front() {
-                Some(Some(status)) => Poll::Ready(Some(status)),
+                Some(Some(found)) => Poll::Ready(Some(found)),
                 Some(None) => Poll::Pending,
                 None => Poll::Ready(None),
             }
@@ -1252,10 +1324,10 @@ mod tests {
     fn a_101_fails_the_hop_under_the_cap_or_past_it() {
         let wakes = Arc::new(Wakes::default());
         let mut queued = Queued::new([
-            Some(StatusCode::CONTINUE),
-            Some(StatusCode::EARLY_HINTS),
-            Some(StatusCode::SWITCHING_PROTOCOLS),
-            Some(StatusCode::EARLY_HINTS),
+            interim(StatusCode::CONTINUE),
+            interim(StatusCode::EARLY_HINTS),
+            interim(StatusCode::SWITCHING_PROTOCOLS),
+            interim(StatusCode::EARLY_HINTS),
         ]);
         let mut skipped = 0;
         assert_eq!(
@@ -1265,13 +1337,70 @@ mod tests {
         assert_eq!(queued.looks, 3);
 
         let mut queued =
-            Queued::new(hints(MAX_INTERIMS).chain([Some(StatusCode::SWITCHING_PROTOCOLS)]));
+            Queued::new(hints(MAX_INTERIMS).chain([interim(StatusCode::SWITCHING_PROTOCOLS)]));
         let mut skipped = 0;
         assert_eq!(
             look(&mut queued, &mut skipped, &wakes),
             Poll::Ready(Interims::SwitchingProtocols)
         );
         assert_eq!(queued.looks, MAX_INTERIMS + 1);
+    }
+
+    /// Ruling R95. An interim response with malformed fields fails the hop as
+    /// malformed, under the cap and one past it alike, and nothing after it
+    /// is looked at.
+    #[test]
+    fn a_malformed_interim_response_fails_the_hop_under_the_cap_or_past_it() {
+        let wakes = Arc::new(Wakes::default());
+        let mut queued = Queued::new([
+            interim(StatusCode::CONTINUE),
+            MALFORMED,
+            interim(StatusCode::EARLY_HINTS),
+        ]);
+        let mut skipped = 0;
+        assert_eq!(
+            look(&mut queued, &mut skipped, &wakes),
+            Poll::Ready(Interims::Malformed)
+        );
+        assert_eq!(queued.looks, 2);
+
+        let mut queued = Queued::new(hints(MAX_INTERIMS).chain([MALFORMED]));
+        let mut skipped = 0;
+        assert_eq!(
+            look(&mut queued, &mut skipped, &wakes),
+            Poll::Ready(Interims::Malformed)
+        );
+        assert_eq!(queued.looks, MAX_INTERIMS + 1);
+    }
+
+    /// Ruling R95. A field section is malformed when a value starts or ends
+    /// with a space or a tab, or a field is named `te`, whatever its value.
+    /// Spaces and tabs inside a value, and an empty value, are sound.
+    #[test]
+    fn malformed_fields_are_outer_spaces_and_tabs_or_te() {
+        let fields = |pairs: &[(&'static str, &'static str)]| -> HeaderMap {
+            pairs
+                .iter()
+                .map(|(name, value)| {
+                    (
+                        http::HeaderName::from_static(name),
+                        HeaderValue::from_static(value),
+                    )
+                })
+                .collect()
+        };
+        for bad in [" v", "v ", "\tv", "v\t", " ", "\t"] {
+            let section = fields(&[("x-a", "fine"), ("x-b", bad)]);
+            assert!(malformed_fields(&section), "{bad:?}");
+        }
+        assert!(malformed_fields(&fields(&[("te", "trailers")])));
+        let sound = fields(&[
+            ("x-a", "a b\tc"),
+            ("x-b", ""),
+            ("set-cookie", "a=1; Path=/"),
+        ]);
+        assert!(!malformed_fields(&sound));
+        assert!(!malformed_fields(&HeaderMap::new()));
     }
 
     /// How many `103`s [`spawn_queued_interims`] sends on stream 1: far past
