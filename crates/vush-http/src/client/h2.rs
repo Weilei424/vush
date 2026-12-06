@@ -13,7 +13,9 @@
 //!   does the end of the connection, and the task's drop with its runtime,
 //!   which nothing else would see. When the last handle the pool and its
 //!   hops hold is gone, the task drops its sender, so h2 closes the
-//!   connection once its streams end.
+//!   connection once its streams end. From when no stream is left, h2 has
+//!   [`CLOSE_GRACE`] to close it, and then the task drops it, which closes
+//!   the socket even when the peer has stopped reading.
 //! - **A request** is handed to h2 as hyper's HTTP/2 client handed it, but
 //!   for its `Host`: the URI stays absolute, for h2 to turn into the
 //!   pseudo-headers, the headers go as `prepare` made them, `content-length`
@@ -79,6 +81,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::task::{Context, Poll, Waker, ready};
+use std::time::Duration;
 
 use bytes::Bytes;
 use h2::client::{Builder, Connection, ResponseFuture, SendRequest};
@@ -88,6 +91,7 @@ use http::uri::Authority;
 use http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode, Uri};
 use hyper::body::Frame;
 use hyper_util::rt::TokioIo;
+use tokio::time::Sleep;
 
 use vush_core::protocol::Failure;
 
@@ -292,7 +296,8 @@ pub(super) struct H2Conn {
     /// the connection, for which it is fresh. `None` under `http2`.
     pub(super) owner: Option<u64>,
     /// Dropped with the last handle, which tells the task to let h2 close the
-    /// connection once its streams end.
+    /// connection once its streams end, and to drop it [`CLOSE_GRACE`] after
+    /// that if h2 hasn't closed it by then (see [`Task`]).
     _alive: Giver<()>,
 }
 
@@ -369,11 +374,16 @@ impl H2Conn {
 /// once, inside the spawn, and `retire` takes the pool's lock, so `start`
 /// must never be called under that lock. `open_h2` calls it from a
 /// connect's task, holding no lock.
+///
+/// Once every handle is gone and no stream is open, the connection has
+/// `grace` to close, and the task drops it after that, which closes the
+/// socket (see [`Task`]). `open_h2` gives [`CLOSE_GRACE`].
 pub(super) fn start<R>(
     sender: SendRequest<Bytes>,
     connection: H2Connection,
     info: Arc<ConnInfo>,
     owner: Option<u64>,
+    grace: Duration,
     retire: R,
 ) -> Arc<H2Conn>
 where
@@ -391,7 +401,9 @@ where
     tokio::spawn(Task {
         connection,
         probe: Some(sender.clone()),
-        handles_gone,
+        handles_gone: Some(handles_gone),
+        grace,
+        closing: None,
         link: link.clone(),
         retire,
         retired: false,
@@ -405,14 +417,38 @@ where
     })
 }
 
+/// How long an HTTP/2 connection has to close once every handle is gone
+/// and no stream is open on it: 1 s. h2 then sends `GOAWAY` and shuts the
+/// socket down, which it does at once while the socket takes writes. A
+/// peer that has stopped reading, with the socket's send buffer full, would
+/// keep that flush, and the socket, pending for ever, so the task drops the
+/// connection once the grace is over.
+pub(super) const CLOSE_GRACE: Duration = Duration::from_secs(1);
+
 /// An HTTP/2 connection's task.
+///
+/// Once every [`H2Conn`] handle is gone, by the pool's idle sweep, by a
+/// retire after a `GOAWAY` or a connection error, or with the pool, the
+/// task drops its probe, so h2 sees its last sender gone and closes the
+/// connection once its streams end. Streams still open then go on, bounded
+/// by their hops' deadlines. Once none is left, when the gate is idle, the
+/// task gives the connection `grace` to close. If it hasn't ended by then,
+/// the task drops it, which closes the socket. The gate wakes the task when
+/// it becomes idle (see [`Gate::poll_idle`]), so the task needn't rely on
+/// the order h2's handles and the slot drop in, and it never wakes itself
+/// while a stream is open.
 struct Task<R: FnMut(&Arc<Link>, bool)> {
     connection: H2Connection,
     /// A sender of the task's own, polled after each poll of the connection.
     /// Dropped once the connection is retired, or every handle is gone.
     probe: Option<SendRequest<Bytes>>,
-    /// Ready once every [`H2Conn`] handle has dropped.
-    handles_gone: Taker<()>,
+    /// Ready once every [`H2Conn`] handle has dropped. `None` once it was.
+    handles_gone: Option<Taker<()>>,
+    /// How long the connection has to close once no handle and no stream is
+    /// left.
+    grace: Duration,
+    /// The grace's timer, from when no handle and no stream was left.
+    closing: Option<Pin<Box<Sleep>>>,
     link: Arc<Link>,
     retire: R,
     /// Set once the task has called `retire`.
@@ -450,12 +486,31 @@ where
                 this.retired = true;
                 return Poll::Ready(());
             }
-            if this.probe.is_some() && Pin::new(&mut this.handles_gone).poll(cx).is_ready() {
-                // Polled again at once, so h2 sees its last sender gone.
-                this.probe = None;
-                continue;
+            if let Some(handles_gone) = &mut this.handles_gone {
+                if Pin::new(handles_gone).poll(cx).is_pending() {
+                    return Poll::Pending;
+                }
+                this.handles_gone = None;
+                if this.probe.take().is_some() {
+                    // Polled again at once, so h2 sees its last sender gone.
+                    continue;
+                }
             }
-            return Poll::Pending;
+            if this.closing.is_none() {
+                // Woken by the gate when it becomes idle. No handle is left,
+                // so no hop can take a slot again.
+                ready!(this.link.gate.poll_idle(cx));
+                this.closing = Some(Box::pin(tokio::time::sleep(this.grace)));
+            }
+            if let Some(closing) = &mut this.closing {
+                ready!(closing.as_mut().poll(cx));
+            }
+            // The grace is over: dropping the connection closes the socket.
+            if !this.retired {
+                (this.retire)(&this.link, false);
+                this.retired = true;
+            }
+            return Poll::Ready(());
         }
     }
 }
@@ -1687,5 +1742,175 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_hop_dropped_with_interim_heads_queued_lets_stream_3_go_on() {
         queued_interims(Then::Drop, 0x8).await;
+    }
+
+    /// Sends on its channel when dropped.
+    struct OnDrop(Option<oneshot::Sender<()>>);
+
+    impl Drop for OnDrop {
+        fn drop(&mut self) {
+            if let Some(dropped) = self.0.take() {
+                let _ = dropped.send(());
+            }
+        }
+    }
+
+    /// The bytes [`stuck_peer`]'s client uploads: far more than the
+    /// client's send buffer and the peer's receive buffer hold.
+    const UPLOAD: usize = 32 << 20;
+
+    /// A peer with prior knowledge on 127.0.0.1, with its receive buffer
+    /// shrunk before it accepts, so the client fills it fast. Its `SETTINGS`
+    /// open a stream's window to its most, and a `WINDOW_UPDATE` does the
+    /// same for the connection's, so flow control never stops an upload:
+    /// only the socket does. It reads the client's frames up to `HEADERS` on
+    /// stream 1, then gives the test its end of the socket, and reads no
+    /// more until the test does.
+    async fn stuck_peer() -> (SocketAddr, oneshot::Receiver<TcpStream>) {
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.set_recv_buffer_size(4096).unwrap();
+        socket
+            .bind((IpAddr::V4(Ipv4Addr::LOCALHOST), 0).into())
+            .unwrap();
+        let listener = socket.listen(1).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (give, stuck) = oneshot::channel();
+        tokio::spawn(async move {
+            let Ok((mut tcp, _)) = listener.accept().await else {
+                return;
+            };
+            let mut preface = [0; 24];
+            if tcp.read_exact(&mut preface).await.is_err() {
+                return;
+            }
+            #[rustfmt::skip]
+            const OPEN: &[u8] = &[
+                // SETTINGS: INITIAL_WINDOW_SIZE (0x4) at 2^31 - 1
+                0, 0, 6, 0x4, 0, 0, 0, 0, 0, 0, 0x4, 0x7f, 0xff, 0xff, 0xff,
+                // WINDOW_UPDATE on the connection, to 2^31 - 1 in all
+                0, 0, 4, 0x8, 0, 0, 0, 0, 0, 0x7f, 0xff, 0, 0,
+            ];
+            if tcp.write_all(OPEN).await.is_err() || headers_on(&mut tcp, 1).await.is_none() {
+                return;
+            }
+            let _ = give.send(tcp);
+        });
+        (addr, stuck)
+    }
+
+    /// Ruling R94. Once every handle of an HTTP/2 connection is gone and no
+    /// stream is open, the connection has its grace to close, and then its
+    /// task drops it, which closes the socket, though the peer has stopped
+    /// reading and h2's flush of its `GOAWAY` could never end.
+    ///
+    /// Here the grace is zero. The hop uploads to a peer that reads nothing
+    /// once it has the request's head, so the socket fills, and the hop ends
+    /// through its own timeout. The handle went before that, while the
+    /// stream was open, and the task kept the connection while it was: the
+    /// grace starts only once no stream is left. Once the hop is dropped,
+    /// the gate wakes the task, which ends, seen through its `retire`
+    /// callback, which it drops. The peer then reads to the socket's close.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_evicted_http2_connection_closes_its_socket_though_the_peer_stopped_reading() {
+        let (addr, stuck) = stuck_peer().await;
+        let pool = pool(HttpVersion::Http2);
+        let uri: Uri = format!("http://{addr}/").parse().unwrap();
+        let conn = pool.shared.connector.connect_to(uri.clone()).await.unwrap();
+        let info = conn.info();
+        let (sender, connection) = handshake(conn).await.unwrap();
+        let (dropped, mut task_ended) = oneshot::channel();
+        let guard = OnDrop(Some(dropped));
+        let conn = start(
+            sender,
+            connection,
+            info,
+            None,
+            Duration::ZERO,
+            move |_, _| {
+                let _ = &guard;
+            },
+        );
+
+        let slot = within("the gate never opened", conn.link.gate.take())
+            .await
+            .unwrap();
+        let head = Request::post(uri).body(()).unwrap();
+        let Ok(opened) = conn.open(conn.sender(), head, false) else {
+            panic!("h2 takes the request");
+        };
+        let sent = Arc::new(AtomicU64::new(0));
+        let body = Bytes::from(vec![0; UPLOAD]);
+        let mut exchange = Exchange::new(opened, body, sent.clone(), slot);
+        drop(conn);
+        // The hop's own timeout, not a wait for the grace.
+        let answered = tokio::time::timeout(Duration::from_millis(500), &mut exchange).await;
+        assert!(answered.is_err(), "the peer never answers");
+        let mut peer = within("the peer never got the head", stuck).await.unwrap();
+        assert!(
+            sent.load(Ordering::SeqCst) < UPLOAD as u64,
+            "the socket filled, so the upload stalled"
+        );
+        assert!(task_ended.try_recv().is_err(), "a stream is still open");
+
+        drop(exchange);
+        within("the task kept the connection", &mut task_ended)
+            .await
+            .unwrap();
+        let mut rest = Vec::new();
+        let _ = within("the socket stayed open", peer.read_to_end(&mut rest)).await;
+    }
+
+    /// A peer with prior knowledge on 127.0.0.1 that answers stream 1's
+    /// request `200` and reads the client's frames to the connection's end.
+    /// It gives whether a `GOAWAY` came before that end.
+    async fn closing_peer() -> (SocketAddr, oneshot::Receiver<bool>) {
+        let listener = TcpListener::bind((IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (give, seen) = oneshot::channel();
+        tokio::spawn(async move {
+            let Ok((mut tcp, _)) = listener.accept().await else {
+                return;
+            };
+            let mut preface = [0; 24];
+            // SETTINGS, empty
+            if tcp.read_exact(&mut preface).await.is_err()
+                || tcp.write_all(&[0, 0, 0, 0x4, 0, 0, 0, 0, 0]).await.is_err()
+            {
+                return;
+            }
+            let mut goaway = false;
+            while let Some((kind, id, _)) = next_frame(&mut tcp).await {
+                match kind {
+                    // HEADERS on stream 1, with END_STREAM and END_HEADERS:
+                    // `:status: 200` (HPACK index 8).
+                    0x1 if id == 1 => {
+                        let reply = [0, 0, 1, 0x1, 0x5, 0, 0, 0, 1, 0x88];
+                        if tcp.write_all(&reply).await.is_err() {
+                            return;
+                        }
+                    }
+                    0x7 => goaway = true,
+                    _ => {}
+                }
+            }
+            let _ = give.send(goaway);
+        });
+        (addr, seen)
+    }
+
+    /// Ruling R94. The grace bounds a close, but doesn't cut one short: with
+    /// the production grace, a connection whose pool is dropped still sends
+    /// its peer a `GOAWAY`, and then closes the socket. Neither waits for
+    /// the grace.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_dropped_pool_still_sends_goaway_then_closes() {
+        let (addr, seen) = closing_peer().await;
+        let pool = pool(HttpVersion::Http2);
+        within("the hop got no answer", hop(&pool, addr)).await;
+        drop(pool);
+        let goaway = within("the socket stayed open", seen).await.unwrap();
+        assert!(goaway, "a GOAWAY came before the close");
     }
 }
