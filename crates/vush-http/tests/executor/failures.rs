@@ -452,6 +452,8 @@ async fn an_http2_304_with_a_length_and_content_is_protocol() {
 ///   only inside them, the control.
 /// - `/trailers` and `/sound-trailers`: a sound head, a body, and trailers
 ///   with a value that ends with a space, or with spaces only inside it.
+/// - `/cut-trailers`: a sound head, a body, and trailers of 16,384 bytes as
+///   h2 counts them (RFC 9113 §6.5.2), then a value that ends with a space.
 fn h2_fields(parts: &http::request::Parts) -> H2Answer {
     let cookie = || ("set-cookie", "a=1".to_owned());
     let value = |text: &str| ("x-v", text.to_owned());
@@ -479,11 +481,21 @@ fn h2_fields(parts: &http::request::Parts) -> H2Answer {
             ..H2Answer::default()
         },
         "/trailers" => H2Answer {
+            head: vec![cookie()],
             trailers: Some(vec![value("t ")]),
             ..H2Answer::default()
         },
         "/sound-trailers" => H2Answer {
+            head: vec![cookie()],
             trailers: Some(vec![value("a b")]),
+            ..H2Answer::default()
+        },
+        "/cut-trailers" => H2Answer {
+            head: vec![cookie()],
+            trailers: Some(vec![
+                ("x-pad", "p".repeat(16_384 - 32 - "x-pad".len())),
+                value("t "),
+            ]),
             ..H2Answer::default()
         },
         _ => {
@@ -593,19 +605,40 @@ async fn an_http2_interim_head_with_malformed_fields_fails_the_hop() {
 
 /// Ruling R95. Trailers are a field section too: a value in them that ends
 /// with a space fails the hop's body as `protocol` in `body`, while trailers
-/// with spaces only inside a value pass, and are dropped as ever.
+/// with spaces only inside a value pass, and are dropped as ever. Ruling
+/// R100: the sound head came first and its cookie was stored as it arrived,
+/// so the cookie stays though the trailers fail: the next request on the
+/// same session carries it.
 #[tokio::test(flavor = "multi_thread")]
 async fn http2_trailers_with_malformed_fields_fail_the_body() {
     let addr = spawn_h2_answers(h2_fields).await;
     let executor = executor(HttpVersion::Http2);
-    let hop = send(&executor, &get(format!("http://{addr}/trailers"))).await;
+    let mut session = executor.new_session();
+    let url = format!("http://{addr}/trailers");
+    let hop = executor.send(&mut session, &get(url), TIMEOUT).await;
     assert_eq!(hop.outcome.err(), Some(broke_rules(FailureStage::Body)));
     assert!(hop.timing.to_headers.is_some());
+    assert_eq!(seen_cookie(&executor, &mut session, addr).await, "a=1");
 
     let hop = send(&executor, &get(format!("http://{addr}/sound-trailers"))).await;
     let got = response(&hop);
     assert_eq!(got.body, b"ok");
     assert!(header_values(got, "x-v").is_empty(), "trailers are dropped");
+}
+
+/// Ruling R98, a limit of h2 0.4.20 and not a choice. h2 keeps a trailer
+/// section's fields while they fit in its 16 KiB limit and drops the rest
+/// without a word, so Vush checks only the fields it is given. Here a value
+/// that ends with a space, which fails the hop when it fits (the test
+/// above), comes after 16,384 bytes of sound trailers: h2 drops it, and the
+/// hop passes. Once h2 refuses such a section, this test fails, and the
+/// schema's HTTP/2 rules and BACKLOG's deferred h2 list change with it.
+#[tokio::test(flavor = "multi_thread")]
+async fn http2_trailers_past_16_kib_are_checked_only_as_far_as_h2_keeps_them() {
+    let addr = spawn_h2_answers(h2_fields).await;
+    let executor = executor(HttpVersion::Http2);
+    let hop = send(&executor, &get(format!("http://{addr}/cut-trailers"))).await;
+    assert_eq!(response(&hop).body, b"ok");
 }
 
 /// A reset the server sends on a `204` or `304` that declares a length
