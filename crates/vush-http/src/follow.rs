@@ -2,9 +2,10 @@
 //! request is.
 
 use url::Url;
-use vush_core::protocol::http::{HttpRequest, HttpResponse, RequestUrl};
+use vush_core::protocol::http::{HttpBody, HttpRequest, HttpResponse, RequestUrl};
 use vush_core::protocol::{Failure, FailureKind, FailureStage};
 
+use crate::json::within_depth;
 use crate::prepare::{fits_with_host, request_url, wire_uri};
 use crate::text;
 
@@ -39,6 +40,12 @@ fn invalid(message: &'static str) -> Failure {
 
 /// The request that follows `response`, or `None` when `response` isn't a
 /// redirect to follow. Pure: nothing is read but the arguments.
+///
+/// A redirect that keeps the body refuses to keep a JSON one nested deeper
+/// than [`MAX_JSON_DEPTH`] levels, before it clones it, as `send` refuses to
+/// send one. Only a caller that calls `follow` without `send` can get there.
+///
+/// [`MAX_JSON_DEPTH`]: vush_core::protocol::MAX_JSON_DEPTH
 pub(crate) fn follow(
     request: &HttpRequest,
     response: &HttpResponse,
@@ -91,6 +98,14 @@ pub(crate) fn follow(
         301 | 302 if method == "POST" => ("GET", true),
         _ => (method, false),
     };
+    // A kept body is cloned, which walks every level of a JSON one, so one
+    // that `send` would refuse is refused before the clone.
+    if !drop_body
+        && let Some(HttpBody::Json(value)) = &request.body
+        && !within_depth(value)
+    {
+        return Err(invalid(text::REDIRECT_JSON_TOO_DEEP));
+    }
     let mut headers = request.headers.clone();
     if drop_body {
         headers.retain(|(name, _)| !about_the_body(name));
@@ -294,6 +309,38 @@ mod tests {
             let got = next(&request, &located(status, "/next"));
             assert!(got.body.is_some(), "{status}");
             assert_eq!(got.headers, request.headers, "{status}");
+        }
+    }
+
+    /// Ruling R97. A redirect that keeps the body refuses to keep a JSON one
+    /// nested deeper than 128 levels, before it clones it, as
+    /// `invalid_redirect` in `prepare`, and keeps one at the limit whole. A
+    /// redirect that drops the body never walks it.
+    #[test]
+    fn a_redirect_keeps_no_json_body_nested_deeper_than_128_levels() {
+        let too_deep = invalid("the redirect would keep a JSON body nested deeper than 128 levels");
+        for (method, status) in [("POST", 307), ("PUT", 308), ("PUT", 301)] {
+            let mut request = base(method);
+            request.body = Some(HttpBody::Json(crate::json::nested(128, false)));
+            let got = next(&request, &located(status, "/next"));
+            assert_eq!(got.body, request.body, "{method} {status}");
+            for levels in [129, 100_000] {
+                request.body = Some(HttpBody::Json(crate::json::nested(levels, true)));
+                let refused = follow(&request, &located(status, "/next")).err();
+                assert_eq!(refused, Some(too_deep), "{method} {status} {levels}");
+                if let Some(HttpBody::Json(value)) = request.body.take() {
+                    crate::json::take_apart(value);
+                }
+            }
+        }
+
+        let mut request = base("POST");
+        request.body = Some(HttpBody::Json(crate::json::nested(100_000, false)));
+        for status in [302, 303] {
+            assert_eq!(next(&request, &located(status, "/next")).body, None);
+        }
+        if let Some(HttpBody::Json(value)) = request.body.take() {
+            crate::json::take_apart(value);
         }
     }
 
