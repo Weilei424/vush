@@ -1525,6 +1525,23 @@ async fn spawn_reset_code(frames: &'static [u8]) -> ResetCode {
     ResetCode { addr, code }
 }
 
+/// Answers its first connection over HTTP/2 (prior knowledge) with a `200`
+/// head that leaves the stream open and carries `te: trailers`, which only a
+/// request may carry, and then reads the client's frames.
+pub async fn spawn_h2_head_with_te() -> ResetCode {
+    #[rustfmt::skip]
+    const FRAMES: &[u8] = &[
+        // SETTINGS with ACK, for the client's
+        0, 0, 0, 0x4, 0x1, 0, 0, 0, 0,
+        // HEADERS on stream 1 with END_HEADERS, without END_STREAM:
+        // `:status: 200` (HPACK index 8), then `te: trailers`, a literal
+        // without indexing, with a new name
+        0, 0, 14, 0x1, 0x4, 0, 0, 0, 1, 0x88,
+        0x00, 2, b't', b'e', 8, b't', b'r', b'a', b'i', b'l', b'e', b'r', b's',
+    ];
+    spawn_reset_code(FRAMES).await
+}
+
 /// Answers its first connection over HTTP/2 (prior knowledge) `204` with no
 /// `content-length`, then a `DATA` frame `hello` that leaves the stream
 /// open, and then reads the client's frames.
