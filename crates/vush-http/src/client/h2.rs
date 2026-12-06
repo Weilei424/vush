@@ -1415,7 +1415,7 @@ mod tests {
     /// failure. It owns what the hop lends the pool, so a test can hold the
     /// hop, poll it, or drop it.
     async fn send_get(pool: Pool, url: String) -> Result<Response<ResponseBody>, Failure> {
-        let marker = Arc::new(StageMarker::new());
+        let marker = StageMarker::new();
         marker.set(FailureStage::Connect);
         let sent = Arc::new(AtomicU64::new(0));
         let mut handed = None;
