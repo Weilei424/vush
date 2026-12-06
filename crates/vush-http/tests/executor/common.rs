@@ -852,9 +852,14 @@ impl CountingListener {
     }
 
     /// Waits for the next connection and hands it over, so the test knows it
-    /// arrived and can hold it open.
+    /// arrived and can hold it open. Panics after [`TIMEOUT`], so a
+    /// connection that never comes fails the test instead of hanging it.
     pub async fn arrival(&self) -> TcpStream {
-        self.listener.accept().await.unwrap().0
+        tokio::time::timeout(TIMEOUT, self.listener.accept())
+            .await
+            .expect("a connection arrived")
+            .unwrap()
+            .0
     }
 
     /// How many connections arrived before this call. It connects a probe,
@@ -2631,8 +2636,13 @@ pub struct StreamServer {
 
 impl StreamServer {
     /// Waits for the next request to reach the handler, and gives its path.
+    /// Panics after [`TIMEOUT`], so a request that never comes fails the
+    /// test instead of hanging it.
     pub async fn arrival(&mut self) -> String {
-        self.arrivals.recv().await.expect("the server ended")
+        tokio::time::timeout(TIMEOUT, self.arrivals.recv())
+            .await
+            .expect("a request arrived")
+            .expect("the server ended")
     }
 
     /// Answers the held request for `path`, now or once it arrives.
@@ -3003,9 +3013,14 @@ struct Seen {
 }
 
 impl RawH2 {
-    /// Waits for the next request `HEADERS`, and gives its stream ID.
+    /// Waits for the next request `HEADERS`, and gives its stream ID. Panics
+    /// after [`TIMEOUT`], so a stream that never opens fails the test
+    /// instead of hanging it.
     pub async fn stream_opened(&mut self) -> u32 {
-        self.opened.recv().await.expect("the server ended")
+        tokio::time::timeout(TIMEOUT, self.opened.recv())
+            .await
+            .expect("a stream opened")
+            .expect("the server ended")
     }
 
     /// The stream ID of every request `HEADERS` that has arrived and that
