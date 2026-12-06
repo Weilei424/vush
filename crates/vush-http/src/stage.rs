@@ -1,10 +1,11 @@
 //! Which stage a hop is in, so a timeout can report where it struck.
 //!
-//! `exchange` owns each hop's marker. The marker starts at `connect` once
-//! `prepare` is done, and moves to `headers` when the pool hands the hop's
-//! request to a connection: under HTTP/1.1 when it hands hyper the request,
-//! and under HTTP/2 when h2 takes it. It moves to `body` when the head
-//! arrives.
+//! `exchange` owns each hop's marker, as a local of its own future, and lends
+//! the pool a borrow, so the marker needs no allocation of its own. The
+//! marker starts at `connect` once `prepare` is done, and moves to `headers`
+//! when the pool hands the hop's request to a connection: under HTTP/1.1 when
+//! it hands hyper the request, and under HTTP/2 when h2 takes it. It moves to
+//! `body` when the head arrives.
 //!
 //! The HTTP/1.1 move comes at the hand-over, the last point Vush controls,
 //! because hyper may commit to the request at any moment after, on its
