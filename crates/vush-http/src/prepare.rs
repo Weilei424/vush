@@ -11,6 +11,7 @@ use vush_core::protocol::http::{HttpBody, HttpRequest, RequestUrl};
 use vush_core::protocol::{Failure, FailureKind, FailureStage};
 
 use crate::cookie::Target;
+use crate::json::Unencodable;
 use crate::text;
 
 /// The `User-Agent` sent unless the request sets its own.
@@ -188,6 +189,9 @@ fn is_credential(name: &HeaderName) -> bool {
 /// `Cookie`, in any letter case, or have a body, as RFC 9110 §9.3.8 asks.
 /// `vush validate` checks the same rules.
 ///
+/// A JSON body nested deeper than [`MAX_JSON_DEPTH`] levels is invalid. Its
+/// encoding stops at the limit, so no body makes it recurse past that.
+///
 /// A request whose encoded body is empty can't set an `Expect` value that
 /// holds a `100-continue` expectation, in any letter case of the name, as
 /// RFC 9110 §10.1.1 asks. `vush validate` checks a literal value against a
@@ -200,6 +204,8 @@ fn is_credential(name: &HeaderName) -> bool {
 /// compression table, which every user of a shared pool writes through. h2
 /// keeps `Authorization` and `Cookie` out by name, but not
 /// `Proxy-Authorization`. HTTP/1.1 ignores the mark.
+///
+/// [`MAX_JSON_DEPTH`]: vush_core::protocol::MAX_JSON_DEPTH
 pub(crate) fn prepare(request: &HttpRequest) -> Result<Prepared, Failure> {
     let url = request_url(request)?;
     if request.method.as_str() == "CONNECT" {
@@ -246,7 +252,12 @@ pub(crate) fn prepare(request: &HttpRequest) -> Result<Prepared, Failure> {
         None => (Vec::new(), None),
         Some(HttpBody::Json(value)) => {
             let mut out = Vec::new();
-            crate::json::encode(value, &mut out).map_err(|_| invalid(text::JSON_NOT_FINITE))?;
+            crate::json::encode(value, &mut out).map_err(|problem| {
+                invalid(match problem {
+                    Unencodable::NonFinite => text::JSON_NOT_FINITE,
+                    Unencodable::TooDeep => text::JSON_TOO_DEEP,
+                })
+            })?;
             (out, Some("application/json"))
         }
         Some(HttpBody::Text(text)) => (text.as_bytes().to_vec(), Some("text/plain; charset=utf-8")),
@@ -1210,5 +1221,32 @@ mod tests {
                 "{n}"
             );
         }
+    }
+
+    /// Ruling R97. A JSON body nests up to 128 levels: one more is invalid,
+    /// and so is one far deeper, which fails at the limit without walking
+    /// its levels. A NaN that comes first in the body fails first.
+    #[test]
+    fn a_json_body_nested_deeper_than_128_levels_is_invalid() {
+        let too_deep = invalid("the JSON body is nested deeper than 128 levels");
+        let mut r = absolute("https://h/");
+        r.body = Some(HttpBody::Json(crate::json::nested(128, false)));
+        assert_eq!(prepare(&r).unwrap().body.len(), 128 * 2 + 1);
+        for levels in [129, 100_000] {
+            r.body = Some(HttpBody::Json(crate::json::nested(levels, true)));
+            assert_eq!(prepare(&r).err().unwrap(), too_deep, "{levels}");
+            if let Some(HttpBody::Json(value)) = r.body.take() {
+                crate::json::take_apart(value);
+            }
+        }
+
+        r.body = Some(HttpBody::Json(JsonValue::Array(vec![
+            JsonValue::Number(JsonNumber::Float(f64::NAN)),
+            crate::json::nested(129, false),
+        ])));
+        assert_eq!(
+            prepare(&r).err().unwrap(),
+            invalid("the JSON body holds a number that isn't finite")
+        );
     }
 }
