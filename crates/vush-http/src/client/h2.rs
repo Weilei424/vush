@@ -120,7 +120,9 @@ pub(super) async fn handshake(conn: Conn) -> Result<(SendRequest<Bytes>, H2Conne
         .initial_connection_window_size(CONNECTION_WINDOW)
         .max_frame_size(MAX_FRAME_SIZE)
         .max_send_buffer_size(MAX_SEND_BUFFER)
-        .max_header_list_size(H2_HEADER_LIST_BYTES)
+        // h2 refuses a header list once its size reaches this setting, so
+        // it gets one byte more than the limit, which a list may reach.
+        .max_header_list_size(H2_HEADER_LIST_BYTES + 1)
         .enable_push(false);
     builder.handshake(TokioIo::new(conn)).await
 }
