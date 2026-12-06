@@ -514,6 +514,75 @@ async fn a_json_body_with_a_non_finite_number_sends_nothing() {
     assert_eq!(listener.accepted().await, 0);
 }
 
+/// `1` inside `levels` arrays, built with a loop.
+fn nested(levels: usize) -> JsonValue {
+    let mut value = JsonValue::Number(JsonNumber::Int(1));
+    for _ in 0..levels {
+        value = JsonValue::Array(vec![value]);
+    }
+    value
+}
+
+/// Drops the JSON body of `request`, which [`nested`] built, one level at a
+/// time, with a loop, since dropping it whole recurses once per level.
+fn take_apart(request: &mut HttpRequest) {
+    let Some(HttpBody::Json(mut value)) = request.body.take() else {
+        return;
+    };
+    while let JsonValue::Array(items) = &mut value {
+        let Some(inner) = items.pop() else {
+            return;
+        };
+        value = inner;
+    }
+}
+
+/// Ruling R97. A JSON body nested 128 levels, the most an executor sends,
+/// arrives whole.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_json_body_nested_128_levels_is_sent_whole() {
+    let addr = spawn_auto(echo).await;
+    let mut request = get(format!("http://{addr}/"));
+    request.method = method("POST");
+    request.body = Some(HttpBody::Json(nested(128)));
+    let seen = Echo::of(&send(&executor(HttpVersion::Auto), &request).await);
+    assert_eq!(
+        seen.body,
+        format!("{}1{}", "[".repeat(128), "]".repeat(128)).as_bytes()
+    );
+}
+
+/// Ruling R97. A JSON body nested deeper than 128 levels fails as
+/// `invalid_request` in `prepare`, with its own text, before any connection.
+/// One 100,000 levels deep fails the same way: the executor stops at the
+/// limit, so it never recurses through all its levels, and the stack holds.
+/// The test builds it and takes it apart with loops, since its own drop would
+/// recurse too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_json_body_nested_deeper_than_128_levels_sends_nothing() {
+    let listener = CountingListener::bind().await;
+    let executor = executor(HttpVersion::Auto);
+    for levels in [129, 100_000] {
+        let mut request = get(format!("http://{}/", listener.addr));
+        request.method = method("POST");
+        request.body = Some(HttpBody::Json(nested(levels)));
+        let hop = send(&executor, &request).await;
+        take_apart(&mut request);
+        assert_eq!(
+            hop.outcome.err(),
+            Some(Failure {
+                kind: FailureKind::InvalidRequest,
+                stage: FailureStage::Prepare,
+                message: "the JSON body is nested deeper than 128 levels",
+            }),
+            "{levels}"
+        );
+        assert_eq!(hop.sizes.sent, 0, "{levels}");
+        assert_eq!(hop.connection, None, "{levels}");
+    }
+    assert_eq!(listener.accepted().await, 0);
+}
+
 /// RFC 9110 §9.3.8: a `TRACE` request carries no credentials, cookies or
 /// content. On each transport, one that sets `Authorization`,
 /// `Proxy-Authorization` or `Cookie`, in any letter case, or has a body of
