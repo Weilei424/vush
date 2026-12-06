@@ -59,10 +59,15 @@
 //!   the request that hyper or h2 is handed is built before the check, and
 //!   under HTTP/2 before the wait at the gate, so a deadline that passes
 //!   while the copy is made stops the request too: only the hand-over
-//!   follows the check. A hop whose deadline passes after the hand-over is
-//!   in `headers` and names its connection, even when hyper then finds the
-//!   hop gone before it takes the request, and drops it unsent: an
-//!   over-count of requests maybe sent, never an under-count.
+//!   follows the check. Under HTTP/2, so is the clone of the connection's
+//!   sender that the copy goes on, since h2 locks the connection to make
+//!   it. The one wait left after the check is h2's own: `send_request`
+//!   takes the same lock as part of the hand-over, and a hop that waits for
+//!   it there past its deadline still hands its request over. A hop whose
+//!   deadline passes after the hand-over is in `headers` and names its
+//!   connection, even when hyper then finds the hop gone before it takes the
+//!   request, and drops it unsent: an over-count of requests maybe sent,
+//!   never an under-count.
 //! - **Unsent requests.** A request that never reached its connection, because
 //!   the connection closed, died, or was retired by a `GOAWAY`, goes to
 //!   another connection, or fails the hop as `connection_closed` in
@@ -343,14 +348,19 @@ impl Pool {
     }
 
     /// Sends `request` on the HTTP/2 connection `conn` and waits for the
-    /// head. The hop builds the head h2 is handed (see [`h2_request`]) first,
-    /// then waits at the connection's gate for `take`, in `connect`, and
-    /// hands h2 the head in the poll that gives it a slot. A hop whose
-    /// deadline has passed by then, while the head was built or while it
-    /// waited, hands h2 nothing and fails as `timeout` in `connect`, and its
-    /// slot goes to the next hop. The body goes out inside the hop, counted
-    /// into `hop.sent`. It gives `None` when the request never reached h2 and
-    /// [`after_unsent`] sends the hop on to another connection.
+    /// head. The hop builds the head h2 is handed (see [`h2_request`]), and
+    /// the clone of the connection's sender it goes on, first, then waits at
+    /// the connection's gate for `take`, in `connect`, and hands h2 the head
+    /// in the poll that gives it a slot. A hop whose deadline has passed by
+    /// then, while the head was built, while the clone waited for h2's lock,
+    /// or while the hop waited at the gate, hands h2 nothing and fails as
+    /// `timeout` in `connect`, and its slot goes to the next hop. h2's
+    /// `send_request` takes the same lock as part of the hand-over, and no
+    /// check can follow it: a hop that waits for it there past its deadline
+    /// still hands its request over. The body goes out inside the hop,
+    /// counted into `hop.sent`. It gives `None` when the request never
+    /// reached h2 and [`after_unsent`] sends the hop on to another
+    /// connection.
     async fn try_h2(
         &self,
         key: &Key,
@@ -364,6 +374,9 @@ impl Pool {
         // its own, because h2 takes the head, and a hop sent on to another
         // connection calls this again.
         let head = h2_request(request);
+        // Before the check too: h2 locks the connection to clone its
+        // sender, so a clone can wait for whatever holds that lock.
+        let sender = conn.sender();
         let end_of_stream = request.body().is_empty();
         let Ok(slot) = take.await else {
             // The connection was retired while the hop waited.
@@ -376,7 +389,7 @@ impl Pool {
             drop(slot);
             return Err(timeout(FailureStage::Connect));
         }
-        let opened = match conn.open(head, end_of_stream) {
+        let opened = match conn.open(sender, head, end_of_stream) {
             Ok(opened) => opened,
             Err(refused) => {
                 // Closed first, so the slot goes to no other hop.
@@ -1104,6 +1117,121 @@ mod tests {
         assert_eq!(
             *streams.lock().unwrap(),
             [1, 3],
+            "the expired hop's request never reached the server"
+        );
+    }
+
+    /// The bytes of a header value, made with `Bytes::from_owner`. Its drop,
+    /// the value's last, says that it started, then blocks until the test
+    /// drops the sender of `release`.
+    struct Holding {
+        bytes: Vec<u8>,
+        entered: Option<tokio::sync::oneshot::Sender<()>>,
+        release: std::sync::mpsc::Receiver<()>,
+    }
+
+    impl AsRef<[u8]> for Holding {
+        fn as_ref(&self) -> &[u8] {
+            &self.bytes
+        }
+    }
+
+    impl Drop for Holding {
+        fn drop(&mut self) {
+            if let Some(entered) = self.entered.take() {
+                let _ = entered.send(());
+            }
+            // An error once the test drops the sender.
+            let _ = self.release.recv();
+        }
+    }
+
+    /// A guard against a hang, not a timing.
+    const HANG: Duration = Duration::from_secs(5);
+
+    /// Codex's case. h2 locks the connection to clone a sender, so a hop
+    /// clones its sender before its deadline check, and a hop whose deadline
+    /// passes while the clone waits for that lock hands nothing over.
+    ///
+    /// The test holds the lock with a stream of its own, whose one header
+    /// value blocks in its drop: h2 encodes a stream's head on the
+    /// connection's task, under the lock, and drops each value there. The
+    /// value is 4 KiB, over three quarters of h2's 4 KiB compression table,
+    /// so h2 never keeps it in the table, and the head is built for the
+    /// test, so h2 holds the value's last reference. Only once the hop's
+    /// deadline has passed does the test let the value go. The hop fails as
+    /// `timeout` in `connect` and names no connection, its marker stays in
+    /// `connect`, and the server never sees its stream: the next hop's
+    /// stream is the connection's third, after the test's own.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_deadline_that_passes_while_the_http2_sender_is_cloned_sends_nothing() {
+        let (addr, streams) = spawn_h2_frames().await;
+        let pool = pool(HttpVersion::Http2);
+        // The connection is made and its gate open, so no hop waits there.
+        hop(&pool, addr).await;
+
+        let uri: Uri = format!("http://{addr}/").parse().unwrap();
+        let key = origin(&uri).unwrap();
+        let (conn, take, _) = pool.checkout_h2(&key, &uri).await.unwrap();
+        let Ok(slot) = take.await else {
+            panic!("the gate is open");
+        };
+        let (entered_tx, entered) = tokio::sync::oneshot::channel();
+        let (release, release_rx) = std::sync::mpsc::channel::<()>();
+        let held = Holding {
+            bytes: vec![b'a'; 4096],
+            entered: Some(entered_tx),
+            release: release_rx,
+        };
+        let value = http::HeaderValue::from_maybe_shared(Bytes::from_owner(held)).unwrap();
+        let head = Request::get(uri.clone())
+            .header("x-hold", value)
+            .body(())
+            .unwrap();
+        let Ok(holder) = conn.open(conn.sender(), head, true) else {
+            panic!("h2 takes the test's stream");
+        };
+        tokio::time::timeout(HANG, entered)
+            .await
+            .expect("h2 dropped the value")
+            .unwrap();
+
+        // Enough for the hop to reach its check, had it cloned after it.
+        let deadline = Instant::now() + Duration::from_millis(200);
+        let late = {
+            let pool = pool.clone();
+            tokio::spawn(async move {
+                let marker = StageMarker::new();
+                marker.set(FailureStage::Connect);
+                let url = format!("http://{addr}/");
+                let (outcome, handed) = try_hop_marked(&pool, &url, Some(deadline), &marker).await;
+                (outcome, handed.is_none(), marker.get())
+            })
+        };
+        while Instant::now() < deadline {
+            tokio::task::yield_now().await;
+        }
+        drop(release);
+        let (outcome, unnamed, stage) = tokio::time::timeout(HANG, late)
+            .await
+            .expect("the hop ended")
+            .unwrap();
+        assert_eq!(
+            outcome,
+            Err(Failure {
+                kind: FailureKind::Timeout,
+                stage: FailureStage::Connect,
+                message: "the hop ran out of time",
+            })
+        );
+        assert!(unnamed, "no connection is named");
+        assert_eq!(stage, FailureStage::Connect);
+
+        drop((holder, slot));
+        hop(&pool, addr).await;
+        assert_eq!(
+            *streams.lock().unwrap(),
+            [1, 3, 5],
             "the expired hop's request never reached the server"
         );
     }
