@@ -20,10 +20,10 @@
 //!   follows hyper's rule but is never added to a `TRACE`, and an empty body
 //!   ends the stream with the head.
 //!   A `Host` the request sets is the URI's authority instead of the URL's,
-//!   and isn't sent as a header (RFC 9113 §8.3.1). The hop builds this head
-//!   before it waits at the gate. Each request goes on a fresh clone of the
-//!   connection's sender, so h2's rule of one waiting stream per sender
-//!   never turns one down.
+//!   and isn't sent as a header (RFC 9113 §8.3.1). The hop builds this head,
+//!   and the clone of the connection's sender it goes on, before it waits at
+//!   the gate. Each request goes on a fresh clone, so h2's rule of one
+//!   waiting stream per sender never turns one down.
 //! - **The head** is the final response. h2 would skip every interim
 //!   (`1xx`) response unseen, so the hop looks at each one first: a `101`
 //!   fails it as `protocol` and resets its stream with `PROTOCOL_ERROR`,
@@ -226,10 +226,10 @@ impl Link {
     /// after it had opened at least one stream. Only when the server sent
     /// `GOAWAY` and no open is recorded yet does it wait, yielding, until no
     /// hop is handing h2 a request: h2 may have sent one that its hop has
-    /// yet to record. A hand-over never waits, so the wait is short, and the
-    /// hop's deadline bounds it. The gate has closed by then, so only hops
-    /// already granted a slot can still be opening, and no new open can
-    /// start, so the wait ends.
+    /// yet to record. A hand-over waits for nothing but h2's lock, so the
+    /// wait is short, and the hop's deadline bounds it. The gate has closed
+    /// by then, so only hops already granted a slot can still be opening, and
+    /// no new open can start, so the wait ends.
     async fn drained(&self) -> bool {
         if !self.goaway.load(Ordering::SeqCst) {
             return false;
@@ -249,11 +249,12 @@ impl Link {
     /// Runs `open`, which hands h2 a request, counted as an open in
     /// progress, and records an open h2 took before it stops counting it. h2
     /// may send the request, and the server answer with `GOAWAY`, before
-    /// `open` returns, so [`Link::drained`] waits for it. Opens take no lock
-    /// and never wait for each other, so a hop hands h2 its request in the
-    /// poll that checked its deadline. An open h2 turns down records
-    /// nothing, so a server that answers every new connection with `GOAWAY`
-    /// still fails a hop on its fresh connection.
+    /// `open` returns, so [`Link::drained`] waits for it. The count takes no
+    /// lock, so a hop hands h2 its request in the poll that checked its
+    /// deadline. Only h2's `send_request` waits, for the connection's lock
+    /// (see [`H2Conn::open`]). An open h2 turns down records nothing, so a
+    /// server that answers every new connection with `GOAWAY` still fails a
+    /// hop on its fresh connection.
     fn record_open<T, E>(&self, open: impl FnOnce() -> Result<T, E>) -> Result<T, E> {
         let _counted = Opening::new(&self.opening);
         let result = open();
@@ -326,15 +327,31 @@ pub(super) struct Refused {
 }
 
 impl H2Conn {
-    /// Hands h2 `head`, which [`h2_request`] built, on a fresh clone of the
-    /// connection's sender. `end_of_stream`, for an empty body, ends the
-    /// stream with the head. The hop built the head before its deadline
-    /// check, so between that check and h2 taking the request there is only
-    /// the sender's clone and the open's count, never a copy of the request.
-    pub(super) fn open(&self, head: Request<()>, end_of_stream: bool) -> Result<Opened, Refused> {
+    /// A clone of the connection's sender, for one request (see
+    /// [`H2Conn::open`]). h2 locks the connection to make it, and to drop
+    /// it, so it may wait for whatever holds that lock.
+    pub(super) fn sender(&self) -> SendRequest<Bytes> {
+        self.sender.clone()
+    }
+
+    /// Hands h2 `head`, which [`h2_request`] built, on `sender`, which
+    /// [`H2Conn::sender`] made. `end_of_stream`, for an empty body, ends the
+    /// stream with the head. The hop made both before its deadline check, so
+    /// between that check and h2 taking the request there is only the open's
+    /// count, never a copy of the request or a wait of the hop's own. The one
+    /// wait left is h2's: `send_request` takes the connection's lock as part
+    /// of the hand-over, and no check can follow it, so a hop that waits
+    /// there past its deadline still hands its request over. `sender` drops
+    /// once the open is recorded, after the hand-over.
+    pub(super) fn open(
+        &self,
+        mut sender: SendRequest<Bytes>,
+        head: Request<()>,
+        end_of_stream: bool,
+    ) -> Result<Opened, Refused> {
         match self
             .link
-            .record_open(|| self.sender.clone().send_request(head, end_of_stream))
+            .record_open(|| sender.send_request(head, end_of_stream))
         {
             Ok((response, stream)) => Ok(Opened { response, stream }),
             Err(error) => Err(Refused {
