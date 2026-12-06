@@ -1158,11 +1158,16 @@ mod tests {
     /// connection's task, under the lock, and drops each value there. The
     /// value is 4 KiB, over three quarters of h2's 4 KiB compression table,
     /// so h2 never keeps it in the table, and the head is built for the
-    /// test, so h2 holds the value's last reference. Only once the hop's
-    /// deadline has passed does the test let the value go. The hop fails as
-    /// `timeout` in `connect` and names no connection, its marker stays in
-    /// `connect`, and the server never sees its stream: the next hop's
-    /// stream is the connection's third, after the test's own.
+    /// test, so h2 holds the value's last reference. A thread of the
+    /// blocking pool hands h2 that head, on a sender it keeps: h2 takes the
+    /// lock more than once to take a request, and once more to drop a
+    /// sender, so the connection's task may block on the value between, and
+    /// the test's own thread must never wait for the lock. Only once the
+    /// hop's deadline has passed does the test let the value go.
+    ///
+    /// The hop fails as `timeout` in `connect` and names no connection, its
+    /// marker stays in `connect`, and the server never sees its stream: the
+    /// next hop's stream is the connection's third, after the test's own.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_deadline_that_passes_while_the_http2_sender_is_cloned_sends_nothing() {
         let (addr, streams) = spawn_h2_frames().await;
@@ -1188,8 +1193,13 @@ mod tests {
             .header("x-hold", value)
             .body(())
             .unwrap();
-        let Ok(holder) = conn.open(conn.sender(), head, true) else {
-            panic!("h2 takes the test's stream");
+        let holding = {
+            let conn = conn.clone();
+            tokio::task::spawn_blocking(move || {
+                let mut sender = conn.sender();
+                let holder = sender.send_request(head, true).ok();
+                (sender, holder)
+            })
         };
         tokio::time::timeout(HANG, entered)
             .await
@@ -1227,7 +1237,12 @@ mod tests {
         assert!(unnamed, "no connection is named");
         assert_eq!(stage, FailureStage::Connect);
 
-        drop((holder, slot));
+        let (sender, holder) = tokio::time::timeout(HANG, holding)
+            .await
+            .expect("h2 took the test's stream")
+            .unwrap();
+        assert!(holder.is_some(), "h2 takes the test's stream");
+        drop((sender, holder, slot));
         hop(&pool, addr).await;
         assert_eq!(
             *streams.lock().unwrap(),
