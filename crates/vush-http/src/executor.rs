@@ -135,8 +135,9 @@ pub(crate) const HEAD_BUFFER_BYTES: usize = 417_792;
 /// above this limit. The setting is advisory, and a head of exactly that
 /// size is still refused. h2 0.4.20 doesn't refuse trailers that reach the
 /// setting: it keeps their fields while they fit and drops the rest without
-/// a word, though a much larger section can end the connection. So
-/// trailers are checked only as far as h2 keeps them.
+/// a word, though a much larger section can end the connection. So Vush's
+/// own checks see trailers only as far as h2 keeps them; h2's own checks
+/// still cover every field.
 pub(crate) const H2_HEADER_LIST_BYTES: u32 = 16_384;
 
 /// A hop's request, and the pool it goes through, which counts the body
