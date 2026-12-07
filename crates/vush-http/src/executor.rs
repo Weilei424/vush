@@ -129,7 +129,8 @@ pub(crate) const HEAD_BUFFER_BYTES: usize = 417_792;
 
 /// The most bytes an HTTP/2 response header list may hold: 16 KiB. Its size
 /// is counted as RFC 9113 §6.5.2 counts it: each field's name and value plus
-/// 32 bytes, `:status` included. A head, interim or final, of up to this
+/// 32 bytes, `:status` included, though h2 doesn't count a field it would
+/// refuse the head for (see below). A head, interim or final, of up to this
 /// size passes, and a larger one fails. h2 refuses a head whose size reaches
 /// the setting it is given, so the setting the client advertises is one byte
 /// above this limit. The setting is advisory, and a head of exactly that
@@ -140,10 +141,13 @@ pub(crate) const HEAD_BUFFER_BYTES: usize = 417_792;
 /// reach the fields it drops, except one that compares a field with one it
 /// kept, such as for a repeated pseudo-header field. h2 also drops, without
 /// refusing the response, the pseudo-header fields that open a trailer
-/// section (RFC 9113 §8.3), one of each name, and in any field section a
-/// field it would refuse the section for (a connection-specific field, a
-/// `te` other than `trailers`, a misplaced or repeated pseudo-header field)
-/// when the frame that holds the field ends inside a later field.
+/// section (RFC 9113 §8.3), one of each name, the pseudo-header fields
+/// defined for requests that open a head, one of each name, keeping only
+/// `:status`, and in any field section a field it would refuse the section
+/// for (a connection-specific field, a `te` other than `trailers`, a
+/// misplaced or repeated pseudo-header field) when the frame that holds the
+/// field ends inside a later field. Such a dropped field alone fails
+/// nothing, and a final head that carries one stores its cookies.
 pub(crate) const H2_HEADER_LIST_BYTES: u32 = 16_384;
 
 /// A hop's request, and the pool it goes through, which counts the body
