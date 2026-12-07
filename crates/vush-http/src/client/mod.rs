@@ -1131,7 +1131,10 @@ mod tests {
 
     /// The bytes of a header value, made with `Bytes::from_owner`. Its drop,
     /// the value's last, says that it started, then blocks until the test
-    /// drops the sender of `release`.
+    /// drops the sender of `release`, or for at most [`HANG`]. A test that
+    /// fails before it lets the value go drops the sender only after its
+    /// runtime has shut down, and the shutdown waits for the thread this
+    /// drop blocks, so without the bound a failing test would hang.
     struct Holding {
         bytes: Vec<u8>,
         entered: Option<tokio::sync::oneshot::Sender<()>>,
@@ -1150,7 +1153,7 @@ mod tests {
                 let _ = entered.send(());
             }
             // An error once the test drops the sender.
-            let _ = self.release.recv();
+            let _ = self.release.recv_timeout(HANG);
         }
     }
 
@@ -1170,10 +1173,15 @@ mod tests {
     /// blocking pool hands h2 that head, on a sender it keeps: h2 takes the
     /// lock more than once to take a request, and once more to drop a
     /// sender, so the connection's task may block on the value between, and
-    /// the test's own thread must never wait for the lock. The hop's task
-    /// sets its deadline as it starts and tells the test, so a task first
-    /// polled late still reaches its check before the deadline. Only once
-    /// that deadline has passed does the test let the value go.
+    /// the test's own thread must never wait for the lock.
+    ///
+    /// The test then waits for the hop to reach its clone, which the
+    /// connection's test-only `cloning` sender tells it, and only once that
+    /// has happened and the deadline has passed does it let the value go.
+    /// Had the hop cloned after its check, either the check found time left,
+    /// so the hop hands its request over once the lock is free and the test
+    /// fails, or it found none, so the hop never clones and the test fails
+    /// waiting for it, however late the hop runs.
     ///
     /// The hop fails as `timeout` in `connect` and names no connection, its
     /// marker stays in `connect`, and the server never sees its stream: the
@@ -1224,14 +1232,12 @@ mod tests {
             .expect("h2 dropped the value")
             .unwrap();
 
-        let (started, deadline) = tokio::sync::oneshot::channel();
+        let (cloning, reached) = std::sync::mpsc::channel();
+        *conn.cloning.lock().unwrap() = Some(cloning);
+        let deadline = Instant::now() + Duration::from_millis(200);
         let late = {
             let pool = pool.clone();
             tokio::spawn(async move {
-                // Enough for the hop to reach its check, had it cloned after
-                // it.
-                let deadline = Instant::now() + Duration::from_millis(200);
-                let _ = started.send(deadline);
                 let marker = StageMarker::new();
                 marker.set(FailureStage::Connect);
                 let url = format!("http://{addr}/");
@@ -1239,10 +1245,10 @@ mod tests {
                 (outcome, handed.is_none(), marker.get())
             })
         };
-        let deadline = tokio::time::timeout(HANG, deadline)
+        tokio::task::spawn_blocking(move || reached.recv_timeout(HANG))
             .await
-            .expect("the hop started")
-            .unwrap();
+            .unwrap()
+            .expect("the hop reached its clone");
         while Instant::now() < deadline {
             tokio::task::yield_now().await;
         }
