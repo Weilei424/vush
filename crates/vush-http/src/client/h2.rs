@@ -44,9 +44,14 @@
 //!   malformed trailers fail its body as `protocol`. Either resets the
 //!   stream with `PROTOCOL_ERROR` while it is still open. h2 cuts trailers
 //!   that reach its header list setting to the fields that fit, without a
-//!   word, so a field past the cut is never seen here. HTTP/1.1 needs no
-//!   such check: hyper trims a value's outer spaces and tabs, and `TE` is a
-//!   legal hop-by-hop field there.
+//!   word, so a field past the cut is never seen here. Nor is a field h2
+//!   drops without refusing the response: the pseudo-header fields that
+//!   open a trailer section (RFC 9113 §8.3), one of each name, and a field
+//!   h2 would refuse a section for (a connection-specific field, a `te`
+//!   other than `trailers`, a misplaced or repeated pseudo-header field)
+//!   when the frame that holds it ends inside a later field. HTTP/1.1
+//!   needs no such check: hyper trims a value's outer spaces and tabs, and
+//!   `TE` is a legal hop-by-hop field there.
 //! - **The body** goes in chunks of the capacity h2 assigns, inside the hop:
 //!   alongside the wait for the head, then inside the response body. A hop
 //!   that ends stops its upload.
