@@ -1386,11 +1386,11 @@ pub fn h2_data_on_stream_zero(stream: TcpStream) -> BoxFuture {
 /// Sends `SETTINGS` and reads like [`h2_reset_after_one_frame`] up to the
 /// request's `HEADERS`, then writes `frames`, in order on the socket, and
 /// holds the connection.
-async fn answer_h2(stream: TcpStream, frames: &'static [u8]) {
+async fn answer_h2(stream: TcpStream, frames: impl AsRef<[u8]>) {
     if !settings_to_request_headers(&stream).await {
         return;
     }
-    write_all(&stream, frames).await;
+    write_all(&stream, frames.as_ref()).await;
     pending::<()>().await;
 }
 
@@ -1836,6 +1836,72 @@ pub fn h2_head_with_te_gzip_split_inside_the_next_field(stream: TcpStream) -> Bo
         0, 0, 5, 0x9, 0x4, 0, 0, 0, 1, b'x', b'-', b'v', 1, b'v',
     ];
     Box::pin(answer_h2(stream, FRAMES))
+}
+
+/// Answers over HTTP/2 (prior knowledge) `200` with no body, in a head that
+/// h2 0.4.20 counts as 16,384 bytes when it leaves `:protocol` out: see
+/// [`h2_head_split_after_a_pseudo_header`].
+pub fn h2_head_with_a_protocol_then_16_kib(stream: TcpStream) -> BoxFuture {
+    Box::pin(answer_h2(
+        stream,
+        h2_head_split_after_a_pseudo_header(":protocol"),
+    ))
+}
+
+/// [`h2_head_with_a_protocol_then_16_kib`]'s head with `:path` in place of
+/// `:protocol`.
+pub fn h2_head_with_a_path_then_16_kib(stream: TcpStream) -> BoxFuture {
+    Box::pin(answer_h2(
+        stream,
+        h2_head_split_after_a_pseudo_header(":path"),
+    ))
+}
+
+/// The `SETTINGS` acknowledgement, then a `200` head on stream 1 that ends
+/// the stream, in two frames. The `HEADERS` frame holds `:status: 200`
+/// (HPACK index 8), counted as 42 bytes (RFC 9113 §6.5.2), and `pseudo`,
+/// whose value of `a`s makes it count 8,192. The `CONTINUATION` holds
+/// `x-big`, whose value of 16,305 `a`s makes it count 16,342, so `:status`
+/// and `x-big` count 16,384 together. Both fields after `:status` are
+/// literals without indexing with a new name.
+fn h2_head_split_after_a_pseudo_header(pseudo: &str) -> Vec<u8> {
+    let mut first = vec![0x88, 0x00];
+    hpack_string(&mut first, pseudo.as_bytes());
+    hpack_string(&mut first, &b"a".repeat(8_192 - 32 - pseudo.len()));
+    let mut rest = vec![0x00];
+    hpack_string(&mut rest, b"x-big");
+    hpack_string(&mut rest, &b"a".repeat(16_305));
+
+    // SETTINGS with ACK, for the client's
+    let mut frames = vec![0, 0, 0, 0x4, 0x1, 0, 0, 0, 0];
+    // HEADERS on stream 1 with END_STREAM, then CONTINUATION on stream 1
+    // with END_HEADERS
+    for (kind, flags, payload) in [(0x1, 0x1, first), (0x9, 0x4, rest)] {
+        let length = u32::try_from(payload.len()).unwrap().to_be_bytes();
+        frames.extend_from_slice(&length[1..]);
+        frames.extend_from_slice(&[kind, flags, 0, 0, 0, 1]);
+        frames.extend_from_slice(&payload);
+    }
+    frames
+}
+
+/// Appends `bytes` as an HPACK string literal, without Huffman coding: its
+/// length as an integer with a 7-bit prefix (RFC 7541 §5.1, §5.2), then the
+/// bytes.
+fn hpack_string(out: &mut Vec<u8>, bytes: &[u8]) {
+    let mut length = bytes.len();
+    if length < 127 {
+        out.push(u8::try_from(length).unwrap());
+    } else {
+        out.push(127);
+        length -= 127;
+        while length >= 128 {
+            out.push(u8::try_from(length % 128).unwrap() | 0x80);
+            length /= 128;
+        }
+        out.push(u8::try_from(length).unwrap());
+    }
+    out.extend_from_slice(bytes);
 }
 
 /// Answers over HTTP/2 (prior knowledge) `101`, then `200` with no body.
