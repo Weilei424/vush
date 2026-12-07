@@ -136,8 +136,14 @@ pub(crate) const HEAD_BUFFER_BYTES: usize = 417_792;
 /// size is still refused. h2 0.4.20 doesn't refuse trailers that reach the
 /// setting: it keeps their fields while they fit and drops the rest without
 /// a word, though a much larger section can end the connection. So Vush's
-/// own checks see trailers only as far as h2 keeps them; h2's own checks
-/// still cover every field.
+/// own checks see trailers only as far as h2 keeps them. h2's own checks
+/// reach the fields it drops, except one that compares a field with one it
+/// kept, such as for a repeated pseudo-header field. h2 also drops, without
+/// refusing the response, the pseudo-header fields that open a trailer
+/// section (RFC 9113 §8.3), one of each name, and in any field section a
+/// field it would refuse the section for (a connection-specific field, a
+/// `te` other than `trailers`, a misplaced or repeated pseudo-header field)
+/// when the frame that holds the field ends inside a later field.
 pub(crate) const H2_HEADER_LIST_BYTES: u32 = 16_384;
 
 /// A hop's request, and the pool it goes through, which counts the body
