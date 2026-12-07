@@ -1766,6 +1766,62 @@ pub fn h2_304_of_length_80_then_protocol_reset(stream: TcpStream) -> BoxFuture {
     Box::pin(answer_h2(stream, FRAMES))
 }
 
+/// Answers over HTTP/2 (prior knowledge) `200` with a body of `ok`, then
+/// trailers that hold only a `:status` pseudo-header field, which a trailer
+/// section must not carry (RFC 9113 §8.3).
+pub fn h2_200_then_trailers_with_a_pseudo_header(stream: TcpStream) -> BoxFuture {
+    #[rustfmt::skip]
+    const FRAMES: &[u8] = &[
+        // SETTINGS with ACK, for the client's
+        0, 0, 0, 0x4, 0x1, 0, 0, 0, 0,
+        // HEADERS on stream 1 with END_HEADERS: `:status: 200` (HPACK index
+        // 8)
+        0, 0, 1, 0x1, 0x4, 0, 0, 0, 1, 0x88,
+        // DATA on stream 1: `ok`
+        0, 0, 2, 0x0, 0x0, 0, 0, 0, 1, b'o', b'k',
+        // HEADERS on stream 1 with END_HEADERS and END_STREAM, the trailers:
+        // `:status: 200` (HPACK index 8)
+        0, 0, 1, 0x1, 0x5, 0, 0, 0, 1, 0x88,
+    ];
+    Box::pin(answer_h2(stream, FRAMES))
+}
+
+/// Answers over HTTP/2 (prior knowledge) `200` with no body, in one
+/// `HEADERS` frame whose head holds `te: gzip`, which only a request may
+/// carry (RFC 9113 §8.2.2), then `x-v: v`.
+pub fn h2_head_with_te_gzip(stream: TcpStream) -> BoxFuture {
+    #[rustfmt::skip]
+    const FRAMES: &[u8] = &[
+        // SETTINGS with ACK, for the client's
+        0, 0, 0, 0x4, 0x1, 0, 0, 0, 0,
+        // HEADERS on stream 1 with END_HEADERS and END_STREAM: `:status: 200`
+        // (HPACK index 8), then `te: gzip` and `x-v: v`, each a literal
+        // without indexing with a new name
+        0, 0, 17, 0x1, 0x5, 0, 0, 0, 1, 0x88,
+        0x00, 2, b't', b'e', 4, b'g', b'z', b'i', b'p',
+        0x00, 3, b'x', b'-', b'v', 1, b'v',
+    ];
+    Box::pin(answer_h2(stream, FRAMES))
+}
+
+/// [`h2_head_with_te_gzip`]'s head, split into a `HEADERS` frame that ends
+/// two bytes into `x-v: v`, and a `CONTINUATION` with the rest.
+pub fn h2_head_with_te_gzip_split_inside_the_next_field(stream: TcpStream) -> BoxFuture {
+    #[rustfmt::skip]
+    const FRAMES: &[u8] = &[
+        // SETTINGS with ACK, for the client's
+        0, 0, 0, 0x4, 0x1, 0, 0, 0, 0,
+        // HEADERS on stream 1 with END_STREAM: `:status: 200`, `te: gzip`,
+        // and the first two bytes of `x-v: v`
+        0, 0, 12, 0x1, 0x1, 0, 0, 0, 1, 0x88,
+        0x00, 2, b't', b'e', 4, b'g', b'z', b'i', b'p',
+        0x00, 3,
+        // CONTINUATION on stream 1 with END_HEADERS: the rest of `x-v: v`
+        0, 0, 5, 0x9, 0x4, 0, 0, 0, 1, b'x', b'-', b'v', 1, b'v',
+    ];
+    Box::pin(answer_h2(stream, FRAMES))
+}
+
 /// Answers over HTTP/2 (prior knowledge) `101`, then `200` with no body.
 pub fn h2_101_then_200(stream: TcpStream) -> BoxFuture {
     #[rustfmt::skip]
