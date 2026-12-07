@@ -1786,6 +1786,22 @@ pub fn h2_200_then_trailers_with_a_pseudo_header(stream: TcpStream) -> BoxFuture
     Box::pin(answer_h2(stream, FRAMES))
 }
 
+/// Answers over HTTP/2 (prior knowledge) `200` with no body, with a
+/// `:path` pseudo-header field, which only a request may carry (RFC 9113
+/// §8.3), and `set-cookie: a=1`.
+pub fn h2_200_with_a_path_and_a_cookie(stream: TcpStream) -> BoxFuture {
+    #[rustfmt::skip]
+    const FRAMES: &[u8] = &[
+        // SETTINGS with ACK, for the client's
+        0, 0, 0, 0x4, 0x1, 0, 0, 0, 0,
+        // HEADERS on stream 1 with END_HEADERS and END_STREAM: `:status: 200`
+        // (HPACK index 8), `:path: /` (HPACK index 4), then `set-cookie: a=1`,
+        // a literal without indexing on HPACK name index 55
+        0, 0, 8, 0x1, 0x5, 0, 0, 0, 1, 0x88, 0x84, 0x0f, 0x28, 3, b'a', b'=', b'1',
+    ];
+    Box::pin(answer_h2(stream, FRAMES))
+}
+
 /// Answers over HTTP/2 (prior knowledge) `200` with no body, in one
 /// `HEADERS` frame whose head holds `te: gzip`, which only a request may
 /// carry (RFC 9113 §8.2.2), then `x-v: v`.
