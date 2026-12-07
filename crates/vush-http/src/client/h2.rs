@@ -301,6 +301,11 @@ pub(super) struct H2Conn {
     /// connection once its streams end, and to drop it [`CLOSE_GRACE`] after
     /// that if h2 hasn't closed it by then (see [`Task`]).
     _alive: Giver<()>,
+    /// Told once, just before [`H2Conn::sender`] next clones, so that a test
+    /// can wait for a hop to reach its clone. The send never waits. Only in
+    /// test builds.
+    #[cfg(test)]
+    pub(super) cloning: std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>>,
 }
 
 /// A request h2 took: its response, and the stream its body goes on.
@@ -338,6 +343,10 @@ impl H2Conn {
     /// [`H2Conn::open`]). h2 locks the connection to make it, and to drop
     /// it, so it may wait for whatever holds that lock.
     pub(super) fn sender(&self) -> SendRequest<Bytes> {
+        #[cfg(test)]
+        if let Some(cloning) = self.cloning.lock().unwrap().take() {
+            let _ = cloning.send(());
+        }
         self.sender.clone()
     }
 
@@ -416,6 +425,8 @@ where
         info,
         owner,
         _alive: alive,
+        #[cfg(test)]
+        cloning: std::sync::Mutex::new(None),
     })
 }
 
