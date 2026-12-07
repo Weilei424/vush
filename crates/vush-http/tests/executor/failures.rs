@@ -18,13 +18,14 @@ use crate::common::{
     h2_204_of_length_0_with_data, h2_204_then_trailers, h2_204_with_data,
     h2_204_with_two_data_frames, h2_304_of_length_80_then_data,
     h2_304_of_length_80_then_protocol_reset, h2_304_then_trailers, h2_304_with_data,
-    h2_head_with_te_gzip, h2_head_with_te_gzip_split_inside_the_next_field,
-    h2_no_error_reset_after_one_frame, h2_reset_after_one_frame, head_of_1_mb, head_of_len,
-    head_of_the_buffer, header_values, hold, http10_to_close, hundred_and_one_headers,
-    hundred_headers, limited, malformed_chunk, method, pairs, poll_once, refused_port, response,
-    send, send_within, silent_after_head, spawn_auto, spawn_h2_204_then_trailers,
-    spawn_h2_204_with_open_data, spawn_h2_answers, spawn_h2_head_with_te, spawn_raw, spawn_tls,
-    stalled_body, trusting, two_mib_promised_then_stall,
+    h2_head_with_a_path_then_16_kib, h2_head_with_a_protocol_then_16_kib, h2_head_with_te_gzip,
+    h2_head_with_te_gzip_split_inside_the_next_field, h2_no_error_reset_after_one_frame,
+    h2_reset_after_one_frame, head_of_1_mb, head_of_len, head_of_the_buffer, header_values, hold,
+    http10_to_close, hundred_and_one_headers, hundred_headers, limited, malformed_chunk, method,
+    pairs, poll_once, refused_port, response, send, send_within, silent_after_head, spawn_auto,
+    spawn_h2_204_then_trailers, spawn_h2_204_with_open_data, spawn_h2_answers,
+    spawn_h2_head_with_te, spawn_raw, spawn_tls, stalled_body, trusting,
+    two_mib_promised_then_stall,
 };
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1177,6 +1178,38 @@ async fn an_http2_head_of_16_kib_passes_and_one_byte_more_fails() {
     assert_eq!(header_values(got, "x-big"), [b"a".repeat(16_305)]);
 
     let hop = send(&executor, &get(format!("http://{addr}/16385"))).await;
+    assert_eq!(
+        hop.outcome,
+        Err(Failure {
+            kind: FailureKind::Protocol,
+            stage: FailureStage::Headers,
+            message: "the response broke HTTP rules",
+        })
+    );
+}
+
+/// Ruling R111. h2 0.4.20 counts a head's size anew at each frame from the
+/// fields it has stored so far, `:path` included, but leaves `:protocol`
+/// out, so `:protocol` counts toward the 16 KiB only in its own frame.
+/// Both servers send `:status: 200` and a pseudo-header field counted as
+/// 8,192 bytes in a `HEADERS` frame, then `x-big` in a `CONTINUATION`, so
+/// that `:status` and `x-big` count 16,384. With `:protocol`, the head of
+/// 24 KiB in full passes, as h2 drops `:protocol` (R108). With `:path`,
+/// which h2 counts in every frame, it fails as `protocol` in `headers`, as
+/// the 16 KiB test's `/16385` does. An h2 that counts `:protocol` throughout
+/// fails this test.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_http2_head_counts_its_protocol_field_only_in_its_own_frame() {
+    let executor = executor(HttpVersion::Http2);
+
+    let addr = spawn_raw(h2_head_with_a_protocol_then_16_kib).await;
+    let hop = send(&executor, &get(format!("http://{addr}/"))).await;
+    let got = response(&hop);
+    assert_eq!(got.status, 200);
+    assert_eq!(header_values(got, "x-big"), [b"a".repeat(16_305)]);
+
+    let addr = spawn_raw(h2_head_with_a_path_then_16_kib).await;
+    let hop = send(&executor, &get(format!("http://{addr}/"))).await;
     assert_eq!(
         hop.outcome,
         Err(Failure {
