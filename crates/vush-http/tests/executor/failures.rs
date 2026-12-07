@@ -452,8 +452,9 @@ async fn an_http2_304_with_a_length_and_content_is_protocol() {
 ///   only inside them, the control.
 /// - `/trailers` and `/sound-trailers`: a sound head, a body, and trailers
 ///   with a value that ends with a space, or with spaces only inside it.
-/// - `/cut-trailers`: a sound head, a body, and trailers of 16,384 bytes as
-///   h2 counts them (RFC 9113 §6.5.2), then a value that ends with a space.
+/// - `/trailers-of-16384` and `/trailers-of-16385`: a sound head, a body,
+///   and trailers of one field whose value ends with a space, of 16,384 or
+///   16,385 bytes as h2 counts it (RFC 9113 §6.5.2).
 fn h2_fields(parts: &http::request::Parts) -> H2Answer {
     let cookie = || ("set-cookie", "a=1".to_owned());
     let value = |text: &str| ("x-v", text.to_owned());
@@ -490,14 +491,16 @@ fn h2_fields(parts: &http::request::Parts) -> H2Answer {
             trailers: Some(vec![value("a b")]),
             ..H2Answer::default()
         },
-        "/cut-trailers" => H2Answer {
-            head: vec![cookie()],
-            trailers: Some(vec![
-                ("x-pad", "p".repeat(16_384 - 32 - "x-pad".len())),
-                value("t "),
-            ]),
-            ..H2Answer::default()
-        },
+        "/trailers-of-16384" | "/trailers-of-16385" => {
+            let size: usize = parts.uri.path()["/trailers-of-".len()..].parse().unwrap();
+            // The value's own length, its space included.
+            let length = size - 32 - "x-v".len();
+            H2Answer {
+                head: vec![cookie()],
+                trailers: Some(vec![value(&format!("{} ", "t".repeat(length - 1)))]),
+                ..H2Answer::default()
+            }
+        }
         _ => {
             let seen: Vec<&str> = parts
                 .headers
@@ -626,18 +629,21 @@ async fn http2_trailers_with_malformed_fields_fail_the_body() {
     assert!(header_values(got, "x-v").is_empty(), "trailers are dropped");
 }
 
-/// Ruling R98, a limit of h2 0.4.20 and not a choice. h2 keeps a trailer
-/// section's fields while they fit in its 16 KiB limit and drops the rest
-/// without a word, so Vush checks only the fields it is given. Here a value
-/// that ends with a space, which fails the hop when it fits (the test
-/// above), comes after 16,384 bytes of sound trailers: h2 drops it, and the
-/// hop passes. Once h2 refuses such a section, this test fails, and the
+/// Rulings R98 and R102, a limit of h2 0.4.20 and not a choice. h2 keeps a
+/// trailer section's fields while they fit in its 16 KiB limit and drops the
+/// rest without a word, so Vush's own checks see only the fields it keeps.
+/// One field whose value ends with a space, of 16,384 bytes as h2 counts it,
+/// is kept and fails the hop's body; of 16,385 it is dropped, and the hop
+/// passes. The one field is the whole section, so no order of fields comes
+/// into it. Once h2 refuses such a section, this test fails, and the
 /// schema's HTTP/2 rules and BACKLOG's deferred h2 list change with it.
 #[tokio::test(flavor = "multi_thread")]
 async fn http2_trailers_past_16_kib_are_checked_only_as_far_as_h2_keeps_them() {
     let addr = spawn_h2_answers(h2_fields).await;
     let executor = executor(HttpVersion::Http2);
-    let hop = send(&executor, &get(format!("http://{addr}/cut-trailers"))).await;
+    let hop = send(&executor, &get(format!("http://{addr}/trailers-of-16384"))).await;
+    assert_eq!(hop.outcome.err(), Some(broke_rules(FailureStage::Body)));
+    let hop = send(&executor, &get(format!("http://{addr}/trailers-of-16385"))).await;
     assert_eq!(response(&hop).body, b"ok");
 }
 
