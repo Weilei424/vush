@@ -13,11 +13,13 @@ use vush_http::{Executor, Session};
 
 use crate::common::{
     CountingListener, Echo, H2Answer, HEAD_BUFFER_BYTES, LOCALHOST, MIB, NO_DIR, TIMEOUT, TestCa,
-    close_after_head, echo, executor, failure, garbage_status, get, h2_204_of_length_0_with_data,
-    h2_204_then_trailers, h2_204_with_data, h2_204_with_two_data_frames,
-    h2_304_of_length_80_then_data, h2_304_of_length_80_then_protocol_reset, h2_304_then_trailers,
-    h2_304_with_data, h2_no_error_reset_after_one_frame, h2_reset_after_one_frame, head_of_1_mb,
-    head_of_len, head_of_the_buffer, header_values, hold, http10_to_close, hundred_and_one_headers,
+    close_after_head, echo, executor, failure, garbage_status, get,
+    h2_200_then_trailers_with_a_pseudo_header, h2_204_of_length_0_with_data, h2_204_then_trailers,
+    h2_204_with_data, h2_204_with_two_data_frames, h2_304_of_length_80_then_data,
+    h2_304_of_length_80_then_protocol_reset, h2_304_then_trailers, h2_304_with_data,
+    h2_head_with_te_gzip, h2_head_with_te_gzip_split_inside_the_next_field,
+    h2_no_error_reset_after_one_frame, h2_reset_after_one_frame, head_of_1_mb, head_of_len,
+    head_of_the_buffer, header_values, hold, http10_to_close, hundred_and_one_headers,
     hundred_headers, limited, malformed_chunk, method, pairs, poll_once, refused_port, response,
     send, send_within, silent_after_head, spawn_auto, spawn_h2_204_then_trailers,
     spawn_h2_204_with_open_data, spawn_h2_answers, spawn_h2_head_with_te, spawn_raw, spawn_tls,
@@ -645,6 +647,48 @@ async fn http2_trailers_past_16_kib_are_checked_only_as_far_as_h2_keeps_them() {
     assert_eq!(hop.outcome.err(), Some(broke_rules(FailureStage::Body)));
     let hop = send(&executor, &get(format!("http://{addr}/trailers-of-16385"))).await;
     assert_eq!(response(&hop).body, b"ok");
+}
+
+/// Ruling R105, a limit of h2 0.4.20 and not a choice. A trailer section
+/// must not carry a pseudo-header field (RFC 9113 §8.3), which makes the
+/// response malformed (§8.1.1), but h2 takes one without a word and hands
+/// over the trailers without it, so Vush never sees it and the hop passes.
+/// Once h2 refuses such trailers, this test fails, and the schema's HTTP/2
+/// rules and BACKLOG's deferred h2 list change with it.
+#[tokio::test(flavor = "multi_thread")]
+async fn http2_trailers_with_a_pseudo_header_pass_as_h2_drops_it() {
+    let addr = spawn_raw(h2_200_then_trailers_with_a_pseudo_header).await;
+    let hop = send(
+        &executor(HttpVersion::Http2),
+        &get(format!("http://{addr}/")),
+    )
+    .await;
+    assert_eq!(response(&hop).body, b"ok");
+}
+
+/// Ruling R106, a limit of h2 0.4.20 and not a choice. h2 refuses a field
+/// section with a `te` other than `trailers` (RFC 9113 §8.2.2), as it does
+/// one with a connection-specific field or a misplaced or repeated
+/// pseudo-header field, when the frame that holds the field ends on a field
+/// boundary. When that frame ends inside a later field, h2 forgets the
+/// refusal at the split and drops the field without a word, so the hop
+/// passes and Vush never sees the field, while the later field arrives
+/// whole. Once h2
+/// refuses such a head, this test fails, and the schema's HTTP/2 rules and
+/// BACKLOG's deferred h2 list change with it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_http2_te_field_split_from_the_next_field_passes_as_h2_drops_it() {
+    let executor = executor(HttpVersion::Http2);
+    let whole = spawn_raw(h2_head_with_te_gzip).await;
+    let hop = send(&executor, &get(format!("http://{whole}/"))).await;
+    assert_eq!(hop.outcome.err(), Some(broke_rules(FailureStage::Headers)));
+
+    let split = spawn_raw(h2_head_with_te_gzip_split_inside_the_next_field).await;
+    let hop = send(&executor, &get(format!("http://{split}/"))).await;
+    let got = response(&hop);
+    assert_eq!(got.status, 200);
+    assert!(header_values(got, "te").is_empty(), "h2 dropped the field");
+    assert_eq!(header_values(got, "x-v"), [b"v".to_vec()]);
 }
 
 /// A reset the server sends on a `204` or `304` that declares a length
