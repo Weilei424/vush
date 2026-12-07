@@ -127,14 +127,18 @@ pub struct Session {
 /// builder.
 pub(crate) const HEAD_BUFFER_BYTES: usize = 417_792;
 
-/// The most bytes an HTTP/2 response header list may hold: 16 KiB. Its size
-/// is counted as RFC 9113 §6.5.2 counts it: each field's name and value plus
-/// 32 bytes, `:status` included, though h2 doesn't count a field it would
-/// refuse the head for (see below). A head, interim or final, of up to this
-/// size passes, and a larger one fails. h2 refuses a head whose size reaches
-/// the setting it is given, so the setting the client advertises is one byte
-/// above this limit. The setting is advisory, and a head of exactly that
-/// size is still refused. h2 0.4.20 doesn't refuse trailers that reach the
+/// The most bytes an HTTP/2 response header list may hold: 16 KiB, as h2
+/// counts it. h2 counts as RFC 9113 §6.5.2 does: each field's name and value
+/// plus 32 bytes, `:status` included. The count has two gaps. h2 doesn't
+/// count a field it would refuse the head for (see below), and it counts a
+/// section anew at each frame from the fields it has stored so far, the
+/// pseudo-header fields it drops later included, but leaves `:protocol`
+/// out, so a `:protocol` field counts only in the frame that holds it. A
+/// head, interim or final, of up to this size as h2 counts it passes, and a
+/// larger one fails. h2 refuses a head whose size reaches the setting it is
+/// given, so the setting the client advertises is one byte above this
+/// limit. The setting is advisory, and a head of exactly that size is still
+/// refused. h2 0.4.20 doesn't refuse trailers that reach the
 /// setting: it keeps their fields while they fit and drops the rest without
 /// a word, though a much larger section can end the connection. So Vush's
 /// own checks see trailers only as far as h2 keeps them. h2's own checks
