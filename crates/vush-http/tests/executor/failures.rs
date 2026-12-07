@@ -14,8 +14,9 @@ use vush_http::{Executor, Session};
 use crate::common::{
     CountingListener, Echo, H2Answer, HEAD_BUFFER_BYTES, LOCALHOST, MIB, NO_DIR, TIMEOUT, TestCa,
     close_after_head, echo, executor, failure, garbage_status, get,
-    h2_200_then_trailers_with_a_pseudo_header, h2_204_of_length_0_with_data, h2_204_then_trailers,
-    h2_204_with_data, h2_204_with_two_data_frames, h2_304_of_length_80_then_data,
+    h2_200_then_trailers_with_a_pseudo_header, h2_200_with_a_path_and_a_cookie,
+    h2_204_of_length_0_with_data, h2_204_then_trailers, h2_204_with_data,
+    h2_204_with_two_data_frames, h2_304_of_length_80_then_data,
     h2_304_of_length_80_then_protocol_reset, h2_304_then_trailers, h2_304_with_data,
     h2_head_with_te_gzip, h2_head_with_te_gzip_split_inside_the_next_field,
     h2_no_error_reset_after_one_frame, h2_reset_after_one_frame, head_of_1_mb, head_of_len,
@@ -689,6 +690,27 @@ async fn an_http2_te_field_split_from_the_next_field_passes_as_h2_drops_it() {
     assert_eq!(got.status, 200);
     assert!(header_values(got, "te").is_empty(), "h2 dropped the field");
     assert_eq!(header_values(got, "x-v"), [b"v".to_vec()]);
+}
+
+/// Ruling R108, a limit of h2 0.4.20 and not a choice. A pseudo-header field
+/// defined for requests, such as `:path`, must not appear in a response
+/// (RFC 9113 §8.3), which makes it malformed, but h2 builds the head from
+/// `:status` alone and drops the rest without a word. So Vush never sees
+/// it: the hop passes, and the head's `Set-Cookie` reaches the session's
+/// jar, as the next request to the same host, on another port, shows
+/// (cookies ignore ports, RFC 6265 §8.5). Once h2 refuses such a head, this
+/// test fails, and the schema's HTTP/2 rules, the architecture notes'
+/// cookie rule and BACKLOG's deferred h2 list change with it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_http2_head_with_a_request_pseudo_header_passes_and_sets_its_cookie() {
+    let executor = executor(HttpVersion::Http2);
+    let mut session = executor.new_session();
+    let raw = spawn_raw(h2_200_with_a_path_and_a_cookie).await;
+    let url = format!("http://{raw}/");
+    let hop = executor.send(&mut session, &get(url), TIMEOUT).await;
+    assert_eq!(response(&hop).status, 200);
+    let fields = spawn_h2_answers(h2_fields).await;
+    assert_eq!(seen_cookie(&executor, &mut session, fields).await, "a=1");
 }
 
 /// A reset the server sends on a `204` or `304` that declares a length
