@@ -12,7 +12,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::Poll;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use tokio::task::JoinHandle;
 use vush_core::plan::HttpVersion;
@@ -21,9 +21,9 @@ use vush_core::protocol::{FailureKind, FailureStage};
 use vush_http::Executor;
 
 use crate::common::{
-    LOCALHOST, MIB, RawScript, StreamServer, TIMEOUT, TestCa, echo, executor, failure, get, method,
-    poll_once, response, send, send_within, spawn_counted_tls, spawn_h2_ids, spawn_h2_streams,
-    spawn_raw_h2, spawn_refusing_h2, trusting,
+    Frozen, LOCALHOST, MIB, RawScript, StreamServer, TIMEOUT, TestCa, echo, executor, expire,
+    failure, get, method, poll_once, response, send, send_within, spawn_counted_tls, spawn_h2_ids,
+    spawn_h2_streams, spawn_raw_h2, spawn_refusing_h2, trusting, until,
 };
 
 /// A hop on a session of its own, as a future that owns what it needs, so a
@@ -53,8 +53,10 @@ fn upload(url: String) -> HttpRequest {
 /// Codex's scenario. The server's one stream is held, and a second hop runs
 /// out of time waiting for it, in `connect`. Its request never reaches the
 /// server, even once the stream is released, and the control hop after it
-/// goes on the same connection.
+/// goes on the same connection. The clock is frozen, and moves to the
+/// second hop's deadline once it waits at the gate.
 async fn an_expired_hop_never_reaches_the_server(version: HttpVersion) {
+    let _frozen = Frozen::new();
     let ca = TestCa::generate();
     let mut server = spawn_h2_streams(Some(1), Some(&ca)).await;
     let addr = server.addr;
@@ -62,12 +64,10 @@ async fn an_expired_hop_never_reaches_the_server(version: HttpVersion) {
 
     let a = spawned(&executor, get(format!("https://{addr}/hold-first")));
     assert_eq!(server.arrival().await, "/hold-first");
-    let b = send_within(
-        &executor,
-        &get(format!("https://{addr}/expired")),
-        Duration::from_millis(300),
-    )
-    .await;
+    let timeout = Duration::from_millis(300);
+    let mut b = owned(&executor, get(format!("https://{addr}/expired")), timeout);
+    assert!(poll_once(&mut b).await.is_pending(), "b waits at the gate");
+    let b = expire(b, timeout).await;
     assert_eq!(failure(&b), (FailureKind::Timeout, FailureStage::Connect));
     assert_eq!(b.connection, None);
     assert!(b.timing.setup.is_none());
@@ -83,13 +83,13 @@ async fn an_expired_hop_never_reaches_the_server(version: HttpVersion) {
     assert_eq!(server.most_open(), 1);
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(start_paused = true)]
 async fn an_expired_hop_never_reaches_the_server_over_http2() {
     an_expired_hop_never_reaches_the_server(HttpVersion::Http2).await;
 }
 
 /// ALPN picks `h2`, so the same holds under `auto`.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(start_paused = true)]
 async fn an_expired_hop_never_reaches_the_server_over_auto() {
     an_expired_hop_never_reaches_the_server(HttpVersion::Auto).await;
 }
@@ -103,6 +103,7 @@ async fn an_expired_hop_never_reaches_the_server_over_auto() {
 /// The held hop is driven on the test's own task, so its slot frees, and the
 /// waiting hop's place is granted, in a poll the test makes.
 async fn an_expired_hop_granted_a_stream_never_sends(version: HttpVersion) {
+    let _frozen = Frozen::new();
     let ca = TestCa::generate();
     let mut server = spawn_h2_streams(Some(1), Some(&ca)).await;
     let addr = server.addr;
@@ -121,14 +122,9 @@ async fn an_expired_hop_granted_a_stream_never_sends(version: HttpVersion) {
     let timeout = Duration::from_millis(300);
     let mut b = owned(&executor, get(format!("https://{addr}/expired")), timeout);
     assert!(poll_once(&mut b).await.is_pending(), "b waits at the gate");
-    // b's deadline is at most `timeout` after its first poll. This waits
-    // until it has passed, and 10 ms more, past the timer's 1 ms tick, so
-    // b's timer is due too, as in Codex's scenario: the hop must not need
-    // it. It waits for a condition, and times nothing.
-    let passed = Instant::now() + timeout + Duration::from_millis(10);
-    while Instant::now() < passed {
-        tokio::task::yield_now().await;
-    }
+    // The frozen clock moves to b's deadline, so b's timer is due too, as in
+    // Codex's scenario: the hop must not need it.
+    tokio::time::advance(timeout).await;
 
     server.release("/hold-first");
     let a = a.await;
@@ -147,13 +143,13 @@ async fn an_expired_hop_granted_a_stream_never_sends(version: HttpVersion) {
     assert_eq!(server.most_open(), 1);
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(start_paused = true)]
 async fn an_expired_hop_granted_a_stream_never_sends_over_http2() {
     an_expired_hop_granted_a_stream_never_sends(HttpVersion::Http2).await;
 }
 
 /// ALPN picks `h2`, so the same holds under `auto`.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(start_paused = true)]
 async fn an_expired_hop_granted_a_stream_never_sends_over_auto() {
     an_expired_hop_granted_a_stream_never_sends(HttpVersion::Auto).await;
 }
@@ -187,17 +183,14 @@ async fn a_dropped_waiting_hop_never_reaches_the_server() {
 /// The first hop, which asked first, takes it, and its request reaches the
 /// server while the second still waits, so the second runs out of time at
 /// the connection's gate, behind it, in `connect`, without sending its
-/// request. Its 2 s deadline leaves the connection time to come up first,
-/// and the test fails if it doesn't. Its callers run on one thread, so no
-/// connect runs, and ends, between the two polls: under `http2` the server
-/// accepts one connection, and under `auto` two, one for each hop's
-/// connect.
+/// request. The clock is frozen, and moves to the second hop's 2 s deadline
+/// only once the first hop's request has reached the server. Its callers
+/// run on one thread, so no connect runs, and ends, between the two polls:
+/// under `http2` the server accepts one connection, and under `auto` two,
+/// one for each hop's connect.
 async fn two_hops_at_once_send_one_request(version: HttpVersion) {
-    assert_eq!(
-        tokio::runtime::Handle::current().runtime_flavor(),
-        tokio::runtime::RuntimeFlavor::CurrentThread,
-        "two_hops_at_once_send_one_request needs a one-thread runtime"
-    );
+    // `Frozen` checks that the runtime has one thread.
+    let _frozen = Frozen::new();
     let ca = TestCa::generate();
     let mut server = spawn_h2_streams(Some(1), Some(&ca)).await;
     let addr = server.addr;
@@ -208,11 +201,8 @@ async fn two_hops_at_once_send_one_request(version: HttpVersion) {
         get(format!("https://{addr}/hold-first")),
         TIMEOUT,
     );
-    let mut b = owned(
-        &executor,
-        get(format!("https://{addr}/expired")),
-        Duration::from_secs(2),
-    );
+    let timeout = Duration::from_secs(2);
+    let mut b = owned(&executor, get(format!("https://{addr}/expired")), timeout);
     assert!(poll_once(&mut a).await.is_pending());
     assert!(poll_once(&mut b).await.is_pending());
     let a = tokio::spawn(a);
@@ -221,7 +211,7 @@ async fn two_hops_at_once_send_one_request(version: HttpVersion) {
         b = &mut b => panic!("{version:?}: b ended first: {:?}", failure(&b)),
         path = server.arrival() => assert_eq!(path, "/hold-first", "{version:?}"),
     }
-    let b = b.await;
+    let b = expire(b, timeout).await;
     assert_eq!(failure(&b), (FailureKind::Timeout, FailureStage::Connect));
     assert_eq!(b.connection, None);
     assert!(b.timing.setup.is_none());
@@ -237,19 +227,15 @@ async fn two_hops_at_once_send_one_request(version: HttpVersion) {
 
     // Under `auto`, the connect that lost may still be on its way.
     let connects = if version == HttpVersion::Auto { 2 } else { 1 };
-    tokio::time::timeout(TIMEOUT, async {
-        while server.accepted() < connects {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap_or_else(|_| panic!("{version:?}: every connect reached the server"));
+    while server.accepted() < connects {
+        tokio::task::yield_now().await;
+    }
     assert_eq!(server.accepted(), connects, "{version:?}");
 }
 
 /// Under `http2`, both hops wait on the one connect that makes the
 /// connection.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn two_hops_at_once_on_a_new_connection_send_one_request() {
     two_hops_at_once_send_one_request(HttpVersion::Http2).await;
 }
@@ -257,7 +243,7 @@ async fn two_hops_at_once_on_a_new_connection_send_one_request() {
 /// Under `auto`, each hop starts a connect of its own. The first that ALPN
 /// makes HTTP/2 becomes the origin's connection, and both hops take their
 /// places at its gate in the order they asked.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn two_hops_at_once_on_a_new_auto_connection_send_one_request() {
     two_hops_at_once_send_one_request(HttpVersion::Auto).await;
 }
@@ -369,17 +355,6 @@ async fn a_raised_limit_admits_a_queued_hop() {
     assert_eq!(a.connection, b.connection);
 }
 
-/// Waits until `timeout` has passed since `polled`, the end of a hop's
-/// first poll, and 10 ms more, past the timer's 1 ms tick, so the hop's
-/// deadline, at most `timeout` after that poll, has passed and its timer is
-/// due. It waits for a condition, and times nothing.
-async fn past_deadline(polled: Instant, timeout: Duration) {
-    let passed = polled + timeout + Duration::from_millis(10);
-    while Instant::now() < passed {
-        tokio::task::yield_now().await;
-    }
-}
-
 /// Codex's scenario for a new connection. The server's first `SETTINGS`
 /// allow zero streams, which RFC 9113 §6.5.2 allows. A hop on the new
 /// connection waits at its gate and runs out of time in `connect`, naming no
@@ -387,26 +362,22 @@ async fn past_deadline(polled: Instant, timeout: Duration) {
 /// the stream, as the connection's first request, and its request is the
 /// only one that ever reaches the server.
 ///
-/// The hop is driven by hand, so it can run out of time only once the
+/// The clock is frozen, and moves to the hop's deadline only once the
 /// client has acknowledged the zero limit, and the raise comes after that.
 /// So the server's first `SETTINGS` are always the zero ones, even when the
 /// server is slow to send them.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(start_paused = true)]
 async fn a_hop_that_runs_out_of_time_before_a_zero_limit_rises_never_sends() {
+    let _frozen = Frozen::new();
     let mut server = spawn_raw_h2(RawScript::ZeroThenOne).await;
     let url = format!("http://{}/", server.addr);
     let executor = Arc::new(executor(HttpVersion::Http2));
 
     let timeout = Duration::from_millis(300);
     let mut expired = owned(&executor, get(url.clone()), timeout);
-    assert!(poll_once(&mut expired).await.is_pending());
-    let polled = Instant::now();
-    tokio::time::timeout(TIMEOUT, server.zero_acked())
-        .await
-        .expect("the client acknowledged the server's zero limit");
+    until(&mut expired, server.zero_acked()).await;
     assert_eq!(server.advertised(), [0], "the server's first SETTINGS");
-    past_deadline(polled, timeout).await;
-    let expired = expired.await;
+    let expired = expire(expired, timeout).await;
     assert_eq!(
         failure(&expired),
         (FailureKind::Timeout, FailureStage::Connect)
@@ -434,12 +405,13 @@ async fn a_hop_that_runs_out_of_time_before_a_zero_limit_rises_never_sends() {
 /// its `SETTINGS`. Once they arrive, the first hop takes the stream and
 /// succeeds, as the connection's first request.
 ///
-/// The second hop is driven by hand, so it can run out of time only once
+/// The clock is frozen, and moves to the second hop's deadline only once
 /// the server has read the client's `SETTINGS`: the connection is up, and
 /// the first hop, which runs on a task of its own, could have sent its
 /// request by then had the gate let it.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(start_paused = true)]
 async fn hops_wait_in_connect_for_the_servers_first_settings() {
+    let _frozen = Frozen::new();
     let mut server = spawn_raw_h2(RawScript::LateSettings).await;
     let url = format!("http://{}/", server.addr);
     let executor = Arc::new(executor(HttpVersion::Http2));
@@ -449,13 +421,8 @@ async fn hops_wait_in_connect_for_the_servers_first_settings() {
     let first = tokio::spawn(first);
     let timeout = Duration::from_millis(300);
     let mut second = owned(&executor, get(url), timeout);
-    assert!(poll_once(&mut second).await.is_pending());
-    let polled = Instant::now();
-    tokio::time::timeout(TIMEOUT, server.client_settings())
-        .await
-        .expect("the server read the client's SETTINGS");
-    past_deadline(polled, timeout).await;
-    let second = second.await;
+    until(&mut second, server.client_settings()).await;
+    let second = expire(second, timeout).await;
     assert_eq!(
         failure(&second),
         (FailureKind::Timeout, FailureStage::Connect)
@@ -735,6 +702,15 @@ fn runtime() -> tokio::runtime::Runtime {
         .unwrap()
 }
 
+/// A one-thread runtime of the test's own, whose clock starts paused.
+fn paused_runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .start_paused(true)
+        .build()
+        .unwrap()
+}
+
 /// Codex's case. On a first runtime, a hop waits at the gate of a new
 /// connection whose server allows no stream, until it runs out of time in
 /// `connect`. That runtime then shuts down, which drops the connection's
@@ -743,11 +719,11 @@ fn runtime() -> tokio::runtime::Runtime {
 /// connection's gate: it connects anew, and the server's second connection
 /// allows a stream.
 ///
-/// The first hop is driven by hand, so it can run out of time only once the
-/// client has acknowledged the zero limit. The connection's task sent that
-/// ACK, and the connect stored the connection in the poll that started the
-/// task, so the runtime's shutdown drops the connection's task, not the
-/// connect's.
+/// The first runtime's clock is frozen, and moves to the first hop's
+/// deadline only once the client has acknowledged the zero limit. The
+/// connection's task sent that ACK, and the connect stored the connection in
+/// the poll that started the task, so the runtime's shutdown drops the
+/// connection's task, not the connect's.
 #[test]
 fn an_http2_connection_whose_task_dropped_with_its_runtime_is_retired() {
     // The server runs on a runtime that outlives both.
@@ -756,17 +732,13 @@ fn an_http2_connection_whose_task_dropped_with_its_runtime_is_retired() {
     let url = format!("http://{}/", server.addr);
     let executor = Arc::new(executor(HttpVersion::Http2));
 
-    let first = runtime();
+    let first = paused_runtime();
     let waited = first.block_on(async {
+        let _frozen = Frozen::new();
         let timeout = Duration::from_millis(300);
         let mut hop = owned(&executor, get(url.clone()), timeout);
-        assert!(poll_once(&mut hop).await.is_pending());
-        let polled = Instant::now();
-        tokio::time::timeout(TIMEOUT, server.zero_acked())
-            .await
-            .expect("the client acknowledged the server's zero limit");
-        past_deadline(polled, timeout).await;
-        hop.await
+        until(&mut hop, server.zero_acked()).await;
+        expire(hop, timeout).await
     });
     assert_eq!(
         failure(&waited),
