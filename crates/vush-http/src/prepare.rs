@@ -6,7 +6,9 @@ use http::uri::Authority;
 use http::{HeaderMap, HeaderName, HeaderValue, Method, Uri};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use url::Url;
-use vush_core::plan::{MAX_REQUEST_HEADERS, expects_100_continue, is_host_and_port};
+use vush_core::plan::{
+    MAX_REQUEST_HEADERS, expects_100_continue, has_http_scheme_prefix, is_host_and_port,
+};
 use vush_core::protocol::http::{HttpBody, HttpRequest, RequestUrl};
 use vush_core::protocol::{Failure, FailureKind, FailureStage};
 
@@ -65,6 +67,15 @@ fn parse(text: &str) -> Result<Url, Failure> {
     Url::parse(text).map_err(|_| invalid(text::URL_UNPARSABLE))
 }
 
+/// `text`, when it starts with `http://` or `https://` in any letter case.
+fn http_only(text: &str) -> Result<&str, Failure> {
+    if has_http_scheme_prefix(text) {
+        Ok(text)
+    } else {
+        Err(invalid(text::URL_UNSUPPORTED_SCHEME))
+    }
+}
+
 /// `url` as the `http::Uri` that goes on the wire, or `None` when that type
 /// can't hold it, as when it is longer than its 65,534-byte limit
 /// ([`URL_MAX_BYTES`]). `prepare` and `follow` both check a URL through it.
@@ -98,12 +109,16 @@ pub(crate) fn fits_with_host(url: &Url, uri: &Uri, host: &str) -> bool {
 }
 
 /// The URL that is sent: joined or parsed, checked, without its fragment, and
-/// with the query pairs appended.
+/// with the query pairs appended. The URL, or the base it is joined to, must
+/// start with `http://` or `https://` in any letter case, as the plan asks of
+/// a literal one, before it is parsed: the parser would read a spelling such
+/// as `https:host`, `http:/host` or one with leading spaces as an `http` or
+/// `https` URL.
 pub(crate) fn request_url(request: &HttpRequest) -> Result<Url, Failure> {
     let mut url = match &request.url {
-        RequestUrl::Absolute(text) => parse(text)?,
+        RequestUrl::Absolute(text) => parse(http_only(text)?)?,
         RequestUrl::Joined { base, path } => {
-            let base = parse(base)?;
+            let base = parse(http_only(base)?)?;
             if base.query().is_some() || base.fragment().is_some() {
                 return Err(invalid(text::BASE_URL_QUERY_OR_FRAGMENT));
             }
@@ -119,9 +134,6 @@ pub(crate) fn request_url(request: &HttpRequest) -> Result<Url, Failure> {
             }
         }
     };
-    if !matches!(url.scheme(), "http" | "https") {
-        return Err(invalid(text::URL_UNSUPPORTED_SCHEME));
-    }
     if url.host_str().is_none_or(str::is_empty) {
         return Err(invalid(text::URL_NO_HOST));
     }
@@ -436,6 +448,39 @@ mod tests {
         }
     }
 
+    /// Ruling R114. A URL or a base as a request resolves it must start with
+    /// `http://` or `https://`, in any letter case, as a literal one must in
+    /// the plan, though the URL parser reads these spellings as `https://h/`
+    /// or `http://h/`.
+    #[test]
+    fn a_url_or_base_without_an_http_prefix_is_refused_before_parsing() {
+        let refused = invalid("only http and https URLs are supported");
+        for text in ["https:h", "https:/h", "http:h", " http://h", "\thttps://h"] {
+            assert_eq!(
+                request_url(&absolute(text)).unwrap_err(),
+                refused,
+                "{text:?}"
+            );
+            assert_eq!(
+                request_url(&joined(text, "/p")).unwrap_err(),
+                refused,
+                "{text:?} as a base"
+            );
+        }
+        for (text, want) in [("HTTPS://h", "https://h/"), ("Http://h/", "http://h/")] {
+            assert_eq!(
+                request_url(&absolute(text)).unwrap().as_str(),
+                want,
+                "{text}"
+            );
+            assert_eq!(
+                request_url(&joined(text, "/p")).unwrap().as_str(),
+                format!("{want}p"),
+                "{text} as a base"
+            );
+        }
+    }
+
     #[test]
     fn absolute_urls_are_checked() {
         let cases = [
@@ -444,7 +489,8 @@ mod tests {
                 "https://u:p@h/",
                 Err("the URL holds a user name or password"),
             ),
-            ("not a url", Err("the URL can't be parsed")),
+            ("not a url", Err("only http and https URLs are supported")),
+            ("http://[::1", Err("the URL can't be parsed")),
             ("https://h/x#frag", Ok("https://h/x")),
         ];
         for (url, want) in cases {
