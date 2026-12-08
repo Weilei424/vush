@@ -244,7 +244,7 @@ impl Pool {
                     ..
                 } = &mut *state;
                 let origin = origins.entry(key.clone()).or_default();
-                let now = Instant::now();
+                let now = crate::clock::now();
                 let stale = origin.take_stale_h2(now);
                 let expired = origin.expire(now);
                 let next = if let Some(conn) = &origin.h2 {
@@ -354,7 +354,7 @@ impl Pool {
         let (offers, unused, stale, start) = {
             let mut state = self.lock();
             let origin = state.origins.entry(key.clone()).or_default();
-            let stale = origin.take_stale_h2(Instant::now());
+            let stale = origin.take_stale_h2(crate::clock::now());
             let place = |conn: &Arc<H2Conn>| Lent::H2(conn.clone(), conn.link.gate.take());
             // Places taken under the lock, so no hop that finds the
             // connection gets ahead of these.
@@ -501,7 +501,7 @@ impl Pool {
                     ..
                 } = &mut *state;
                 let origin = origins.entry(key.clone()).or_default();
-                let stale = origin.take_stale_h2(Instant::now());
+                let stale = origin.take_stale_h2(crate::clock::now());
                 let next = match &origin.h2 {
                     Some(conn) => NextH2::Conn(conn.clone()),
                     None => {
@@ -715,7 +715,7 @@ impl State {
             let Some((_, giver)) = origin.waiters.pop_first() else {
                 origin.idle.push(Idle {
                     conn,
-                    since: Instant::now(),
+                    since: crate::clock::now(),
                 });
                 break true;
             };
