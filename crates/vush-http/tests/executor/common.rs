@@ -2,15 +2,16 @@
 //! to build executors, plans and requests.
 //!
 //! Servers stay up until the test's runtime ends. A server that stalls awaits
-//! `std::future::pending()`. A server that delays a reply sleeps, and a test
-//! checks only that the hop took at least that long, so no assertion races a
-//! sleep.
+//! `std::future::pending()`. A server that delays a reply sleeps on tokio's
+//! clock, and signals once each wait has started, so its test freezes the
+//! clock (see [`Frozen`]) and advances it past the wait: no assertion races
+//! a sleep.
 
 use std::collections::{HashMap, VecDeque};
 use std::convert::Infallible;
 use std::error::Error as StdError;
 use std::future::{Future, pending};
-use std::io;
+use std::io::{self, Write as _};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::num::{NonZeroU32, NonZeroU64};
 use std::path::{Path, PathBuf};
@@ -202,8 +203,9 @@ pub fn json_a_1() -> HttpBody {
     )]))
 }
 
-/// The real clock for core's runner: std's `Instant` for the attempt's
-/// deadline, and tokio's sleep for a step's backoff.
+/// tokio's clock for core's runner: its now, as a std `Instant`, for the
+/// attempt's deadline, and its sleep for a step's backoff, so a test that
+/// pauses the clock moves both.
 pub struct RealClock;
 
 impl Timer for RealClock {
@@ -212,7 +214,7 @@ impl Timer for RealClock {
     }
 
     fn now(&self) -> Instant {
-        Instant::now()
+        tokio::time::Instant::now().into_std()
     }
 }
 
@@ -231,6 +233,97 @@ pub async fn send_within(executor: &Executor, request: &HttpRequest, timeout: Du
     let mut session = executor.new_session();
     executor.send(&mut session, request, timeout).await
 }
+
+// ---- A frozen clock ----
+
+/// How long a test may hold the clock frozen, in real time, before its
+/// watchdog aborts the test process.
+const WATCHDOG: Duration = Duration::from_secs(60);
+
+/// Holds a paused clock still for a test on a `current_thread` runtime
+/// started paused (`#[tokio::test(start_paused = true)]`), from
+/// [`Frozen::new`] until it drops.
+///
+/// A paused clock moves on by itself: whenever the runtime has no task
+/// ready, tokio advances it to the next timer, even while loopback I/O is
+/// still on its way, so a deadline could still beat the I/O. A blocking
+/// task stops that (tokio's "Preventing auto-advance"), and a `Frozen` keeps
+/// one running, so the clock moves only with `tokio::time::advance`. The
+/// test advances only once it has seen what must come first.
+///
+/// Timers then fire only on an advance, so a `tokio::time::timeout` guard
+/// can't end a hang. The blocking task is the watchdog instead: if the
+/// `Frozen` is still alive after [`WATCHDOG`] of real time, it names the
+/// test's thread on stderr and aborts the process, so a hang fails the run
+/// rather than stalls it.
+pub struct Frozen {
+    _release: std::sync::mpsc::Sender<()>,
+}
+
+impl Frozen {
+    /// Starts the blocking task. Call it first in the test.
+    pub fn new() -> Self {
+        assert_eq!(
+            tokio::runtime::Handle::current().runtime_flavor(),
+            tokio::runtime::RuntimeFlavor::CurrentThread,
+            "only a current_thread runtime's clock can be frozen"
+        );
+        let test = std::thread::current()
+            .name()
+            .unwrap_or("an unnamed thread")
+            .to_owned();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        tokio::task::spawn_blocking(move || {
+            // The sender drops with the `Frozen`, which ends the wait.
+            if released.recv_timeout(WATCHDOG) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+                // Straight to stderr: the test harness keeps what `eprintln!`
+                // prints, and the abort would lose it.
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "{test}: the clock was still frozen after {WATCHDOG:?} of real time, \
+                     so the test hangs; aborting"
+                );
+                std::process::abort();
+            }
+        });
+        Self { _release: release }
+    }
+}
+
+/// Polls `future` until `ready` ends, and gives what `ready` gave. It panics
+/// if `future` ends first: what the test waits for must come while `future`
+/// still runs.
+pub async fn until<F: Future + Unpin, R>(future: &mut F, ready: impl Future<Output = R>) -> R {
+    tokio::select! {
+        biased;
+        _ = future => panic!("it ended before what the test waited for"),
+        got = ready => got,
+    }
+}
+
+/// Advances a frozen clock by `by`, the time left on `future`'s deadline or
+/// limit, and gives what `future` ends with. It advances 1 ms less first,
+/// and checks that `future` still waits then: after [`TURNS`] turns of the
+/// runtime, so that what the advance set off on other tasks, such as a
+/// connect's limit, has reached `future`.
+pub async fn expire<F: Future + Unpin>(mut future: F, by: Duration) -> F::Output {
+    let tick = Duration::from_millis(1);
+    tokio::time::advance(by - tick).await;
+    for _ in 0..TURNS {
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        poll_once(&mut future).await.is_pending(),
+        "it ended 1 ms before {by:?}"
+    );
+    tokio::time::advance(tick).await;
+    future.await
+}
+
+/// How many times [`expire`] yields before it checks that its future still
+/// waits. Each yield lets every task that is ready run once, and a cause
+/// takes a task or two to reach the hop, so 10 leaves room.
+const TURNS: usize = 10;
 
 pub fn response(hop: &HttpHop) -> &HttpResponse {
     match &hop.outcome {
@@ -852,8 +945,9 @@ impl CountingListener {
     }
 
     /// Waits for the next connection and hands it over, so the test knows it
-    /// arrived and can hold it open. Panics after [`TIMEOUT`], so a
-    /// connection that never comes fails the test instead of hanging it.
+    /// arrived and can hold it open. On a running clock it panics after
+    /// [`TIMEOUT`], so a connection that never comes fails the test instead
+    /// of hanging it. On a frozen one, the watchdog does (see [`Frozen`]).
     pub async fn arrival(&self) -> TcpStream {
         tokio::time::timeout(TIMEOUT, self.listener.accept())
             .await
@@ -966,18 +1060,45 @@ fn answer(stream: TcpStream, response: &'static [u8]) -> BoxFuture {
     })
 }
 
+/// A server that reads each request head and then stays silent. See
+/// [`spawn_silent_after_head`].
+pub struct SilentAfterHead {
+    pub addr: SocketAddr,
+    heads: mpsc::UnboundedReceiver<()>,
+}
+
+impl SilentAfterHead {
+    /// Waits until the server has read the next request head whole.
+    pub async fn head_read(&mut self) {
+        self.heads.recv().await.expect("the server ended");
+    }
+}
+
+/// Serves each connection it accepts: it reads the request head, tells the
+/// test if it read the head whole, and then stays silent.
+pub async fn spawn_silent_after_head() -> SilentAfterHead {
+    let listener = bind().await;
+    let addr = listener.local_addr().unwrap();
+    let (heads_tx, heads) = mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let heads = heads_tx.clone();
+            tokio::spawn(async move {
+                let (head, _) = read_head_and_start(&stream).await;
+                if head.ends_with(b"\r\n\r\n") {
+                    let _ = heads.send(());
+                }
+                pending::<()>().await;
+            });
+        }
+    });
+    SilentAfterHead { addr, heads }
+}
+
 /// Accepts, then never reads or writes.
 pub fn hold(stream: TcpStream) -> BoxFuture {
     Box::pin(async move {
         let _held = stream;
-        pending::<()>().await;
-    })
-}
-
-/// Reads the request head, then stays silent.
-pub fn silent_after_head(stream: TcpStream) -> BoxFuture {
-    Box::pin(async move {
-        read_head(&stream).await;
         pending::<()>().await;
     })
 }
@@ -1046,41 +1167,105 @@ async fn switch_or_ok(stream: TcpStream, switch: &'static [u8]) {
     }
 }
 
-/// How long [`slow_reply`] waits before its head.
+/// How long [`spawn_slow_reply`]'s server waits before its head.
 pub const HEAD_DELAY: Duration = Duration::from_millis(150);
-/// How long [`slow_reply`] waits between the two halves of its body.
+/// How long [`spawn_slow_reply`]'s server waits between the two halves of
+/// its body.
 pub const BODY_DELAY: Duration = Duration::from_millis(150);
 
-/// Reads the request head, waits [`HEAD_DELAY`], sends a head promising 10
-/// bytes and `hello`, waits [`BODY_DELAY`], sends `world`, and holds the
-/// connection.
-pub fn slow_reply(stream: TcpStream) -> BoxFuture {
-    Box::pin(async move {
+/// A server that answers in parts, with a wait before each. See
+/// [`spawn_slow_reply`].
+pub struct SlowReply {
+    pub addr: SocketAddr,
+    waiting: mpsc::UnboundedReceiver<()>,
+}
+
+impl SlowReply {
+    /// Waits until the server has started its next wait: [`HEAD_DELAY`] once
+    /// it has read the request head, then [`BODY_DELAY`] once it has sent
+    /// the head and `hello`.
+    pub async fn waiting(&mut self) {
+        self.waiting.recv().await.expect("the server ended");
+    }
+}
+
+/// Serves one connection. It reads the request head, waits [`HEAD_DELAY`],
+/// sends a head promising 10 bytes and `hello`, waits [`BODY_DELAY`], sends
+/// `world`, and holds the connection. Each wait is on tokio's clock, and
+/// starts before the server signals it, so on a frozen clock an advance made
+/// once the signal came ends it.
+pub async fn spawn_slow_reply() -> SlowReply {
+    let listener = bind().await;
+    let addr = listener.local_addr().unwrap();
+    let (waiting_tx, waiting) = mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        let Ok((stream, _)) = listener.accept().await else {
+            return;
+        };
         read_head(&stream).await;
-        tokio::time::sleep(HEAD_DELAY).await;
+        let head_delay = tokio::time::sleep(HEAD_DELAY);
+        let _ = waiting_tx.send(());
+        head_delay.await;
         write_all(
             &stream,
             b"HTTP/1.1 200 OK\r\ncontent-length: 10\r\n\r\nhello",
         )
         .await;
-        tokio::time::sleep(BODY_DELAY).await;
+        let body_delay = tokio::time::sleep(BODY_DELAY);
+        let _ = waiting_tx.send(());
+        body_delay.await;
         write_all(&stream, b"world").await;
         pending::<()>().await;
-    })
+    });
+    SlowReply { addr, waiting }
 }
 
-/// Promises 2 MiB, sends 1 MiB, then holds the connection.
-pub fn two_mib_promised_then_stall(stream: TcpStream) -> BoxFuture {
-    Box::pin(async move {
-        read_head(&stream).await;
-        write_all(
-            &stream,
-            b"HTTP/1.1 200 OK\r\ncontent-length: 2097152\r\n\r\n",
-        )
-        .await;
-        write_all(&stream, &vec![b'x'; MIB as usize]).await;
-        pending::<()>().await;
-    })
+/// How many body bytes a [`BodyStall`] server sends before it stalls: 32
+/// MiB, of 64 MiB promised.
+pub const STALL_SENT: u64 = 32 << 20;
+
+/// A server whose answers stall halfway through their bodies. See
+/// [`spawn_body_stall`].
+pub struct BodyStall {
+    pub addr: SocketAddr,
+    sent: mpsc::UnboundedReceiver<()>,
+}
+
+impl BodyStall {
+    /// Waits until the server has sent its next answer's [`STALL_SENT`]
+    /// bytes. The client has read part of that body by then, and so its
+    /// head.
+    pub async fn sent(&mut self) {
+        self.sent.recv().await.expect("the server ended");
+    }
+}
+
+/// Serves each connection it accepts: it reads the request head, sends a
+/// head promising 64 MiB and then [`STALL_SENT`] bytes of the body, tells
+/// the test, and holds the connection. Loopback socket buffers hold far less
+/// than 32 MiB, so the server can only have sent it all once the client has
+/// read part of the body.
+pub async fn spawn_body_stall() -> BodyStall {
+    let listener = bind().await;
+    let addr = listener.local_addr().unwrap();
+    let (sent_tx, sent) = mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let sent = sent_tx.clone();
+            tokio::spawn(async move {
+                read_head(&stream).await;
+                write_all(
+                    &stream,
+                    b"HTTP/1.1 200 OK\r\ncontent-length: 67108864\r\n\r\n",
+                )
+                .await;
+                write_all(&stream, &vec![b'x'; STALL_SENT as usize]).await;
+                let _ = sent.send(());
+                pending::<()>().await;
+            });
+        }
+    });
+    BodyStall { addr, sent }
 }
 
 /// An `HTTP/1.0` answer with no length and 262144 bytes (256 KiB) in 64
@@ -2529,10 +2714,13 @@ pub struct Mover {
     accepted: Arc<AtomicUsize>,
     held: mpsc::UnboundedReceiver<()>,
     reconnected: mpsc::UnboundedReceiver<()>,
+    held_closed: mpsc::UnboundedReceiver<()>,
     close: watch::Sender<bool>,
     end: Option<oneshot::Sender<End>>,
-    // Kept alive, so the plaintext mover's `reconnected()` waits.
+    // Kept alive, so the plaintext mover's `reconnected()` and
+    // `held_closed()` wait.
     _reconnected: mpsc::UnboundedSender<()>,
+    _held_closed: mpsc::UnboundedSender<()>,
 }
 
 impl Mover {
@@ -2561,10 +2749,18 @@ impl Mover {
         end.send(End::GoAway).expect("the server ended");
     }
 
-    /// Closes every connection the server holds without a handshake, now and
-    /// later.
+    /// Ends the server's side of every connection it holds without a
+    /// handshake, now and later: it shuts down its writes, so the client's
+    /// handshake reads the end of the stream.
     pub fn close_held(&self) {
         self.close.send_replace(true);
+    }
+
+    /// Waits until the client has closed its side of the next connection
+    /// whose server side [`Mover::close_held`] ended. Only the TLS mover holds
+    /// any.
+    pub async fn held_closed(&mut self) {
+        self.held_closed.recv().await.expect("the server ended");
     }
 
     /// The TCP connections the server has accepted so far.
@@ -2584,6 +2780,7 @@ pub async fn spawn_h2_mover() -> Mover {
     let accepted = Arc::new(AtomicUsize::new(0));
     let (held_tx, held) = mpsc::unbounded_channel();
     let (reconnected_tx, reconnected) = mpsc::unbounded_channel();
+    let (held_closed_tx, held_closed) = mpsc::unbounded_channel();
     let (close, _) = watch::channel(false);
     let (end_tx, end_rx) = oneshot::channel::<End>();
     let count = accepted.clone();
@@ -2605,17 +2802,20 @@ pub async fn spawn_h2_mover() -> Mover {
         accepted,
         held,
         reconnected,
+        held_closed,
         close,
         end: Some(end_tx),
         _reconnected: reconnected_tx,
+        _held_closed: held_closed_tx,
     }
 }
 
 /// Like [`spawn_h2_mover`], over TLS offering only `h2`. Only its first
 /// connection gets a handshake. Later ones are counted and held open without
 /// one, never answered, so a hop sent on one stays connecting. Each signals
-/// `reconnected` when it starts being held, and closes once `close_held` is
-/// called.
+/// `reconnected` when it starts being held. Once `close_held` is called, it
+/// shuts down its writes, reads until the client closes its side, and then
+/// signals `held_closed`.
 pub async fn spawn_h2_mover_tls(ca: &TestCa) -> Mover {
     let acceptor = tls_acceptor(ca.leaf_for_ip(LOCALHOST), &[b"h2"]);
     let listener = bind().await;
@@ -2623,21 +2823,29 @@ pub async fn spawn_h2_mover_tls(ca: &TestCa) -> Mover {
     let accepted = Arc::new(AtomicUsize::new(0));
     let (held_tx, held) = mpsc::unbounded_channel();
     let (reconnected_tx, reconnected) = mpsc::unbounded_channel();
+    let (held_closed_tx, held_closed) = mpsc::unbounded_channel();
     let (close, close_rx) = watch::channel(false);
     let (end_tx, end_rx) = oneshot::channel::<End>();
     let count = accepted.clone();
     let signal = reconnected_tx.clone();
+    let closed = held_closed_tx.clone();
     tokio::spawn(async move {
         let numbered = Arc::new(AtomicUsize::new(0));
         let mut end_rx = Some(end_rx);
-        while let Ok((tcp, _)) = listener.accept().await {
+        while let Ok((mut tcp, _)) = listener.accept().await {
             if count.fetch_add(1, Ordering::SeqCst) > 0 {
                 let signal = signal.clone();
+                let closed = closed.clone();
                 let mut close = close_rx.clone();
                 tokio::spawn(async move {
-                    let _held = tcp;
                     let _ = signal.send(());
-                    let _ = close.wait_for(|closed| *closed).await;
+                    if close.wait_for(|closed| *closed).await.is_err() {
+                        return;
+                    }
+                    let _ = tcp.shutdown().await;
+                    let mut buf = [0; 4096];
+                    while matches!(tcp.read(&mut buf).await, Ok(read) if read > 0) {}
+                    let _ = closed.send(());
                 });
                 continue;
             }
@@ -2657,9 +2865,11 @@ pub async fn spawn_h2_mover_tls(ca: &TestCa) -> Mover {
         accepted,
         held,
         reconnected,
+        held_closed,
         close,
         end: Some(end_tx),
         _reconnected: reconnected_tx,
+        _held_closed: held_closed_tx,
     }
 }
 
@@ -2787,8 +2997,9 @@ pub struct StreamServer {
 
 impl StreamServer {
     /// Waits for the next request to reach the handler, and gives its path.
-    /// Panics after [`TIMEOUT`], so a request that never comes fails the
-    /// test instead of hanging it.
+    /// On a running clock it panics after [`TIMEOUT`], so a request that
+    /// never comes fails the test instead of hanging it. On a frozen one, the
+    /// watchdog does (see [`Frozen`]).
     pub async fn arrival(&mut self) -> String {
         tokio::time::timeout(TIMEOUT, self.arrivals.recv())
             .await
@@ -3557,9 +3768,12 @@ pub struct UploadStaller {
 }
 
 impl UploadStaller {
-    /// What the server had read when it stopped reading, if it has stopped.
-    pub fn stopped(&mut self) -> Option<UploadRead> {
-        self.stopped.try_recv().ok()
+    /// Waits until the server has stopped reading, and gives what it had
+    /// read by then.
+    pub async fn stopped(&mut self) -> UploadRead {
+        (&mut self.stopped)
+            .await
+            .expect("the server stopped reading")
     }
 
     /// Lets the server read again, to the end of the stream or of the
