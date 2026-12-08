@@ -3,6 +3,7 @@
 
 use std::net::SocketAddr;
 use std::path::Path;
+use std::pin::pin;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -12,8 +13,8 @@ use vush_core::protocol::{Failure, FailureKind, FailureStage, JsonValue};
 use vush_http::{Executor, Session};
 
 use crate::common::{
-    CountingListener, Echo, H2Answer, HEAD_BUFFER_BYTES, LOCALHOST, MIB, NO_DIR, TIMEOUT, TestCa,
-    close_after_head, echo, executor, failure, garbage_status, get,
+    CountingListener, Echo, Frozen, H2Answer, HEAD_BUFFER_BYTES, LOCALHOST, MIB, NO_DIR, TIMEOUT,
+    TestCa, close_after_head, echo, executor, expire, failure, garbage_status, get,
     h2_200_then_trailers_with_a_pseudo_header, h2_200_with_a_path_and_a_cookie,
     h2_204_of_length_0_with_data, h2_204_then_trailers, h2_204_with_data,
     h2_204_with_two_data_frames, h2_304_of_length_80_then_data,
@@ -21,12 +22,12 @@ use crate::common::{
     h2_head_over_16_kib_with_a_protocol_in_one_frame, h2_head_with_a_path_then_16_kib,
     h2_head_with_a_protocol_then_16_kib, h2_head_with_te_gzip,
     h2_head_with_te_gzip_split_inside_the_next_field, h2_no_error_reset_after_one_frame,
-    h2_reset_after_one_frame, head_of_1_mb, head_of_len, head_of_the_buffer, header_values, hold,
+    h2_reset_after_one_frame, head_of_1_mb, head_of_len, head_of_the_buffer, header_values,
     http10_to_close, hundred_and_one_headers, hundred_headers, limited, malformed_chunk, method,
-    pairs, poll_once, refused_port, response, send, send_within, silent_after_head, spawn_auto,
+    pairs, poll_once, refused_port, response, send, send_within, spawn_auto, spawn_body_stall,
     spawn_h2_204_then_trailers, spawn_h2_204_with_open_data, spawn_h2_answers,
-    spawn_h2_head_with_te, spawn_raw, spawn_tls, stalled_body, trusting,
-    two_mib_promised_then_stall,
+    spawn_h2_head_with_te, spawn_raw, spawn_silent_after_head, spawn_tls, stalled_body, trusting,
+    until,
 };
 
 #[tokio::test(flavor = "multi_thread")]
@@ -43,24 +44,29 @@ async fn a_refused_port_is_connect() {
     assert_eq!(hop.timing.to_headers, None);
 }
 
-#[tokio::test(flavor = "multi_thread")]
+/// The clock is frozen, and moves to the hop's deadline once its connection
+/// has reached the server, which never answers the handshake.
+#[tokio::test(start_paused = true)]
 async fn a_handshake_that_never_finishes_times_out_in_connect() {
-    let addr = spawn_raw(hold).await;
+    let _frozen = Frozen::new();
+    let listener = CountingListener::bind().await;
     let executor = trusting(&TestCa::generate(), HttpVersion::Auto);
-    let hop = send_within(
-        &executor,
-        &get(format!("https://{addr}/")),
-        Duration::from_millis(500),
-    )
-    .await;
+    let request = get(format!("https://{}/", listener.addr));
+    let timeout = Duration::from_millis(500);
+    let mut hop = pin!(send_within(&executor, &request, timeout));
+    let _held = until(&mut hop, listener.arrival()).await;
+    let hop = expire(hop, timeout).await;
     assert_eq!(failure(&hop), (FailureKind::Timeout, FailureStage::Connect));
     assert_eq!(hop.connection, None);
 }
 
 /// The lone executor's connect limit is `settings.timeout`, which is shorter
-/// than the hop's time here, so the connect's own limit ends the hop.
-#[tokio::test(flavor = "multi_thread")]
+/// than the hop's time here, so the connect's own limit ends the hop. The
+/// clock is frozen, and moves to the limit once the connection has reached
+/// the server.
+#[tokio::test(start_paused = true)]
 async fn a_lone_executor_bounds_connects_by_its_timeout() {
+    let _frozen = Frozen::new();
     let listener = CountingListener::bind().await;
     let settings = HttpSettings {
         timeout: Duration::from_millis(200),
@@ -74,12 +80,10 @@ async fn a_lone_executor_bounds_connects_by_its_timeout() {
     )
     .unwrap();
     // The kernel completes the TCP connect and nobody answers the handshake.
-    let hop = send_within(
-        &executor,
-        &get(format!("https://{}/", listener.addr)),
-        Duration::from_secs(5),
-    )
-    .await;
+    let request = get(format!("https://{}/", listener.addr));
+    let mut hop = pin!(send_within(&executor, &request, Duration::from_secs(5)));
+    let _held = until(&mut hop, listener.arrival()).await;
+    let hop = expire(hop, settings.timeout).await;
     assert_eq!(failure(&hop), (FailureKind::Timeout, FailureStage::Connect));
     assert!(
         hop.timing.total < Duration::from_secs(5),
@@ -92,9 +96,11 @@ async fn a_lone_executor_bounds_connects_by_its_timeout() {
 /// second hop starts once the first hop's connect has reached the server, so
 /// it never runs the connector: it waits for that connect, which never
 /// finishes. It runs out of time long before the first hop does, while it is
-/// still waiting for a connection.
-#[tokio::test(flavor = "multi_thread")]
+/// still waiting for a connection. The clock is frozen, and moves to the
+/// second hop's deadline once it waits.
+#[tokio::test(start_paused = true)]
 async fn a_hop_waiting_for_a_shared_http2_connect_times_out_in_connect() {
+    let _frozen = Frozen::new();
     let listener = CountingListener::bind().await;
     let url = format!("https://{}/", listener.addr);
     let executor = Arc::new(trusting(&TestCa::generate(), HttpVersion::Http2));
@@ -106,7 +112,11 @@ async fn a_hop_waiting_for_a_shared_http2_connect_times_out_in_connect() {
     // The first hop opens the shared connect before it reaches the server.
     // Holding its connection keeps the handshake waiting.
     let _held = listener.arrival().await;
-    let hop = send_within(&executor, &get(url), Duration::from_millis(300)).await;
+    let timeout = Duration::from_millis(300);
+    let request = get(url);
+    let mut hop = pin!(send_within(&executor, &request, timeout));
+    assert!(poll_once(&mut hop).await.is_pending());
+    let hop = expire(hop, timeout).await;
     assert_eq!(failure(&hop), (FailureKind::Timeout, FailureStage::Connect));
     assert_eq!(hop.connection, None);
     first.abort();
@@ -175,30 +185,36 @@ async fn a_dropped_hops_shared_connect_still_serves_its_waiter() {
     assert!(hop.timing.setup.is_some());
 }
 
-#[tokio::test(flavor = "multi_thread")]
+/// The clock is frozen, and moves to the hop's deadline once the server has
+/// read its request.
+#[tokio::test(start_paused = true)]
 async fn a_missing_head_times_out_in_headers() {
-    let addr = spawn_raw(silent_after_head).await;
-    let hop = send_within(
-        &executor(HttpVersion::Auto),
-        &get(format!("http://{addr}/")),
-        Duration::from_secs(1),
-    )
-    .await;
+    let _frozen = Frozen::new();
+    let mut server = spawn_silent_after_head().await;
+    let executor = executor(HttpVersion::Auto);
+    let request = get(format!("http://{}/", server.addr));
+    let timeout = Duration::from_secs(1);
+    let mut hop = pin!(send_within(&executor, &request, timeout));
+    until(&mut hop, server.head_read()).await;
+    let hop = expire(hop, timeout).await;
     assert_eq!(failure(&hop), (FailureKind::Timeout, FailureStage::Headers));
     assert!(hop.connection.is_some());
     assert!(hop.timing.setup.is_some());
     assert_eq!(hop.timing.to_headers, None);
 }
 
-#[tokio::test(flavor = "multi_thread")]
+/// The clock is frozen, and moves to the hop's deadline once the server has
+/// sent all it sends, which it can only once the hop is reading the body.
+#[tokio::test(start_paused = true)]
 async fn a_stall_past_the_limit_times_out_in_body() {
-    let addr = spawn_raw(two_mib_promised_then_stall).await;
-    let hop = send_within(
-        &limited(HttpVersion::Auto, 1024),
-        &get(format!("http://{addr}/")),
-        Duration::from_millis(500),
-    )
-    .await;
+    let _frozen = Frozen::new();
+    let mut server = spawn_body_stall().await;
+    let executor = limited(HttpVersion::Auto, 1024);
+    let request = get(format!("http://{}/", server.addr));
+    let timeout = Duration::from_millis(500);
+    let mut hop = pin!(send_within(&executor, &request, timeout));
+    until(&mut hop, server.sent()).await;
+    let hop = expire(hop, timeout).await;
     assert_eq!(failure(&hop), (FailureKind::Timeout, FailureStage::Body));
     // More than the kept bytes: the body counts what was read, not what
     // was kept.
@@ -220,6 +236,10 @@ async fn an_http10_body_past_the_limit_reads_to_close() {
     assert_eq!(hop.sizes.received, 64 * 4096);
 }
 
+/// It runs on the real clock: the server can't see the client read the head,
+/// so there is nothing to wait for before a frozen clock could move. A thread
+/// stalled longer than the deadline before the hop reaches `body` would fail
+/// it in `headers`.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_stalled_body_times_out_in_body() {
     let addr = spawn_raw(stalled_body).await;
