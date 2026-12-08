@@ -4,6 +4,7 @@
 //! version and trust.
 
 use std::path::Path;
+use std::pin::pin;
 use std::time::Duration;
 
 use rustls::RootCertStore;
@@ -15,8 +16,8 @@ use vush_core::protocol::{FailureKind, FailureStage};
 use vush_http::{BuildError, CaFileProblem, Executor, Executors, Scope, Session};
 
 use crate::common::{
-    CountingListener, LOCALHOST, MIB, NO_DIR, TIMEOUT, TempDir, TestCa, echo, failure, get, plan,
-    response, send, send_within, spawn_gated_h1, spawn_h1, spawn_tls,
+    CountingListener, Frozen, LOCALHOST, MIB, NO_DIR, TIMEOUT, TempDir, TestCa, echo, expire,
+    failure, get, plan, response, send, send_within, spawn_gated_h1, spawn_h1, spawn_tls, until,
 };
 
 const FOREIGN: &str = "the session belongs to another executor";
@@ -365,25 +366,30 @@ fn every_spelling_of_a_ca_file_is_read() {
 
 /// A pool's connect limit is the longest attempt timeout it serves, here
 /// 200 ms, which is shorter than the hop's time, so the connect's own limit
-/// ends the hop.
-#[tokio::test(flavor = "multi_thread")]
+/// ends the hop. The clock is frozen, and moves to the limit once the
+/// connection has reached the server.
+#[tokio::test(start_paused = true)]
 async fn background_connects_stop_at_the_pool_limit() {
+    let _frozen = Frozen::new();
     let listener = CountingListener::bind().await;
     let quick = HttpSettings {
         timeout: Duration::from_millis(200),
         ..HttpSettings::default()
     };
+    let limit = quick.timeout;
     let executors = built(
         &plan(quick.clone(), vec![quick.clone(), quick]),
         RootCertStore::empty(),
     );
     // The kernel completes the TCP connect and nobody answers the handshake.
-    let hop = send_within(
+    let request = get(format!("https://{}/", listener.addr));
+    let mut hop = pin!(send_within(
         executors.scenario(0).unwrap(),
-        &get(format!("https://{}/", listener.addr)),
+        &request,
         Duration::from_secs(5),
-    )
-    .await;
+    ));
+    let _held = until(&mut hop, listener.arrival()).await;
+    let hop = expire(hop, limit).await;
     assert_eq!(failure(&hop), (FailureKind::Timeout, FailureStage::Connect));
     assert!(
         hop.timing.total < Duration::from_secs(5),
@@ -393,9 +399,12 @@ async fn background_connects_stop_at_the_pool_limit() {
 }
 
 /// Scopes that share a pool share one connect limit, the longest of theirs:
-/// here 2 s, not the 200 ms of the file level and scenario 0.
-#[tokio::test(flavor = "multi_thread")]
+/// here 2 s, not the 200 ms of the file level and scenario 0. The clock is
+/// frozen, and moves to the limit once the connection has reached the
+/// server.
+#[tokio::test(start_paused = true)]
 async fn a_shared_pool_takes_the_longest_limit() {
+    let _frozen = Frozen::new();
     let listener = CountingListener::bind().await;
     let quick = HttpSettings {
         timeout: Duration::from_millis(200),
@@ -405,17 +414,20 @@ async fn a_shared_pool_takes_the_longest_limit() {
         timeout: Duration::from_secs(2),
         ..HttpSettings::default()
     };
+    let limit = slow.timeout;
     let executors = built(
         &plan(quick.clone(), vec![quick, slow]),
         RootCertStore::empty(),
     );
     // The kernel completes the TCP connect and nobody answers the handshake.
-    let hop = send_within(
+    let request = get(format!("https://{}/", listener.addr));
+    let mut hop = pin!(send_within(
         executors.scenario(0).unwrap(),
-        &get(format!("https://{}/", listener.addr)),
+        &request,
         Duration::from_secs(5),
-    )
-    .await;
+    ));
+    let _held = until(&mut hop, listener.arrival()).await;
+    let hop = expire(hop, limit).await;
     assert_eq!(failure(&hop), (FailureKind::Timeout, FailureStage::Connect));
     assert!(
         hop.timing.total >= Duration::from_secs(1),
