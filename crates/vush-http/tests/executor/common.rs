@@ -1838,45 +1838,58 @@ pub fn h2_head_with_te_gzip_split_inside_the_next_field(stream: TcpStream) -> Bo
     Box::pin(answer_h2(stream, FRAMES))
 }
 
-/// Answers over HTTP/2 (prior knowledge) `200` with no body, in a head that
-/// h2 0.4.20 counts as 16,384 bytes when it leaves `:protocol` out: see
-/// [`h2_head_split_after_a_pseudo_header`].
+/// Answers over HTTP/2 (prior knowledge) `200` with no body, in a head
+/// split after `:protocol` that h2 0.4.20 counts as 16,384 bytes when it
+/// leaves `:protocol` out: see [`h2_head_with_a_pseudo_header`], with
+/// `x-big` of 16,305 bytes.
 pub fn h2_head_with_a_protocol_then_16_kib(stream: TcpStream) -> BoxFuture {
-    Box::pin(answer_h2(
-        stream,
-        h2_head_split_after_a_pseudo_header(":protocol"),
-    ))
+    let frames = h2_head_with_a_pseudo_header(":protocol", 16_305, true);
+    Box::pin(answer_h2(stream, frames))
 }
 
 /// [`h2_head_with_a_protocol_then_16_kib`]'s head with `:path` in place of
 /// `:protocol`.
 pub fn h2_head_with_a_path_then_16_kib(stream: TcpStream) -> BoxFuture {
-    Box::pin(answer_h2(
-        stream,
-        h2_head_split_after_a_pseudo_header(":path"),
-    ))
+    let frames = h2_head_with_a_pseudo_header(":path", 16_305, true);
+    Box::pin(answer_h2(stream, frames))
+}
+
+/// Answers over HTTP/2 (prior knowledge) `200` with no body, in one
+/// `HEADERS` frame that holds `:protocol`: see
+/// [`h2_head_with_a_pseudo_header`], with `x-big` of 8,114 bytes, so the
+/// head counts 16,385 bytes with `:protocol` and 8,193 without.
+pub fn h2_head_over_16_kib_with_a_protocol_in_one_frame(stream: TcpStream) -> BoxFuture {
+    let frames = h2_head_with_a_pseudo_header(":protocol", 8_114, false);
+    Box::pin(answer_h2(stream, frames))
 }
 
 /// The `SETTINGS` acknowledgement, then a `200` head on stream 1 that ends
-/// the stream, in two frames. The `HEADERS` frame holds `:status: 200`
-/// (HPACK index 8), counted as 42 bytes (RFC 9113 §6.5.2), and `pseudo`,
-/// whose value of `a`s makes it count 8,192. The `CONTINUATION` holds
-/// `x-big`, whose value of 16,305 `a`s makes it count 16,342, so `:status`
-/// and `x-big` count 16,384 together. Both fields after `:status` are
-/// literals without indexing with a new name.
-fn h2_head_split_after_a_pseudo_header(pseudo: &str) -> Vec<u8> {
+/// the stream: `:status: 200` (HPACK index 8), counted as 42 bytes (RFC 9113
+/// §6.5.2), `pseudo`, whose value of `a`s makes it count 8,192, then
+/// `x-big`, whose value of `x_big` `a`s makes it count 37 + `x_big`. Both
+/// fields after `:status` are literals without indexing with a new name.
+/// When `split`, a `HEADERS` frame holds `:status` and `pseudo`, and a
+/// `CONTINUATION` holds `x-big`. Otherwise one `HEADERS` frame holds all
+/// three.
+fn h2_head_with_a_pseudo_header(pseudo: &str, x_big: usize, split: bool) -> Vec<u8> {
     let mut first = vec![0x88, 0x00];
     hpack_string(&mut first, pseudo.as_bytes());
     hpack_string(&mut first, &b"a".repeat(8_192 - 32 - pseudo.len()));
     let mut rest = vec![0x00];
     hpack_string(&mut rest, b"x-big");
-    hpack_string(&mut rest, &b"a".repeat(16_305));
+    hpack_string(&mut rest, &b"a".repeat(x_big));
+    // On stream 1: HEADERS with END_STREAM, then CONTINUATION with
+    // END_HEADERS, or one HEADERS with both
+    let parts = if split {
+        vec![(0x1, 0x1, first), (0x9, 0x4, rest)]
+    } else {
+        first.extend_from_slice(&rest);
+        vec![(0x1, 0x5, first)]
+    };
 
     // SETTINGS with ACK, for the client's
     let mut frames = vec![0, 0, 0, 0x4, 0x1, 0, 0, 0, 0];
-    // HEADERS on stream 1 with END_STREAM, then CONTINUATION on stream 1
-    // with END_HEADERS
-    for (kind, flags, payload) in [(0x1, 0x1, first), (0x9, 0x4, rest)] {
+    for (kind, flags, payload) in parts {
         let length = u32::try_from(payload.len()).unwrap().to_be_bytes();
         frames.extend_from_slice(&length[1..]);
         frames.extend_from_slice(&[kind, flags, 0, 0, 0, 1]);
