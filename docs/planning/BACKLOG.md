@@ -484,7 +484,12 @@
     - Only a manual check showed `O_NOCTTY` at work, so removing it left every test green. A Linux test now runs the loader in a child process that leads a session with no controlling terminal: Python opens a fresh terminal, util-linux `setsid` reruns the test binary as the leader, and the leader loads the terminal as its CA file and checks that `/dev/tty` still doesn't open, then that the same open without `O_NOCTTY` does take the terminal, so a setup in which it can't be taken fails too. The leader writes a file once its checks pass, so a rerun that matched no test fails. The test needs `python3` and `setsid`, which the Ubuntu runners and the `rust` Docker image have.
   - [x] Fixes from Codex's thirty-third review of Phase 2 (2026-12-07, on `8eb1c56`):
     - The README listed only rustup as a prerequisite, but the controlling-terminal test needs `python3` and util-linux's `setsid` on Linux, and fails without either. The README now lists both, and `mkfifo`, which the named-pipe test runs on Linux and macOS.
-  - [ ] Deferred, needing an h2 change or upgrade (a dependency change that needs approval):
+  - [~] The user's decisions on the open items (2026-12-08, on `3c3ebd1`):
+    - The six h2 limits below are accepted as known limits.
+    - `tls.ca_file` takes `O_NONBLOCK` and `O_NOCTTY` from the `libc` crate (0.2, already in the lock through tokio) instead of constants for Linux on x86_64 and arm64 and for macOS. Both flags are now set under `cfg(unix)`, so on Linux and macOS whatever the architecture; the named-pipe test runs under the same cfg and the controlling-terminal test on every Linux.
+    - A hop that stops waiting for a connection is found by its wait ID: each origin keys its HTTP/1.1 waiters and its `http2` connect's waiters by ID in an ordered map, and IDs grow in the order hops ask, so the longest-waiting still comes first. Taking n waiters out of one origin went from O(n²) to O(n log n): in a local release build, 16,000 went from 24 ms to 0.6 ms newest first, and 64,000 from 393 ms to 2.8 ms. A test shows a waiter that stops waiting is let go and a returned connection goes to the longest-waiting hop left; before, no test failed when it went to the newest.
+    - Still to come: tokio's `test-util` joins vush-http's dev-dependencies, so timing tests can run on a paused clock.
+  - [x] Accepted as known limits of h2 0.4.20 (the user's decision, 2026-12-08); each would need an h2 change or upgrade:
     - Accept an HTTP/2 `204` or `304` to a request other than `HEAD` that declares a `content-length` above 0 and ends with an empty `DATA` frame. h2 0.4.20 refuses it.
     - Cap a stream's queued interim responses as they arrive. What one read queues before Vush sees the 17th is still cleared at once.
     - Refuse an HTTP/2 trailer section over 16 KiB. h2 0.4.20 keeps the fields that fit and drops the rest without a word, though a much larger section can end the connection, so Vush's own checks (outer spaces or tabs, `te: trailers`) never see a field past the cut. h2's own checks still reach those fields, except its check for a repeated pseudo-header field, which can miss one past the cut.
@@ -554,7 +559,6 @@
 - [ ] P7.5 Profile and optimize measured hotspots with correctness/performance regression checks.
   - From P2.4: the jar's `mark_used` compares every picked ID with every stored cookie (about 9M compares at the 3000 cap when all match). `self.cookies` is sorted by creation number, so sorting the IDs and using `binary_search` would make it near-linear. Measure first.
   - From P2.7:
-    - `take_waiter` and `forget` scan an origin's waiter queue under the pool lock, so a burst of n waiters on one origin costs O(n²).
     - Each HTTP/1.1 attempt hands hyper a shaped copy of the request (a `HeaderMap` clone and a `Bytes` clone), under `http1` too, where a hop can't move to HTTP/2, and `h2_request` copies the head too. Measure before changing either.
 - [ ] P7.6 Publish baseline conditions, numerical budgets and known limits, without unsupported superiority claims.
 
