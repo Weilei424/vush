@@ -8,7 +8,8 @@ use super::super::load::{ClosedStop, ClosedVusLoad, LoadModel, RateSchedule, Sta
 use super::super::settings::{MAX_COOKIES, MAX_REDIRECTS, MAX_RESPONSE_SIZE};
 use super::super::step::{
     Body, Condition, HttpMethod, MAX_HEADER_NAME_BYTES, MAX_REQUEST_HEADERS, MAX_RETRY_ATTEMPTS,
-    RequestTarget, RetryPolicy, StatusMatch, expects_100_continue, is_host_and_port,
+    RequestTarget, RetryPolicy, StatusMatch, expects_100_continue, has_http_scheme_prefix,
+    is_host_and_port,
 };
 use super::super::template::{Template, TemplatePart};
 use super::super::value::{ByteSize, JsonNumber, MAX_DURATION, Rate};
@@ -334,13 +335,6 @@ fn literal_prefix(template: &Template) -> &str {
     }
 }
 
-/// Whether `text` starts with `prefix`, ignoring ASCII case.
-fn starts_with_ignore_case(text: &str, prefix: &str) -> bool {
-    text.as_bytes()
-        .get(..prefix.len())
-        .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
-}
-
 /// Whether `text` is shaped like a URL scheme: a letter, then letters,
 /// digits, `+`, `-` or `.`.
 fn is_scheme(text: &str) -> bool {
@@ -361,9 +355,7 @@ pub(super) fn url(template: &Template, is_base: bool, at: &At<'_>, errors: &mut 
             && !scheme.eq_ignore_ascii_case("http")
             && !scheme.eq_ignore_ascii_case("https")
     });
-    let not_http = whole_literal
-        && !starts_with_ignore_case(prefix, "http://")
-        && !starts_with_ignore_case(prefix, "https://");
+    let not_http = whole_literal && !has_http_scheme_prefix(prefix);
     if other_scheme || not_http {
         push(errors, at, PlanErrorKind::UnsupportedScheme);
     }
