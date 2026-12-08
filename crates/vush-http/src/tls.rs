@@ -159,53 +159,23 @@ fn read_ca_file_with(
     Ok(pem)
 }
 
-/// Opens `path` to read. On Linux on x86_64 and arm64 and on macOS, Vush's
-/// targets, it opens with `O_NONBLOCK`, so a named pipe with no writer opens
-/// at once instead of waiting for one, and with `O_NOCTTY`, so a terminal it
-/// opens never becomes Vush's controlling terminal: on Linux, opening a
-/// terminal that no session has can otherwise make it one when Vush leads a
-/// session that has none. Reading a regular file is the same with both
-/// flags. On other targets, neither is set.
+/// Opens `path` to read. On Unix, which every Vush target is, it opens with
+/// `O_NONBLOCK`, so a named pipe with no writer opens at once instead of
+/// waiting for one, and with `O_NOCTTY`, so a terminal it opens never
+/// becomes Vush's controlling terminal: on Linux, opening a terminal that no
+/// session has can otherwise make it one when Vush leads a session that has
+/// none. Reading a regular file is the same with both flags. Elsewhere,
+/// neither is set.
 fn open_to_read(path: &Path) -> io::Result<File> {
     let mut options = OpenOptions::new();
     options.read(true);
-    #[cfg(any(
-        target_os = "macos",
-        all(
-            target_os = "linux",
-            any(target_arch = "x86_64", target_arch = "aarch64")
-        )
-    ))]
+    #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(O_NONBLOCK | O_NOCTTY);
+        options.custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY);
     }
     options.open(path)
 }
-
-/// `O_NONBLOCK` from the C library's `<fcntl.h>` on Linux on x86_64 and
-/// arm64, which std doesn't name. Vush takes no C library crate for two
-/// flags.
-#[cfg(all(
-    target_os = "linux",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
-const O_NONBLOCK: i32 = 0o4000;
-
-/// `O_NOCTTY` from `<fcntl.h>` on Linux on x86_64 and arm64.
-#[cfg(all(
-    target_os = "linux",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
-const O_NOCTTY: i32 = 0o400;
-
-/// `O_NONBLOCK` from `<fcntl.h>` on macOS.
-#[cfg(target_os = "macos")]
-const O_NONBLOCK: i32 = 0x4;
-
-/// `O_NOCTTY` from `<fcntl.h>` on macOS.
-#[cfg(target_os = "macos")]
-const O_NOCTTY: i32 = 0x2_0000;
 
 /// A missing file is `NotFound`. Any other error is `Unreadable`.
 fn problem(error: io::Error) -> CaFileProblem {
@@ -392,13 +362,7 @@ mod tests {
     /// check is on the opened file. The read runs on a thread of its own,
     /// and a writer, opened without blocking, releases an open that waits,
     /// so an open that blocks fails rather than hangs.
-    #[cfg(any(
-        target_os = "macos",
-        all(
-            target_os = "linux",
-            any(target_arch = "x86_64", target_arch = "aarch64")
-        )
-    ))]
+    #[cfg(unix)]
     #[test]
     fn a_named_pipe_is_unreadable_at_once() {
         let dir = TempDir::new();
@@ -421,7 +385,7 @@ mod tests {
             use std::os::unix::fs::OpenOptionsExt;
             let _ = OpenOptions::new()
                 .write(true)
-                .custom_flags(O_NONBLOCK)
+                .custom_flags(libc::O_NONBLOCK)
                 .open(&path);
         }
         assert_eq!(got, Ok((Err(CaFileProblem::Unreadable), 1)));
@@ -461,10 +425,7 @@ mod tests {
     /// so a setup in which the terminal can't be taken fails too. The leader
     /// writes a file once its checks pass, so a run that matched no test
     /// can't pass.
-    #[cfg(all(
-        target_os = "linux",
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    ))]
+    #[cfg(target_os = "linux")]
     #[test]
     fn loading_a_terminal_never_makes_it_the_controlling_terminal() {
         const TERMINAL: &str = "VUSH_TEST_TERMINAL";
@@ -483,7 +444,7 @@ mod tests {
                 use std::os::unix::fs::OpenOptionsExt;
                 OpenOptions::new()
                     .read(true)
-                    .custom_flags(O_NONBLOCK)
+                    .custom_flags(libc::O_NONBLOCK)
                     .open(&terminal)
             };
             assert!(
