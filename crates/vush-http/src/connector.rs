@@ -36,7 +36,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use http::Uri;
 use hyper::rt::{Read, ReadBufCursor, Write};
@@ -247,20 +247,20 @@ impl Connector {
         let (addrs, dns) = match &host {
             Host::Ip(ip) => (vec![SocketAddr::new(*ip, port)], None),
             Host::Name(name) => {
-                let start = Instant::now();
+                let start = crate::clock::now();
                 let addrs = (self.resolver)(name.clone(), port)
                     .await
                     .map_err(|_| UNRESOLVED)?;
                 if addrs.is_empty() {
                     return Err(UNRESOLVED);
                 }
-                (addrs, Some(start.elapsed()))
+                (addrs, Some(crate::clock::since(start)))
             }
         };
 
-        let start = Instant::now();
+        let start = crate::clock::now();
         let tcp = connect_in_order(&addrs).await?;
-        let connect = start.elapsed();
+        let connect = crate::clock::since(start);
         // Only latency depends on it, and hyper-util's own connector also
         // carries on when it can't be set.
         let _ = tcp.set_nodelay(true);
@@ -270,13 +270,13 @@ impl Connector {
                 Host::Ip(ip) => ServerName::from(ip),
                 Host::Name(name) => ServerName::try_from(name).map_err(|_| HANDSHAKE_FAILED)?,
             };
-            let start = Instant::now();
+            let start = crate::clock::now();
             let stream = self
                 .tls
                 .connect(name, tcp)
                 .await
                 .map_err(|error| self.handshake_error(&error))?;
-            let tls = start.elapsed();
+            let tls = crate::clock::since(start);
             let h2 = stream.get_ref().1.alpn_protocol() == Some(b"h2".as_slice());
             // rustls accepts a server that chose no protocol, and HTTP/2 would
             // then be spoken blind.
@@ -591,6 +591,7 @@ mod tests {
     use tokio_rustls::TlsAcceptor;
 
     use super::*;
+    use crate::clock::Frozen;
     use crate::tls::{Verification, client_config};
 
     type Ca = CertifiedIssuer<'static, KeyPair>;
@@ -867,20 +868,35 @@ mod tests {
         assert!(conn.is_h2());
     }
 
-    #[tokio::test]
+    /// Polls `future` once and gives what that poll returned.
+    async fn poll_once<F: Future + Unpin>(future: &mut F) -> Poll<F::Output> {
+        std::future::poll_fn(|cx| Poll::Ready(Pin::new(&mut *future).poll(cx))).await
+    }
+
+    /// The clock is frozen, and moves to the limit once the connection has
+    /// reached the server, which never answers the handshake.
+    #[tokio::test(start_paused = true)]
     async fn a_connect_past_its_limit_fails_as_timeout() {
-        let addr = tcp_server().await;
+        let _frozen = Frozen::new();
+        let listener = TcpListener::bind((LOCALHOST, 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
         let tls = client_config(
             Verification::Roots(RootCertStore::empty()),
             HttpVersion::Http2,
         );
-        let connector = Connector::new(tls, HttpVersion::Http2, Duration::from_millis(200));
-        let connecting = connector.connect_to(uri(&format!("https://{addr}/")));
-        let error = tokio::time::timeout(Duration::from_secs(5), connecting)
-            .await
-            .expect("the limit should end the connect")
-            .err()
-            .expect("the connect should fail");
+        let limit = Duration::from_millis(200);
+        let connector = Connector::new(tls, HttpVersion::Http2, limit);
+        let mut connecting = connector.connect_to(uri(&format!("https://{addr}/")));
+        let _held = tokio::select! {
+            biased;
+            _ = &mut connecting => panic!("the connect ended before it reached the server"),
+            accepted = listener.accept() => accepted.unwrap(),
+        };
+        let tick = Duration::from_millis(1);
+        tokio::time::advance(limit - tick).await;
+        assert!(poll_once(&mut connecting).await.is_pending());
+        tokio::time::advance(tick).await;
+        let error = connecting.await.err().expect("the connect should fail");
         assert_eq!(error, TOO_LONG);
     }
 
@@ -1047,75 +1063,80 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    /// The clock is frozen, and moves to the limit once a write waits.
+    #[tokio::test(start_paused = true)]
     async fn a_write_stalled_past_the_limit_fails() {
+        let _frozen = Frozen::new();
         let url = format!("http://{}/", deaf_server().await);
         let mut conn = connect(&stalling(HttpVersion::Http1), &url).await.unwrap();
 
-        let error = tokio::time::timeout(Duration::from_secs(5), write_until_error(&mut conn))
-            .await
-            .expect("the stalled write failed");
+        let mut writing = Box::pin(write_until_error(&mut conn));
+        assert!(poll_once(&mut writing).await.is_pending(), "a write waits");
+        tokio::time::advance(STALL).await;
+        let Poll::Ready(error) = poll_once(&mut writing).await else {
+            panic!("the stalled write still waits");
+        };
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        drop(writing);
 
-        // Every later write-side call fails at once.
-        let soon = Duration::from_millis(50);
-        let write = tokio::time::timeout(soon, write_chunk(&mut conn))
-            .await
-            .expect("a later write failed at once");
-        assert_eq!(write.unwrap_err().kind(), io::ErrorKind::TimedOut);
-        let flush = tokio::time::timeout(
-            soon,
-            std::future::poll_fn(|cx| Pin::new(&mut conn).poll_flush(cx)),
-        )
-        .await
-        .expect("a later flush failed at once");
-        assert_eq!(flush.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        // Every later write-side call fails at once, in its first poll.
+        let write = poll_once(&mut Box::pin(write_chunk(&mut conn))).await;
+        assert!(
+            matches!(&write, Poll::Ready(Err(error)) if error.kind() == io::ErrorKind::TimedOut),
+            "{write:?}"
+        );
+        let flush = poll_once(&mut std::future::poll_fn(|cx| {
+            Pin::new(&mut conn).poll_flush(cx)
+        }))
+        .await;
+        assert!(
+            matches!(&flush, Poll::Ready(Err(error)) if error.kind() == io::ErrorKind::TimedOut),
+            "{flush:?}"
+        );
     }
 
-    /// Accepts one connection and reads nothing until `go` fires. Then it
-    /// reads everything, and fires `read` once it has drained the socket: a
-    /// read after which nothing more arrives for 50 ms. (The kernel sizes a
-    /// fresh socket's buffer small, so how much that is varies.)
+    /// Accepts one connection and reads nothing until `go` gives it a count
+    /// of bytes. Then it reads that many, fires `read`, and goes on reading
+    /// to the end of the stream. If the stream ends first, it drops `read`
+    /// unfired. Given what the client wrote, it fires `read` once the
+    /// client's socket has drained.
     async fn late_reader() -> (
         SocketAddr,
-        tokio::sync::oneshot::Sender<()>,
+        tokio::sync::oneshot::Sender<usize>,
         tokio::sync::oneshot::Receiver<()>,
     ) {
         let listener = TcpListener::bind((LOCALHOST, 0)).await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let (go, wait) = tokio::sync::oneshot::channel::<()>();
+        let (go, wait) = tokio::sync::oneshot::channel::<usize>();
         let (read, done) = tokio::sync::oneshot::channel::<()>();
         tokio::spawn(async move {
             let Ok((mut stream, _)) = listener.accept().await else {
                 return;
             };
-            if wait.await.is_err() {
+            let Ok(mut left) = wait.await else {
                 return;
-            }
+            };
             let mut buf = vec![0; 1 << 20];
             let mut read = Some(read);
             loop {
-                let next = tokio::time::timeout(
-                    Duration::from_millis(50),
-                    tokio::io::AsyncReadExt::read(&mut stream, &mut buf),
-                )
-                .await;
-                match next {
-                    Ok(Ok(n)) if n > 0 => {}
-                    Ok(_) => return,
-                    Err(_) => {
-                        if let Some(read) = read.take() {
-                            let _ = read.send(());
-                        }
-                    }
+                if left == 0
+                    && let Some(read) = read.take()
+                {
+                    let _ = read.send(());
+                }
+                match tokio::io::AsyncReadExt::read(&mut stream, &mut buf).await {
+                    Ok(n) if n > 0 => left = left.saturating_sub(n),
+                    _ => return,
                 }
             }
         });
         (addr, go, done)
     }
 
-    #[tokio::test]
+    /// The clock is frozen, and moves past the limit once a write waits.
+    #[tokio::test(start_paused = true)]
     async fn a_write_past_the_limit_fails_even_when_the_socket_is_ready() {
+        let _frozen = Frozen::new();
         let (addr, go, done) = late_reader().await;
         let mut conn = connect(&stalling(HttpVersion::Http1), &format!("http://{addr}/"))
             .await
@@ -1123,36 +1144,30 @@ mod tests {
 
         // Fill the socket until a write waits, then drop that write. The
         // wait keeps running inside the connection.
-        std::future::poll_fn(|cx| {
-            fill(&mut conn, cx);
-            Poll::Ready(())
-        })
-        .await;
+        let written = std::future::poll_fn(|cx| Poll::Ready(fill(&mut conn, cx))).await;
 
         // Nothing polls the connection while the limit passes.
-        tokio::time::sleep(2 * STALL).await;
+        tokio::time::advance(2 * STALL).await;
 
         // The socket has room again.
-        go.send(()).unwrap();
-        tokio::time::timeout(Duration::from_secs(5), done)
-            .await
-            .expect("the server drained the socket")
-            .unwrap();
+        go.send(written).unwrap();
+        done.await.unwrap();
 
         let write = write_chunk(&mut conn).await;
         assert_eq!(write.unwrap_err().kind(), io::ErrorKind::TimedOut);
     }
 
     /// Writes 64 KiB chunks to `conn`, polled with `cx`, until a write
-    /// waits. A failed or empty write fails the test, so a broken socket
-    /// can't keep it writing.
-    fn fill(conn: &mut Conn, cx: &mut Context<'_>) {
+    /// waits, and gives how many bytes it wrote. A failed or empty write
+    /// fails the test, so a broken socket can't keep it writing.
+    fn fill(conn: &mut Conn, cx: &mut Context<'_>) -> usize {
         let chunk = [0; 64 * 1024];
+        let mut written = 0;
         loop {
             match Pin::new(&mut *conn).poll_write(cx, &chunk) {
-                Poll::Pending => return,
+                Poll::Pending => return written,
                 Poll::Ready(Ok(0)) => panic!("the socket took nothing"),
-                Poll::Ready(Ok(_)) => {}
+                Poll::Ready(Ok(n)) => written += n,
                 Poll::Ready(Err(error)) => panic!("the write failed: {error}"),
             }
         }
@@ -1212,6 +1227,7 @@ mod tests {
         assert!(!info.write_waiting());
 
         let chunk = [0; 64 * 1024];
+        let mut written = 0;
         loop {
             let polled =
                 std::future::poll_fn(|cx| Poll::Ready(Pin::new(&mut conn).poll_write(cx, &chunk)))
@@ -1219,14 +1235,14 @@ mod tests {
             match polled {
                 Poll::Pending => break,
                 Poll::Ready(Ok(0)) => panic!("the socket took nothing"),
-                Poll::Ready(Ok(_)) => {}
+                Poll::Ready(Ok(n)) => written += n,
                 Poll::Ready(Err(error)) => panic!("the write failed: {error}"),
             }
             assert!(!info.write_waiting(), "a write that went through");
         }
         assert!(info.write_waiting());
 
-        go.send(()).unwrap();
+        go.send(written).unwrap();
         tokio::time::timeout(Duration::from_secs(5), done)
             .await
             .expect("the server drained the socket")
@@ -1295,17 +1311,29 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn an_http2_connection_has_no_stall_limit() {
-        let url = format!("http://{}/", deaf_server().await);
-        let mut conn = connect(&stalling(HttpVersion::Http2), &url).await.unwrap();
-
-        let ended = tokio::time::timeout(3 * STALL, write_until_error(&mut conn)).await;
-        assert!(ended.is_err(), "the stalled write was still waiting");
+    /// Writes to `conn` until a write waits, moves a frozen clock past three
+    /// stall limits, and checks the write still waits.
+    async fn still_waits_past_the_limit(conn: &mut Conn) {
+        let mut writing = Box::pin(write_until_error(conn));
+        assert!(poll_once(&mut writing).await.is_pending(), "a write waits");
+        tokio::time::advance(3 * STALL).await;
+        assert!(
+            poll_once(&mut writing).await.is_pending(),
+            "the stalled write was still waiting"
+        );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
+    async fn an_http2_connection_has_no_stall_limit() {
+        let _frozen = Frozen::new();
+        let url = format!("http://{}/", deaf_server().await);
+        let mut conn = connect(&stalling(HttpVersion::Http2), &url).await.unwrap();
+        still_waits_past_the_limit(&mut conn).await;
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn an_alpn_h2_connection_has_no_stall_limit() {
+        let _frozen = Frozen::new();
         let (roots, ca) = ca();
         let addr = tls_server(leaf(&ca, &localhost_san()), &[b"h2"]).await;
         let tls = client_config(Verification::Roots(roots), HttpVersion::Auto);
@@ -1314,8 +1342,6 @@ mod tests {
             .await
             .unwrap();
         assert!(conn.is_h2());
-
-        let ended = tokio::time::timeout(3 * STALL, write_until_error(&mut conn)).await;
-        assert!(ended.is_err(), "the stalled write was still waiting");
+        still_waits_past_the_limit(&mut conn).await;
     }
 }
