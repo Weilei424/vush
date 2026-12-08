@@ -454,8 +454,8 @@ impl Executor {
                 }
             },
         };
-        // The deadline is a std Instant from core, so `now` is too (only tokio's pause differs).
-        settle(outcome, deadline, Instant::now(), marker.get())
+        // `now` is read on the clock the deadline was set on: tokio's (see `crate::clock`).
+        settle(outcome, deadline, crate::clock::now(), marker.get())
     }
 
     /// Sends the request through its pool, waits for its head, and reads the
@@ -514,7 +514,7 @@ impl Executor {
         B: hyper::body::Body<Data = Bytes> + Unpin,
         B::Error: Into<BoxError>,
     {
-        progress.to_headers = Some(progress.start.elapsed());
+        progress.to_headers = Some(crate::clock::since(progress.start));
         // A server switches protocols only when the request asks, and
         // `prepare` refuses `Upgrade`, so a `101` is never the hop's response
         // (RFC 9110 §7.8 and §15.2.2). It fails before the jar is touched: a
@@ -677,7 +677,7 @@ impl HttpExecutor for Executor {
         HttpHop {
             timing: HopTiming {
                 to_headers: progress.to_headers,
-                total: progress.start.elapsed(),
+                total: crate::clock::since(progress.start),
                 setup,
             },
             connection,
@@ -714,7 +714,7 @@ struct Progress {
 impl Progress {
     fn new() -> Self {
         Self {
-            start: Instant::now(),
+            start: crate::clock::now(),
             to_headers: None,
             capture: None,
             handed: None,
@@ -759,7 +759,7 @@ fn ready(
     }
     // Preparing can't be cut short, so the deadline is checked once it is
     // done.
-    if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+    if deadline.is_some_and(|deadline| crate::clock::now() >= deadline) {
         return Err(timeout(FailureStage::Prepare));
     }
     if let (Some(jar), Some(picked)) = (jar, &picked) {
@@ -835,6 +835,7 @@ mod tests {
     use vush_core::runner::{Timer, run_attempt};
 
     use super::*;
+    use crate::clock::Frozen;
     use crate::connector::Resolver;
     use crate::tls::{Verification, client_config};
 
@@ -1439,10 +1440,11 @@ mod tests {
     }
 
     /// A pooled `http2` executor whose first lookup never ends and whose
-    /// later lookups all fail at once. Its connector gives up on a connect
-    /// after `limit`.
-    fn flaky_http2(limit: Duration) -> Executor {
-        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    /// later lookups all fail at once, with the count of lookups started.
+    /// Its connector gives up on a connect after `limit`.
+    fn flaky_http2(limit: Duration) -> (Executor, Arc<AtomicUsize>) {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let lookups = calls.clone();
         let resolver: Resolver = Arc::new(move |_, _| {
             let first = calls.fetch_add(1, Ordering::SeqCst) == 0;
             Box::pin(async move {
@@ -1458,21 +1460,47 @@ mod tests {
             HttpVersion::Http2,
         );
         let connector = Connector::with_resolver(tls, HttpVersion::Http2, limit, resolver);
-        Executor::from_parts(
+        let executor = Executor::from_parts(
             Transport::Pooled(new_pool(connector, HttpVersion::Http2)),
             1_048_576,
             NonZeroU32::new(64),
             false,
-        )
+        );
+        (executor, lookups)
+    }
+
+    /// Moves a frozen clock to the connect's `limit`, once the connect, on a
+    /// task of its own, has started its first lookup, and so its limit. It
+    /// checks that `hop` still waits 1 ms before, once the connect's task
+    /// has had 10 turns to fail early.
+    async fn expire_the_connect<F: Future + Unpin>(
+        hop: &mut F,
+        lookups: &AtomicUsize,
+        limit: Duration,
+    ) {
+        while lookups.load(Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+        let tick = Duration::from_millis(1);
+        tokio::time::advance(limit - tick).await;
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        assert!(poll_once(hop).await.is_pending(), "the hop ended early");
+        tokio::time::advance(tick).await;
     }
 
     /// The waiting hop is woken when the shared connect fails, but it isn't
     /// polled until after a later connect for the same origin has failed
     /// too. It still reports the connect it waited on. The test runs on one
-    /// thread, so the waiting hop joins the connect before it can time out.
-    #[tokio::test]
+    /// thread, so the waiting hop joins the connect before it can time out,
+    /// and the clock is frozen, so the connect fails at its limit only once
+    /// both hops wait on it.
+    #[tokio::test(start_paused = true)]
     async fn a_later_failure_doesnt_replace_the_one_a_hop_waited_on() {
-        let executor = flaky_http2(Duration::from_millis(100));
+        let _frozen = Frozen::new();
+        let limit = Duration::from_millis(100);
+        let (executor, lookups) = flaky_http2(limit);
         let request = get("http://flaky.vush.test/".to_owned(), &[]);
         let (mut s1, mut s2, mut s3) = (
             executor.new_session(),
@@ -1487,6 +1515,7 @@ mod tests {
         let mut waiting = Box::pin(executor.send(&mut s2, &request, NAMED_TIMEOUT));
         assert!(poll_once(&mut waiting).await.is_pending());
 
+        expire_the_connect(&mut connecting, &lookups, limit).await;
         let first = connecting.await;
         let timed_out = Failure {
             kind: FailureKind::Timeout,
@@ -1516,10 +1545,14 @@ mod tests {
     /// The connect runs on a task of its own, so dropping the hop that
     /// started it leaves it running. The hop waiting on it gets its failure,
     /// and a later hop's own connect fails as `dns`. The test runs on one
-    /// thread, so the waiting hop joins the connect before it can time out.
-    #[tokio::test]
+    /// thread, so the waiting hop joins the connect before it can time out,
+    /// and the clock is frozen, so the connect fails at its limit only once
+    /// the first hop is gone.
+    #[tokio::test(start_paused = true)]
     async fn a_dropped_hops_connect_still_gives_its_waiter_its_failure() {
-        let executor = flaky_http2(Duration::from_millis(100));
+        let _frozen = Frozen::new();
+        let limit = Duration::from_millis(100);
+        let (executor, lookups) = flaky_http2(limit);
         let request = get("http://flaky.vush.test/".to_owned(), &[]);
         let (mut s1, mut s2, mut s3) = (
             executor.new_session(),
@@ -1532,6 +1565,7 @@ mod tests {
         assert!(poll_once(&mut waiting).await.is_pending());
         drop(connecting);
 
+        expire_the_connect(&mut waiting, &lookups, limit).await;
         let waited = waiting.await;
         assert_eq!(
             waited.outcome.as_ref().unwrap_err(),
