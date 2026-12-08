@@ -154,6 +154,13 @@ pub(crate) const HEAD_BUFFER_BYTES: usize = 417_792;
 /// nothing, and a final head that carries one stores its cookies.
 pub(crate) const H2_HEADER_LIST_BYTES: u32 = 16_384;
 
+/// The most body frames a hop reads before it yields. A frame already there
+/// comes back ready, and under HTTP/2 the connection's own task can queue
+/// more while the hop reads, so without a bound a body could hold one poll,
+/// and the hop's deadline, which is checked only when the hop waits, past
+/// its time. Every frame counts, an empty one too.
+const FRAMES_PER_POLL: usize = 16;
+
 /// A hop's request, and the pool it goes through, which counts the body
 /// bytes it hands hyper or h2 in `sent`.
 struct Sending<'a> {
@@ -231,7 +238,9 @@ pub(crate) enum Transport {
 ///     stream sends every hop on, fresh or not.
 /// - `max_response_size` is the body limit, at most [`MAX_RESPONSE_SIZE`].
 ///   A longer body is read to the end, its start kept up to the limit, and
-///   marked `truncated`. Its connection is reused.
+///   marked `truncated`. Its connection is reused. The reader yields after
+///   every 16 frames, so `timeout` covers a body whose frames are all there,
+///   past the limit too.
 /// - `decompress` asks for gzip and br bodies and decodes them. A request
 ///   with no `Accept-Encoding` of its own gets `Accept-Encoding: gzip, br`. A
 ///   response whose one `Content-Encoding` is `gzip`, `x-gzip` or `br` is
@@ -410,12 +419,13 @@ impl Executor {
         }
     }
 
-    /// Runs the rest of the hop until the hop's deadline, and reports a
-    /// timeout in the stage its marker shows. The hop yields between decoding
-    /// steps, so the deadline can fire while a body decodes. A hop that ends
-    /// at or after its deadline, with `Ok` or a failure, still ran out of
-    /// time, and reports a timeout too (see [`settle`]). With no deadline, the
-    /// hop never runs out of time.
+    /// Runs the rest of the hop until the hop's deadline, and reports a timeout
+    /// in the stage its marker shows. The hop yields between decoding steps and
+    /// after every [`FRAMES_PER_POLL`] body frames, so the deadline can fire
+    /// while a body decodes or while its frames keep coming. A hop that ends at
+    /// or after its deadline, with `Ok` or a failure, still ran out of time,
+    /// and reports a timeout too (see [`settle`]). With no deadline, the hop
+    /// never runs out of time.
     async fn exchange(
         &self,
         sending: Sending<'_>,
@@ -483,14 +493,16 @@ impl Executor {
     /// one, with the target the head's `Set-Cookie` values are stored
     /// against.
     ///
-    /// A decoded body is decoded in steps, with a yield after each, so no
-    /// poll runs more than one step: the hop's timeout can fire between
-    /// steps, and other tasks on the worker run. A step hands back at most
-    /// 64 KiB of output, but a br step can decode up to the stream's window,
-    /// at most 16 MiB, first, because brotli writes its ring buffer out only
-    /// when it fills. Each frame
-    /// counts as received when it arrives, so a frame whose decoding a
-    /// timeout cuts short still counts whole. So does the payload of an
+    /// A decoded body is decoded in steps, with a yield after each, so no poll
+    /// runs more than one step: the hop's timeout can fire between steps, and
+    /// other tasks on the worker run. A step hands back at most 64 KiB of
+    /// output, but a br step can decode up to the stream's window, at most
+    /// 16 MiB, first, because brotli writes its ring buffer out only when it
+    /// fills. Any body also yields after [`FRAMES_PER_POLL`] frames, empty ones
+    /// and trailers included, since the last yield, so a body whose frames are
+    /// already there, kept raw or past its limit, can't hold a poll either.
+    /// Each frame counts as received when it arrives, so a frame whose decoding
+    /// a timeout cuts short still counts whole. So does the payload of an
     /// HTTP/2 `204` or `304`, which fails the body before it is decoded.
     async fn read_response<B>(
         &self,
@@ -540,7 +552,10 @@ impl Executor {
             .flatten();
         let capture = progress.capture.insert(Capture::new(self.limit, encoding));
         // Every frame is read, so an HTTP/1.1 connection can be reused. A
-        // corrupt compressed body fails at once.
+        // corrupt compressed body fails at once. The frames read since the
+        // last yield: a frame already there comes back ready, so the reader
+        // yields after `FRAMES_PER_POLL` of them.
+        let mut unyielded = 0;
         while let Some(frame) = body.frame().await {
             let frame = frame.map_err(|error| {
                 let error: BoxError = error.into();
@@ -552,17 +567,22 @@ impl Executor {
                 classify(&*error, FailureStage::Body)
             })?;
             // Trailers are dropped.
-            let Ok(data) = frame.into_data() else {
-                continue;
-            };
-            capture.arrive(data.len());
-            let mut rest = &data[..];
-            while !rest.is_empty() {
-                let stepped = capture.decodes();
-                rest = &rest[capture.push(rest)?..];
-                if stepped {
-                    tokio::task::yield_now().await;
+            if let Ok(data) = frame.into_data() {
+                capture.arrive(data.len());
+                let mut rest = &data[..];
+                while !rest.is_empty() {
+                    let stepped = capture.decodes();
+                    rest = &rest[capture.push(rest)?..];
+                    if stepped {
+                        tokio::task::yield_now().await;
+                        unyielded = 0;
+                    }
                 }
+            }
+            unyielded += 1;
+            if unyielded == FRAMES_PER_POLL {
+                tokio::task::yield_now().await;
+                unyielded = 0;
             }
         }
         // A br stream can hold up to its window of output after its last
@@ -795,7 +815,7 @@ mod tests {
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
     use std::pin::Pin;
     use std::sync::Mutex;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::task::Poll;
 
     use bytes::Bytes;
@@ -1532,5 +1552,110 @@ mod tests {
                 message: "the host name didn't resolve",
             }
         );
+    }
+
+    /// A body whose frames are all there: each poll gives the next of
+    /// `frames` at once, as data, and counts itself in `polls`.
+    struct AllThere {
+        frames: std::vec::IntoIter<Bytes>,
+        polls: Arc<AtomicUsize>,
+    }
+
+    impl hyper::body::Body for AllThere {
+        type Data = Bytes;
+        type Error = Infallible;
+
+        fn poll_frame(
+            mut self: Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> Poll<Option<Result<hyper::body::Frame<Bytes>, Infallible>>> {
+            self.polls.fetch_add(1, Ordering::Relaxed);
+            Poll::Ready(
+                self.frames
+                    .next()
+                    .map(|data| Ok(hyper::body::Frame::data(data))),
+            )
+        }
+    }
+
+    /// Reads a `200` whose body is `frames`, all there, labelled
+    /// `content-encoding: gzip` when `gzip`, with `executor`'s
+    /// `read_response`, polling it until it ends. Gives how many times each
+    /// poll polled the body, and the outcome.
+    async fn read_all_there(
+        executor: &Executor,
+        gzip: bool,
+        frames: Vec<Bytes>,
+    ) -> (Vec<usize>, Result<HttpResponse, Failure>) {
+        let polls = Arc::new(AtomicUsize::new(0));
+        let mut head = Response::builder();
+        if gzip {
+            head = head.header(http::header::CONTENT_ENCODING, "gzip");
+        }
+        let body = AllThere {
+            frames: frames.into_iter(),
+            polls: polls.clone(),
+        };
+        let mut progress = Progress::new();
+        let reading = executor.read_response(head.body(body).unwrap(), &mut progress, None);
+        let mut reading = std::pin::pin!(reading);
+        let mut per_poll = Vec::new();
+        loop {
+            let before = polls.load(Ordering::Relaxed);
+            let polled = poll_once(&mut reading).await;
+            per_poll.push(polls.load(Ordering::Relaxed) - before);
+            if let Poll::Ready(outcome) = polled {
+                return (per_poll, outcome);
+            }
+        }
+    }
+
+    /// Ruling R113. A frame already there comes back ready, so without a
+    /// bound a body whose frames are all there is read in one poll, and the
+    /// hop's deadline, checked only when the hop waits, waits for it. The
+    /// reader yields after every [`FRAMES_PER_POLL`] frames instead: a body
+    /// kept whole, one past its limit, one of empty frames, and a gzip body
+    /// past its limit, where decoding has stopped, each take a poll per 16
+    /// frames at most. The body is finite, so a reader that never yields
+    /// fails here rather than hangs.
+    #[tokio::test]
+    async fn a_body_whose_frames_are_all_there_is_read_16_frames_a_poll() {
+        let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        std::io::Write::write_all(&mut gzip, &[0; 65_536]).unwrap();
+        let gzipped = Bytes::from(gzip.finish().unwrap());
+        let kib = Bytes::from_static(&[b'a'; 1024]);
+        let mut past_the_cut = vec![gzipped];
+        past_the_cut.extend(vec![kib.clone(); 99]);
+        let cases = [
+            (
+                "kept",
+                1_048_576,
+                false,
+                vec![kib.clone(); 100],
+                102_400,
+                false,
+            ),
+            ("past the limit", 10, false, vec![kib; 100], 10, true),
+            ("empty", 1_048_576, false, vec![Bytes::new(); 100], 0, false),
+            ("gzip past the limit", 1024, true, past_the_cut, 1024, true),
+        ];
+        for (name, limit, gzip, frames, kept, truncated) in cases {
+            let executor = Executor {
+                limit,
+                decompress: gzip,
+                ..named()
+            };
+            let polled = frames.len() + 1;
+            let (per_poll, outcome) = read_all_there(&executor, gzip, frames).await;
+            let response = outcome.unwrap_or_else(|failure| panic!("{name}: {failure:?}"));
+            assert_eq!(response.body.len(), kept, "{name}");
+            assert_eq!(response.truncated, truncated, "{name}");
+            // Every frame, then the body's end, was polled once.
+            assert_eq!(per_poll.iter().sum::<usize>(), polled, "{name}");
+            assert!(
+                per_poll.iter().all(|&polls| polls <= FRAMES_PER_POLL),
+                "{name}: {per_poll:?}"
+            );
+        }
     }
 }
