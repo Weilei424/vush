@@ -19,6 +19,7 @@ http = "1"
 http-body-util = "0.1"
 hyper = "1"
 hyper-util = "0.1"
+libc = "0.2"
 percent-encoding = "2"
 rcgen = "0.14"
 rustls = { version = "0.23", default-features = false }
