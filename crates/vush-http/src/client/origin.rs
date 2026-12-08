@@ -17,7 +17,7 @@
 //! their sweeps run. An origin with nothing is the same to every rule as no
 //! origin. An origin with a connect in progress under `http2` isn't empty.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Weak};
@@ -62,27 +62,23 @@ struct Origin {
     /// returned last, and the first has been idle longest.
     idle: Vec<Idle>,
     /// Hops waiting for a connection under `http1` or `auto`, each with a
-    /// connect of its own, the longest-waiting first.
-    waiters: VecDeque<Waiter>,
+    /// connect of its own, by wait ID (see [`State`]'s `next_waiter`). IDs
+    /// grow in the order the hops asked, so the longest-waiting comes first,
+    /// and a hop that stops waiting is found by its ID, not by a scan.
+    waiters: BTreeMap<u64, Giver<Offer>>,
     /// The HTTP/2 connection that takes new streams.
     h2: Option<Arc<H2Conn>>,
-    /// While an `http2` connect is in progress, the hops waiting on it, in
-    /// the order they asked. A hop that stops waiting takes itself out, and
-    /// the list stays, empty or not, until the connect settles or is let
-    /// go, so a later hop joins the connect rather than starting another.
-    connecting: Option<Vec<Waiter<Connected>>>,
+    /// While an `http2` connect is in progress, the hops waiting on it, by
+    /// wait ID, so in the order they asked. A hop that stops waiting takes
+    /// itself out, and the map stays, empty or not, until the connect
+    /// settles or is let go, so a later hop joins the connect rather than
+    /// starting another.
+    connecting: Option<BTreeMap<u64, Giver<Connected>>>,
 }
 
 pub(super) struct Idle {
     conn: H1Conn,
     since: Instant,
-}
-
-/// A waiting hop, with its ID from [`State`]'s `next_waiter`: under `http1`
-/// and `auto` for an [`Offer`], and under `http2` for its connect's result.
-struct Waiter<T = Offer> {
-    id: u64,
-    giver: Giver<T>,
 }
 
 /// An HTTP/1.1 connection: hyper's sender for it, the connector's info, and
@@ -259,7 +255,7 @@ impl Pool {
                     let id = *next_waiter;
                     *next_waiter += 1;
                     let (giver, taker) = handoff();
-                    origin.waiters.push_back(Waiter { id, giver });
+                    origin.waiters.insert(id, giver);
                     Next::Wait(id, taker)
                 };
                 // A hop that takes the last idle connection, perhaps after a
@@ -381,10 +377,9 @@ impl Pool {
                 }
                 None => {
                     origin.h2 = Some(conn.clone());
-                    let offers = origin
-                        .waiters
-                        .drain(..)
-                        .map(|waiter| (waiter.giver, Ok(place(&conn))))
+                    let offers = std::mem::take(&mut origin.waiters)
+                        .into_values()
+                        .map(|giver| (giver, Ok(place(&conn))))
                         .collect();
                     (offers, None, true)
                 }
@@ -514,10 +509,7 @@ impl Pool {
                         *next_waiter += 1;
                         let (giver, taker) = handoff();
                         let start = origin.connecting.is_none();
-                        origin
-                            .connecting
-                            .get_or_insert_default()
-                            .push(Waiter { id, giver });
+                        origin.connecting.get_or_insert_default().insert(id, giver);
                         NextH2::Wait { id, taker, start }
                     }
                 };
@@ -594,13 +586,13 @@ impl Pool {
             // Places taken under the lock, so no hop that finds the
             // connection gets ahead of these.
             let offers: Vec<_> = waiters
-                .into_iter()
-                .map(|waiter| {
+                .into_values()
+                .map(|giver| {
                     let offer = match &result {
                         Ok(conn) => Ok((conn.clone(), conn.link.gate.take())),
                         Err(failure) => Err(*failure),
                     };
-                    (waiter.giver, offer)
+                    (giver, offer)
                 })
                 .collect();
             state.tidy(&key);
@@ -650,7 +642,12 @@ impl Pool {
     fn connect_waiters(&self, uri: &Uri) -> Option<usize> {
         let key = super::origin(uri)?;
         let state = self.lock();
-        state.origins.get(&key)?.connecting.as_ref().map(Vec::len)
+        state
+            .origins
+            .get(&key)?
+            .connecting
+            .as_ref()
+            .map(BTreeMap::len)
     }
 
     /// How many takes the gate of the HTTP/2 connection stored for `uri`'s
@@ -715,14 +712,14 @@ impl State {
     fn place(&mut self, key: Key, mut conn: H1Conn) -> bool {
         let origin = self.origins.entry(key.clone()).or_default();
         let stored = loop {
-            let Some(waiter) = origin.waiters.pop_front() else {
+            let Some((_, giver)) = origin.waiters.pop_first() else {
                 origin.idle.push(Idle {
                     conn,
                     since: Instant::now(),
                 });
                 break true;
             };
-            match waiter.giver.give(Ok(Lent::H1(conn))) {
+            match giver.give(Ok(Lent::H1(conn))) {
                 Ok(()) => break false,
                 // The hop stopped waiting, so the next one gets it.
                 Err(offer) => match offer.ok().and_then(Lent::h1) {
@@ -762,16 +759,13 @@ impl Origin {
 
     /// Takes the waiter `id` out of the queue, if it is still there.
     fn take_waiter(&mut self, id: u64) -> Option<Giver<Offer>> {
-        let at = self.waiters.iter().position(|waiter| waiter.id == id)?;
-        self.waiters.remove(at).map(|waiter| waiter.giver)
+        self.waiters.remove(&id)
     }
 
     /// Takes the waiter `id` out of the hops waiting on the `http2` connect
-    /// in progress, if it is still there. The list stays, even empty.
+    /// in progress, if it is still there. The map stays, even empty.
     fn take_connect_waiter(&mut self, id: u64) -> Option<Giver<Connected>> {
-        let waiting = self.connecting.as_mut()?;
-        let at = waiting.iter().position(|waiter| waiter.id == id)?;
-        Some(waiting.remove(at).giver)
+        self.connecting.as_mut()?.remove(&id)
     }
 
     /// Takes out the HTTP/2 connection if it can't take a stream: it is
@@ -1413,6 +1407,41 @@ mod tests {
         assert_eq!(pool.origins(), 0);
         pool.put(key, conn);
         assert_eq!(pool.origins(), 1);
+    }
+
+    /// Ruling R119. A hop that stops waiting leaves by its wait ID, and a
+    /// connection returned goes to the longest-waiting hop left: of three
+    /// hops queued in turn, the first is forgotten while its taker is still
+    /// there, so it would take the connection if it were still queued, and
+    /// is let go; the second gets the connection, and the third still waits.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_returned_connection_goes_to_the_longest_waiting_hop_left() {
+        let (addr, _) = spawn_counted(HttpVersion::Http1).await;
+        let pool = pool(HttpVersion::Http1);
+        let uri: Uri = format!("http://{addr}/").parse().unwrap();
+        let key = crate::client::origin(&uri).unwrap();
+        let mut waits: Vec<_> = (0..3)
+            .map(|_| match pool.take_or_wait(&key) {
+                Next::Wait(id, taker) => (id, taker),
+                _ => panic!("the origin has no connection"),
+            })
+            .collect();
+        let (first, mut forgotten) = waits.remove(0);
+        pool.forget(&key, first);
+        let let_go = poll_once(&mut forgotten).await;
+        assert!(matches!(let_go, Poll::Ready(None)), "the first is let go");
+
+        pool.put(key.clone(), returned(HttpVersion::Http1, addr).await);
+        let given = poll_once(&mut waits[0].1).await;
+        assert!(
+            matches!(given, Poll::Ready(Some(Ok(super::Lent::H1(_))))),
+            "the second hop gets the connection"
+        );
+        assert!(
+            poll_once(&mut waits[1].1).await.is_pending(),
+            "the third waits"
+        );
+        assert_eq!(pool.origins(), 1, "the third is still queued");
     }
 
     /// Codex's case, set up: under `version`, a hop to [`HELD`] waits on a
