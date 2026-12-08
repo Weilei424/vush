@@ -130,13 +130,22 @@ pub(crate) fn add_ca_file(roots: &mut RootCertStore, path: &Path) -> Result<(), 
 }
 
 /// The file's bytes. No more than one byte past the bound is read. The path
-/// is opened once, without blocking (see [`open_to_read`]), and the file it
-/// opened must be a regular file: a directory, a named pipe or any other
-/// kind is `Unreadable` and never read. The check is on the opened file, not
-/// the path, so a path changed after the check can't put a pipe in its
-/// place, which would block the build.
+/// is opened once, with [`open_to_read`], which on Vush's targets neither
+/// waits nor takes a terminal, and the file it opened must be a regular
+/// file: a directory, a named pipe or any other kind is `Unreadable` and
+/// never read. The check and the read are on the opened file, and the path
+/// isn't looked up again, so a path changed after the open changes neither.
 fn read_ca_file(path: &Path) -> Result<Vec<u8>, CaFileProblem> {
-    let file = open_to_read(path).map_err(problem)?;
+    read_ca_file_with(path, open_to_read)
+}
+
+/// [`read_ca_file`] with the open passed in, so a test can open something
+/// other than what the path names.
+fn read_ca_file_with(
+    path: &Path,
+    open: impl FnOnce(&Path) -> io::Result<File>,
+) -> Result<Vec<u8>, CaFileProblem> {
+    let file = open(path).map_err(problem)?;
     if !file.metadata().map_err(problem)?.is_file() {
         return Err(CaFileProblem::Unreadable);
     }
@@ -152,8 +161,11 @@ fn read_ca_file(path: &Path) -> Result<Vec<u8>, CaFileProblem> {
 
 /// Opens `path` to read. On Linux on x86_64 and arm64 and on macOS, Vush's
 /// targets, it opens with `O_NONBLOCK`, so a named pipe with no writer opens
-/// at once instead of waiting for one. Reading a regular file is the same
-/// with the flag. On other targets, opening a pipe can wait.
+/// at once instead of waiting for one, and with `O_NOCTTY`, so a terminal it
+/// opens never becomes Vush's controlling terminal: on Linux, opening a
+/// terminal that no session has can otherwise make it one when Vush leads a
+/// session that has none. Reading a regular file is the same with both
+/// flags. On other targets, neither is set.
 fn open_to_read(path: &Path) -> io::Result<File> {
     let mut options = OpenOptions::new();
     options.read(true);
@@ -166,22 +178,34 @@ fn open_to_read(path: &Path) -> io::Result<File> {
     ))]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(O_NONBLOCK);
+        options.custom_flags(O_NONBLOCK | O_NOCTTY);
     }
     options.open(path)
 }
 
 /// `O_NONBLOCK` from the C library's `<fcntl.h>` on Linux on x86_64 and
-/// arm64, which std doesn't name. Vush takes no C library crate for one flag.
+/// arm64, which std doesn't name. Vush takes no C library crate for two
+/// flags.
 #[cfg(all(
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 const O_NONBLOCK: i32 = 0o4000;
 
+/// `O_NOCTTY` from `<fcntl.h>` on Linux on x86_64 and arm64.
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+const O_NOCTTY: i32 = 0o400;
+
 /// `O_NONBLOCK` from `<fcntl.h>` on macOS.
 #[cfg(target_os = "macos")]
 const O_NONBLOCK: i32 = 0x4;
+
+/// `O_NOCTTY` from `<fcntl.h>` on macOS.
+#[cfg(target_os = "macos")]
+const O_NOCTTY: i32 = 0x2_0000;
 
 /// A missing file is `NotFound`. Any other error is `Unreadable`.
 fn problem(error: io::Error) -> CaFileProblem {
@@ -362,12 +386,12 @@ mod tests {
         }
     }
 
-    /// Ruling R115. The path is opened once, without blocking, and only the
-    /// opened file is checked, so a named pipe, which a path changed after a
-    /// check could be, is `Unreadable` at once rather than waiting for a
-    /// writer. The read runs on a thread of its own, and a writer, opened
-    /// without blocking, releases an open that waits, so a failing check
-    /// fails rather than hangs.
+    /// Ruling R115. Opening a named pipe doesn't wait for a writer, so the
+    /// pipe is `Unreadable` at once. A check on the path would refuse this
+    /// pipe too, since it is one from the start; the next test shows the
+    /// check is on the opened file. The read runs on a thread of its own,
+    /// and a writer, opened without blocking, releases an open that waits,
+    /// so an open that blocks fails rather than hangs.
     #[cfg(any(
         target_os = "macos",
         all(
@@ -401,6 +425,30 @@ mod tests {
                 .open(&path);
         }
         assert_eq!(got, Ok((Err(CaFileProblem::Unreadable), 1)));
+    }
+
+    /// Ruling R116. The file that is checked is the one that is read, and
+    /// neither is looked up again by its path. Each open stands in for a path
+    /// that changes: the first opens a device while the path still names a
+    /// regular file, as when the path changes between a check and the open,
+    /// and `/dev/null` reads as empty, so a check on the path would let it
+    /// through; the second puts another file at the path once it has opened
+    /// it, so reading the path again would get the other file's bytes.
+    #[cfg(unix)]
+    #[test]
+    fn the_opened_file_is_checked_and_read_not_its_path() {
+        let dir = TempDir::new();
+        let path = dir.write("ca.pem", b"opened");
+        let device = read_ca_file_with(&path, |_| open_to_read(Path::new("/dev/null")));
+        assert_eq!(device, Err(CaFileProblem::Unreadable));
+        let other = dir.write("other.pem", b"other");
+        let swapped = read_ca_file_with(&path, |path| {
+            let file = open_to_read(path)?;
+            std::fs::rename(&other, path)?;
+            Ok(file)
+        });
+        assert_eq!(swapped, Ok(b"opened".to_vec()));
+        assert_eq!(std::fs::read(&path).unwrap(), b"other");
     }
 
     #[test]
