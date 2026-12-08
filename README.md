@@ -37,7 +37,11 @@ cargo run -p vush -- validate examples/smoke.yaml
 
 ## Development
 
-Prerequisite: [rustup](https://rustup.rs). The pinned toolchain (Rust 1.99.1 with rustfmt and clippy) installs automatically from `rust-toolchain.toml` the first time you run `cargo` in the repository.
+Prerequisites:
+
+- [rustup](https://rustup.rs). The pinned toolchain (Rust 1.99.1 with rustfmt and clippy) installs automatically from `rust-toolchain.toml` the first time you run `cargo` in the repository.
+- On Linux, `python3` and `setsid` from util-linux on `PATH`. One test runs both to load a fresh terminal as a CA file in a new session, and it fails if either is missing.
+- `mkfifo` on `PATH`, which macOS and Linux distributions ship. One test makes a named pipe with it, and it fails if `mkfifo` is missing.
 
 Checks (the same commands CI runs):
 
