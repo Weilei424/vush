@@ -435,6 +435,11 @@ fn stalled_gzip(stream: TcpStream) -> BoxFuture {
 /// server sends a whole gzip stream and then stalls, so the hop can only end
 /// at its deadline. It doesn't show that decoding itself is preempted: the
 /// unit test of `settle` pins the rule for an outcome reached late.
+///
+/// It runs on the real clock: the server can't see the client read the head,
+/// so there is nothing to wait for before a frozen clock could move. A thread
+/// stalled longer than the deadline before the hop reaches `body` would fail
+/// it in `headers`.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_decoded_body_cut_by_the_deadline_is_a_timeout() {
     let addr = spawn_raw(stalled_gzip).await;
