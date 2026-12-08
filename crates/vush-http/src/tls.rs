@@ -451,6 +451,74 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), b"other");
     }
 
+    /// Ruling R117. On Linux, a session leader that has no controlling
+    /// terminal can take a terminal that no session has by opening it without
+    /// `O_NOCTTY`. The test runs itself again as such a leader: Python opens
+    /// a fresh pseudo-terminal and passes its path on, and `setsid` makes the
+    /// leader, which loads the terminal as its CA file. `/dev/tty` opens only
+    /// for a process that has a controlling terminal. Last, the leader opens
+    /// the terminal without `O_NOCTTY` and checks that `/dev/tty` then opens,
+    /// so a setup in which the terminal can't be taken fails too. The leader
+    /// writes a file once its checks pass, so a run that matched no test
+    /// can't pass.
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
+    fn loading_a_terminal_never_makes_it_the_controlling_terminal() {
+        const TERMINAL: &str = "VUSH_TEST_TERMINAL";
+        const CHECKED: &str = "VUSH_TEST_TERMINAL_CHECKED";
+        if let (Some(terminal), Some(checked)) =
+            (std::env::var_os(TERMINAL), std::env::var_os(CHECKED))
+        {
+            assert!(File::open("/dev/tty").is_err(), "the leader has a terminal");
+            let mut roots = one_root();
+            let loaded = add_ca_file(&mut roots, Path::new(&terminal));
+            assert_eq!(loaded, Err(CaFileProblem::Unreadable));
+            assert!(File::open("/dev/tty").is_err(), "loading took the terminal");
+            // The same open without `O_NOCTTY` takes the terminal, so the
+            // check above can fail.
+            let taken = {
+                use std::os::unix::fs::OpenOptionsExt;
+                OpenOptions::new()
+                    .read(true)
+                    .custom_flags(O_NONBLOCK)
+                    .open(&terminal)
+            };
+            assert!(
+                taken.is_ok() && File::open("/dev/tty").is_ok(),
+                "the leader can't take the terminal"
+            );
+            std::fs::write(checked, b"").unwrap();
+            return;
+        }
+        const LEADER: &str = "import os, subprocess, sys
+master, terminal = os.openpty()
+os.environ[sys.argv[1]] = os.ttyname(terminal)
+os.close(terminal)
+sys.exit(subprocess.run(['setsid', '--wait', *sys.argv[2:]]).returncode)";
+        let dir = TempDir::new();
+        let checked = dir.0.join("checked");
+        let run = std::process::Command::new("python3")
+            .args(["-c", LEADER, TERMINAL])
+            .arg(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tls::tests::loading_a_terminal_never_makes_it_the_controlling_terminal",
+            ])
+            .env(CHECKED, &checked)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .expect("python3 runs");
+        assert!(
+            run.status.success() && checked.exists(),
+            "{}\n{}",
+            String::from_utf8_lossy(&run.stdout),
+            String::from_utf8_lossy(&run.stderr),
+        );
+    }
+
     #[test]
     fn every_certificate_in_a_file_is_added() {
         let dir = TempDir::new();
