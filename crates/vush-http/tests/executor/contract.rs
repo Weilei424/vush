@@ -1,7 +1,9 @@
 //! The `HttpExecutor` contract's eight points against the real executor, in
 //! order. A point already covered elsewhere has a pointer to its tests.
 
+use std::future::Future;
 use std::path::Path;
+use std::pin::pin;
 use std::sync::Arc;
 use std::task::Poll;
 use std::time::Duration;
@@ -14,17 +16,18 @@ use vush_core::runner::run_attempt;
 use vush_http::Executor;
 
 use crate::common::{
-    BODY_DELAY, CountingListener, CountingServer, DropAt, Dropper, Echo, HEAD_DELAY, LOCALHOST,
-    MIB, NO_DIR, RealClock, TIMEOUT, TestCa, after_two_arrivals, bad_content_length, both_framings,
-    close_after_head, early_hints_then_ok, echo, executor, failure, garbage_status, get,
-    h2_16_103s_then_200, h2_101_alone, h2_101_then_200, h2_103_then_200,
+    BODY_DELAY, CountingListener, CountingServer, DropAt, Dropper, Echo, Frozen, HEAD_DELAY,
+    LOCALHOST, MIB, NO_DIR, RealClock, TIMEOUT, TestCa, after_two_arrivals, bad_content_length,
+    both_framings, close_after_head, early_hints_then_ok, echo, executor, expire, failure,
+    garbage_status, get, h2_16_103s_then_200, h2_101_alone, h2_101_then_200, h2_103_then_200,
     h2_103s_split_by_the_upload, h2_1000_103s_then_200, h2_data_on_stream_zero,
     h2_goaway_before_response, http_reply_to_tls, method, pairs, poll_once, redirecting,
-    refused_port, response, send, send_within, settings, short_body_then_close, silent_after_head,
-    slow_reply, spawn_h1, spawn_h1_dropper, spawn_h2_17_103s_then_an_ended_200,
-    spawn_h2_101_on_an_open_stream, spawn_h2_103s_alone, spawn_h2_dropper, spawn_h2_mover,
-    spawn_h2_mover_tls, spawn_h2_silent_on_stream_3, spawn_raw, spawn_tls, spawn_upload_staller,
-    switching_protocols, switching_protocols_bare, trusting, two_content_lengths,
+    refused_port, response, send, send_within, settings, short_body_then_close, spawn_h1,
+    spawn_h1_dropper, spawn_h2_17_103s_then_an_ended_200, spawn_h2_101_on_an_open_stream,
+    spawn_h2_103s_alone, spawn_h2_dropper, spawn_h2_mover, spawn_h2_mover_tls,
+    spawn_h2_silent_on_stream_3, spawn_raw, spawn_silent_after_head, spawn_slow_reply, spawn_tls,
+    spawn_upload_staller, switching_protocols, switching_protocols_bare, trusting,
+    two_content_lengths, until,
 };
 
 // ---- Point 1: one hop per call ----
@@ -293,14 +296,20 @@ async fn an_http2_101_is_never_the_hops_response() {
 //
 // See also the stage timeouts in `failures.rs`.
 
-#[tokio::test(flavor = "multi_thread")]
+/// The server's two waits are on a frozen clock, and the test moves it past
+/// each once the server has started it.
+#[tokio::test(start_paused = true)]
 async fn a_slow_response_still_succeeds_and_times_its_parts() {
-    let addr = spawn_raw(slow_reply).await;
-    let hop = send(
-        &executor(HttpVersion::Http1),
-        &get(format!("http://{addr}/")),
-    )
-    .await;
+    let _frozen = Frozen::new();
+    let mut server = spawn_slow_reply().await;
+    let executor = executor(HttpVersion::Http1);
+    let request = get(format!("http://{}/", server.addr));
+    let mut hop = pin!(send(&executor, &request));
+    until(&mut hop, server.waiting()).await;
+    tokio::time::advance(HEAD_DELAY).await;
+    until(&mut hop, server.waiting()).await;
+    tokio::time::advance(BODY_DELAY).await;
+    let hop = hop.await;
     assert_eq!(response(&hop).body, b"helloworld");
     let to_headers = hop.timing.to_headers.expect("the head arrived");
     assert!(to_headers >= HEAD_DELAY, "{to_headers:?}");
@@ -316,15 +325,13 @@ async fn a_slow_response_still_succeeds_and_times_its_parts() {
 /// fails as `timeout` in `headers`, no sooner than its deadline, and the
 /// next hop reuses the connection and gets its response.
 ///
-/// A warm-up hop sets the connection up first, under the usual timeout, so
-/// the timed hop's 300 ms deadline holds only its hand-over to h2 on a
-/// ready connection and its wait for the head, never the connect or the
-/// server's `SETTINGS`: a server slow to set the connection up can't fail
-/// it in `connect`. What is left: a thread stalled longer than the deadline
-/// between the hop's start and its hand-over would still fail it in
-/// `connect`.
-#[tokio::test(flavor = "multi_thread")]
+/// A warm-up hop sets the connection up first. The clock is frozen, and the
+/// test moves it to the timed hop's deadline only once the server has read
+/// that hop's request on stream 3, so the hop was in `headers` by then,
+/// however slow the connect, the server or the test's thread.
+#[tokio::test(start_paused = true)]
 async fn an_http2_hop_with_no_head_times_out_in_headers_and_spares_the_connection() {
+    let _frozen = Frozen::new();
     let mut server = spawn_h2_silent_on_stream_3().await;
     let executor = executor(HttpVersion::Http2);
     let request = get(format!("http://{}/", server.addr));
@@ -335,25 +342,14 @@ async fn an_http2_hop_with_no_head_times_out_in_headers_and_spares_the_connectio
 
     // On stream 3, which the server never answers.
     let timeout = Duration::from_millis(300);
-    let short = send_within(&executor, &request, timeout);
-    // A guard against a hang, not a timing.
-    let timed = tokio::time::timeout(TIMEOUT, short)
-        .await
-        .expect("the hop ended at its timeout");
+    let mut short = pin!(send_within(&executor, &request, timeout));
+    until(&mut short, server.opened()).await;
+    let timed = expire(short, timeout).await;
     assert_eq!(
         failure(&timed),
         (FailureKind::Timeout, FailureStage::Headers)
     );
     assert!(timed.timing.total >= timeout, "{:?}", timed.timing);
-    // Waited for once the hop has ended, not raced against it: the hop's
-    // 300 ms may run out before the server's task gets to read stream 3,
-    // and a hop that rightly timed out in `headers` must not fail the test
-    // for that. Once h2 has taken a request, it sends its `HEADERS` even if
-    // the hop is dropped first, so the server reads them either way.
-    // A guard against a hang, not a timing.
-    tokio::time::timeout(TIMEOUT, server.opened())
-        .await
-        .expect("the server read the request on stream 3");
 
     let next = send(&executor, &request).await;
     let got = response(&next);
@@ -364,28 +360,24 @@ async fn an_http2_hop_with_no_head_times_out_in_headers_and_spares_the_connectio
     assert_eq!(next.connection, warm_up.connection);
 }
 
-#[tokio::test(flavor = "multi_thread")]
+/// The clock is frozen, and the test moves it to the hop's deadline only
+/// once the server has read part of the declared body and stopped reading,
+/// so the body was being sent. Loopback socket buffers hold far less than
+/// the other 31 MiB, so the upload was still incomplete.
+#[tokio::test(start_paused = true)]
 async fn a_stalled_upload_times_out_in_headers() {
+    let _frozen = Frozen::new();
     let mut staller = spawn_upload_staller().await;
     let mut request = get(format!("http://{}/", staller.addr));
     request.method = method("POST");
     request.body = Some(HttpBody::Text("x".repeat(32 << 20)));
     let timeout = Duration::from_millis(500);
 
-    let hop = send_within(&executor(HttpVersion::Http1), &request, timeout).await;
+    let executor = executor(HttpVersion::Http1);
+    let mut hop = pin!(send_within(&executor, &request, timeout));
+    let stopped = until(&mut hop, staller.stopped()).await;
+    let hop = expire(hop, timeout).await;
 
-    // Checked first: it tells a slow connect apart from a stalled upload.
-    // The server had read part of the declared body, and had stopped
-    // reading, when the hop ended, so the body was being sent. Loopback
-    // socket buffers hold far less than the other 31 MiB, so the upload was
-    // still incomplete.
-    let stopped = staller.stopped().unwrap_or_else(|| {
-        panic!(
-            "the server read no body: {:?}, {:?}",
-            failure(&hop),
-            hop.timing
-        )
-    });
     assert_eq!(stopped.declared, 32 << 20);
     assert!(stopped.read >= MIB, "{}", stopped.read);
     assert_eq!(failure(&hop), (FailureKind::Timeout, FailureStage::Headers));
@@ -409,8 +401,29 @@ fn http1_executor_with_timeout(limit: Duration) -> Executor {
     .unwrap()
 }
 
-#[tokio::test(flavor = "multi_thread")]
+/// Advances a frozen clock by `limit` at a time until `future` ends, at most
+/// `steps` times, and then waits for it to end. A connection's stall limit
+/// counts from its write's first wait, which neither the server nor the hop
+/// shows, so a test can't wait for that wait to begin and then advance once.
+/// Each advance lets the connection's task run, so a write that waits by one
+/// step has run out of time by the next.
+async fn step<F: Future + Unpin>(mut future: F, limit: Duration, steps: u32) -> F::Output {
+    for _ in 0..steps {
+        tokio::time::advance(limit).await;
+        if let Poll::Ready(output) = poll_once(&mut future).await {
+            return output;
+        }
+    }
+    future.await
+}
+
+/// The clock is frozen. Once the server has stopped reading, the test moves
+/// it to the hop's deadline, which is also the limit, and then on two limits
+/// more, a limit at a time (see [`step`]), before the server reads again:
+/// it can't see the client close without reading.
+#[tokio::test(start_paused = true)]
 async fn a_stalled_upload_closes_its_connection() {
+    let _frozen = Frozen::new();
     let mut staller = spawn_upload_staller().await;
     let mut request = get(format!("http://{}/", staller.addr));
     request.method = method("POST");
@@ -419,29 +432,36 @@ async fn a_stalled_upload_closes_its_connection() {
     let limit = Duration::from_millis(500);
     let executor = http1_executor_with_timeout(limit);
 
-    let hop = send_within(&executor, &request, limit).await;
+    let mut hop = pin!(send_within(&executor, &request, limit));
+    until(&mut hop, staller.stopped()).await;
+    let hop = expire(hop, limit).await;
     assert_eq!(failure(&hop), (FailureKind::Timeout, FailureStage::Headers));
 
-    // The server can't see the client close without reading, so it waits
-    // past the limit before it reads again.
-    tokio::time::sleep(2 * limit).await;
-    let total = tokio::time::timeout(TIMEOUT, staller.rest())
-        .await
-        .expect("the client closed the connection");
+    for _ in 0..2 {
+        tokio::time::advance(limit).await;
+    }
+    let total = staller.rest().await;
     assert!(total < 32 << 20, "{total}");
 }
 
-#[tokio::test(flavor = "multi_thread")]
+/// The clock is frozen. Once the server has stopped reading, the test moves
+/// it on a limit at a time (see [`step`]) until the hop ends. It ends by its
+/// 5 s deadline, 17 steps, at the latest.
+#[tokio::test(start_paused = true)]
 async fn a_stalled_write_past_the_limit_is_a_timeout() {
+    let _frozen = Frozen::new();
     // A lone executor whose `http.timeout`, and so its limit, is 300 ms,
     // sending with 5 s: only a caller outside a plan can do that.
-    let staller = spawn_upload_staller().await;
+    let mut staller = spawn_upload_staller().await;
     let mut request = get(format!("http://{}/", staller.addr));
     request.method = method("POST");
     request.body = Some(HttpBody::Text("x".repeat(32 << 20)));
-    let executor = http1_executor_with_timeout(Duration::from_millis(300));
+    let limit = Duration::from_millis(300);
+    let executor = http1_executor_with_timeout(limit);
 
-    let hop = send_within(&executor, &request, Duration::from_secs(5)).await;
+    let mut hop = pin!(send_within(&executor, &request, Duration::from_secs(5)));
+    until(&mut hop, staller.stopped()).await;
+    let hop = step(hop, limit, 17).await;
     assert_eq!(
         hop.outcome.as_ref().expect_err("the write stalled"),
         &Failure {
@@ -488,8 +508,11 @@ fn failed(hop: &HttpHop) -> &Failure {
     hop.outcome.as_ref().expect_err("the hop should fail")
 }
 
-#[tokio::test(flavor = "multi_thread")]
+/// The clock is frozen, so the `timeout` row's hop runs out of time only
+/// once the server has read its request.
+#[tokio::test(start_paused = true)]
 async fn every_failure_kind_has_a_real_cause() {
+    let _frozen = Frozen::new();
     let mut covered = Vec::new();
 
     // `invalid_request`: a header value with a control character reaches
@@ -544,13 +567,13 @@ async fn every_failure_kind_has_a_real_cause() {
     );
 
     // `timeout`: the server reads the request and says nothing.
-    let addr = spawn_raw(silent_after_head).await;
-    let hop = send_within(
-        &executor(HttpVersion::Auto),
-        &get(format!("http://{addr}/")),
-        Duration::from_millis(300),
-    )
-    .await;
+    let mut silent = spawn_silent_after_head().await;
+    let auto = executor(HttpVersion::Auto);
+    let request = get(format!("http://{}/", silent.addr));
+    let timeout = Duration::from_millis(300);
+    let mut hop = pin!(send_within(&auto, &request, timeout));
+    until(&mut hop, silent.head_read()).await;
+    let hop = expire(hop, timeout).await;
     row(
         &mut covered,
         FailureKind::Timeout,
@@ -953,8 +976,9 @@ async fn a_dropped_hop_takes_the_setup_of_the_connection_it_was_moved_to() {
     assert!(next.timing.setup.is_none());
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(start_paused = true)]
 async fn a_moved_hop_that_times_out_while_connecting_again_is_in_connect() {
+    let _frozen = Frozen::new();
     let ca = TestCa::generate();
     let mut mover = spawn_h2_mover_tls(&ca).await;
     let request = get(format!("https://{}/", mover.addr));
@@ -977,13 +1001,16 @@ async fn a_moved_hop_that_times_out_while_connecting_again_is_in_connect() {
     }
     let mut pending = Box::pin(executor.send(&mut two, &request, TIMEOUT));
     assert!(matches!(poll_once(&mut pending).await, Poll::Pending));
-    let mut moved = Box::pin(executor.send(&mut three, &request, Duration::from_secs(1)));
+    let timeout = Duration::from_secs(1);
+    let mut moved = Box::pin(executor.send(&mut three, &request, timeout));
     assert!(matches!(poll_once(&mut moved).await, Poll::Pending));
     mover.cut();
 
     // `moved` goes to a new connection, whose handshake never ends, so it
-    // runs out of time while connecting again.
-    let hop = moved.await;
+    // runs out of time while connecting again. The clock is frozen, and
+    // moves to its deadline once the new connection has reached the server.
+    until(&mut moved, mover.reconnected()).await;
+    let hop = expire(moved, timeout).await;
     assert_eq!(failure(&hop), (FailureKind::Timeout, FailureStage::Connect));
     assert_eq!(hop.connection, None);
     assert!(hop.timing.setup.is_none());
@@ -991,8 +1018,11 @@ async fn a_moved_hop_that_times_out_while_connecting_again_is_in_connect() {
     drop((pending, holding));
 }
 
-#[tokio::test(flavor = "multi_thread")]
+/// The clock is frozen, and moves to the two hops' deadline once both wait
+/// at the gate.
+#[tokio::test(start_paused = true)]
 async fn hops_waiting_for_a_free_stream_are_in_connect() {
+    let _frozen = Frozen::new();
     let mut mover = spawn_h2_mover().await;
     let request = get(format!("http://{}/", mover.addr));
     let executor = executor(HttpVersion::Http2);
@@ -1018,7 +1048,8 @@ async fn hops_waiting_for_a_free_stream_are_in_connect() {
     assert!(matches!(poll_once(&mut given).await, Poll::Pending));
     let mut queued = Box::pin(executor.send(&mut three, &request, timeout));
     assert!(matches!(poll_once(&mut queued).await, Poll::Pending));
-    let (given, queued) = tokio::join!(given, queued);
+    let both = pin!(async { tokio::join!(given, queued) });
+    let (given, queued) = expire(both, timeout).await;
 
     for hop in [&given, &queued] {
         assert_eq!(failure(hop), (FailureKind::Timeout, FailureStage::Connect));
@@ -1028,8 +1059,9 @@ async fn hops_waiting_for_a_free_stream_are_in_connect() {
     drop(holding);
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(start_paused = true)]
 async fn a_hop_handed_back_by_a_goaway_times_out_in_connect() {
+    let _frozen = Frozen::new();
     let ca = TestCa::generate();
     let mut mover = spawn_h2_mover_tls(&ca).await;
     let request = get(format!("https://{}/", mover.addr));
@@ -1052,13 +1084,17 @@ async fn a_hop_handed_back_by_a_goaway_times_out_in_connect() {
     }
     let mut pending = Box::pin(executor.send(&mut two, &request, TIMEOUT));
     assert!(matches!(poll_once(&mut pending).await, Poll::Pending));
-    let mut moved = Box::pin(executor.send(&mut three, &request, Duration::from_secs(1)));
+    let timeout = Duration::from_secs(1);
+    let mut moved = Box::pin(executor.send(&mut three, &request, timeout));
     assert!(matches!(poll_once(&mut moved).await, Poll::Pending));
     mover.goaway();
 
     // `moved` goes to a new connection, whose handshake never ends, while
-    // the draining connection stays open for the held stream.
-    let hop = moved.await;
+    // the draining connection stays open for the held stream. The clock is
+    // frozen, and moves to its deadline once the new connection has reached
+    // the server.
+    until(&mut moved, mover.reconnected()).await;
+    let hop = expire(moved, timeout).await;
     assert_eq!(failure(&hop), (FailureKind::Timeout, FailureStage::Connect));
     assert_eq!(hop.connection, None);
     assert!(hop.timing.setup.is_none());
@@ -1070,8 +1106,9 @@ async fn a_hop_handed_back_by_a_goaway_times_out_in_connect() {
     drop((pending, holding));
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(start_paused = true)]
 async fn a_late_replacement_failure_is_a_timeout_in_connect() {
+    let _frozen = Frozen::new();
     let ca = TestCa::generate();
     let mut mover = spawn_h2_mover_tls(&ca).await;
     let request = get(format!("https://{}/", mover.addr));
@@ -1092,7 +1129,8 @@ async fn a_late_replacement_failure_is_a_timeout_in_connect() {
     }
     let mut pending = Box::pin(executor.send(&mut two, &request, TIMEOUT));
     assert!(matches!(poll_once(&mut pending).await, Poll::Pending));
-    let mut moved = Box::pin(executor.send(&mut three, &request, Duration::from_secs(1)));
+    let timeout = Duration::from_secs(1);
+    let mut moved = Box::pin(executor.send(&mut three, &request, timeout));
     assert!(matches!(poll_once(&mut moved).await, Poll::Pending));
     mover.cut();
     tokio::select! {
@@ -1101,11 +1139,14 @@ async fn a_late_replacement_failure_is_a_timeout_in_connect() {
         () = mover.reconnected() => {}
     }
 
-    // Stop polling `moved` until its deadline has passed, then fail the new
-    // connection's handshake.
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    // Stop polling `moved` until its deadline has passed, on the frozen
+    // clock, then fail the new connection's handshake. The client closes
+    // its side once its handshake has failed, in the same poll of the
+    // connect's task, so the failure is ready by the time the server sees
+    // the close.
+    tokio::time::advance(timeout).await;
     mover.close_held();
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    mover.held_closed().await;
     // The next poll finds the failed handshake ready, after the deadline.
     let hop = moved.await;
 
