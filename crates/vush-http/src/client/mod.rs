@@ -162,7 +162,7 @@ impl Hop<'_> {
     /// Whether the hop's deadline has passed, so it must hand nothing over.
     fn expired(&self) -> bool {
         self.deadline
-            .is_some_and(|deadline| Instant::now() >= deadline)
+            .is_some_and(|deadline| crate::clock::now() >= deadline)
     }
 }
 
@@ -444,7 +444,7 @@ impl Pool {
                 let Some(pool) = Pool::upgrade(&sweeping.pool) else {
                     return;
                 };
-                pool.sweep(Instant::now());
+                pool.sweep(crate::clock::now());
             }
         });
     }
