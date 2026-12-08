@@ -7,7 +7,7 @@
 //! cache of its own.
 
 use std::ffi::OsString;
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::io::{self, Read};
 use std::path::Path;
 use std::sync::Arc;
@@ -129,22 +129,59 @@ pub(crate) fn add_ca_file(roots: &mut RootCertStore, path: &Path) -> Result<(), 
     Ok(())
 }
 
-/// The file's bytes. No more than one byte past the bound is read. A path
-/// that isn't a regular file, such as a directory or a named pipe, is
-/// `Unreadable` and never opened, so it can't block the build.
+/// The file's bytes. No more than one byte past the bound is read. The path
+/// is opened once, without blocking (see [`open_to_read`]), and the file it
+/// opened must be a regular file: a directory, a named pipe or any other
+/// kind is `Unreadable` and never read. The check is on the opened file, not
+/// the path, so a path changed after the check can't put a pipe in its
+/// place, which would block the build.
 fn read_ca_file(path: &Path) -> Result<Vec<u8>, CaFileProblem> {
-    if !std::fs::metadata(path).map_err(problem)?.is_file() {
+    let file = open_to_read(path).map_err(problem)?;
+    if !file.metadata().map_err(problem)?.is_file() {
         return Err(CaFileProblem::Unreadable);
     }
     let mut pem = Vec::new();
-    File::open(path)
-        .and_then(|file| file.take(MAX_CA_FILE_BYTES + 1).read_to_end(&mut pem))
+    file.take(MAX_CA_FILE_BYTES + 1)
+        .read_to_end(&mut pem)
         .map_err(problem)?;
     if pem.len() as u64 > MAX_CA_FILE_BYTES {
         return Err(CaFileProblem::TooLarge);
     }
     Ok(pem)
 }
+
+/// Opens `path` to read. On Linux on x86_64 and arm64 and on macOS, Vush's
+/// targets, it opens with `O_NONBLOCK`, so a named pipe with no writer opens
+/// at once instead of waiting for one. Reading a regular file is the same
+/// with the flag. On other targets, opening a pipe can wait.
+fn open_to_read(path: &Path) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(any(
+        target_os = "macos",
+        all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
+    ))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(O_NONBLOCK);
+    }
+    options.open(path)
+}
+
+/// `O_NONBLOCK` from the C library's `<fcntl.h>` on Linux on x86_64 and
+/// arm64, which std doesn't name. Vush takes no C library crate for one flag.
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+const O_NONBLOCK: i32 = 0o4000;
+
+/// `O_NONBLOCK` from `<fcntl.h>` on macOS.
+#[cfg(target_os = "macos")]
+const O_NONBLOCK: i32 = 0x4;
 
 /// A missing file is `NotFound`. Any other error is `Unreadable`.
 fn problem(error: io::Error) -> CaFileProblem {
@@ -323,6 +360,47 @@ mod tests {
             assert_eq!(add_ca_file(&mut roots, &path), Err(problem), "{path:?}");
             assert_eq!(roots.len(), 1, "{path:?} changed the store");
         }
+    }
+
+    /// Ruling R115. The path is opened once, without blocking, and only the
+    /// opened file is checked, so a named pipe, which a path changed after a
+    /// check could be, is `Unreadable` at once rather than waiting for a
+    /// writer. The read runs on a thread of its own, and a writer, opened
+    /// without blocking, releases an open that waits, so a failing check
+    /// fails rather than hangs.
+    #[cfg(any(
+        target_os = "macos",
+        all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
+    ))]
+    #[test]
+    fn a_named_pipe_is_unreadable_at_once() {
+        let dir = TempDir::new();
+        let path = dir.0.join("pipe.pem");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&path)
+            .status()
+            .unwrap();
+        assert!(made.success(), "mkfifo failed");
+        let (done, read) = std::sync::mpsc::channel();
+        let reading = path.clone();
+        std::thread::spawn(move || {
+            let mut roots = one_root();
+            let _ = done.send((add_ca_file(&mut roots, &reading), roots.len()));
+        });
+        let got = read.recv_timeout(std::time::Duration::from_secs(5));
+        if got.is_err() {
+            // Opens without blocking too, so it fails rather than waits if
+            // the read ended meanwhile.
+            use std::os::unix::fs::OpenOptionsExt;
+            let _ = OpenOptions::new()
+                .write(true)
+                .custom_flags(O_NONBLOCK)
+                .open(&path);
+        }
+        assert_eq!(got, Ok((Err(CaFileProblem::Unreadable), 1)));
     }
 
     #[test]
