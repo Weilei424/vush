@@ -4,6 +4,7 @@
 
 use std::io::Write as _;
 use std::path::Path;
+use std::pin::pin;
 use std::time::Duration;
 
 use flate2::Compression;
@@ -16,10 +17,10 @@ use vush_core::runner::{StepPolicy, run_attempt, run_step};
 use vush_http::Executor;
 
 use crate::common::{
-    LOCALHOST, MIB, NO_DIR, RealClock, TIMEOUT, TestCa, close_after_head, echo, executor, failure,
-    garbage_status, get, hundred_and_one_headers, limited, one_503_then_gone, pairs, redirecting,
-    refused_port, reply, send, send_within, settings, silent_after_head, spawn_h1, spawn_raw,
-    spawn_tls, stalled_body, trusting,
+    Frozen, LOCALHOST, MIB, NO_DIR, RealClock, TIMEOUT, TestCa, close_after_head, echo, executor,
+    expire, failure, garbage_status, get, hundred_and_one_headers, limited, one_503_then_gone,
+    pairs, redirecting, refused_port, reply, send, send_within, settings, spawn_body_stall,
+    spawn_h1, spawn_raw, spawn_silent_after_head, spawn_tls, trusting, until,
 };
 
 const CANARY: &str = "vush-canary-7f3a";
@@ -174,26 +175,34 @@ async fn connect_and_tls_failures_never_show_the_canary() {
     .await;
 }
 
-#[tokio::test(flavor = "multi_thread")]
+/// The clock is frozen, and each hop runs out of time only once it has
+/// reached the stage it fails in: once the server has read its request, or
+/// has sent all it sends of the body.
+#[tokio::test(start_paused = true)]
 async fn timeouts_never_show_the_canary() {
+    let _frozen = Frozen::new();
     let short = Duration::from_millis(300);
-    let silent = spawn_raw(silent_after_head).await;
-    expect_failure(
-        &executor(HttpVersion::Auto),
-        &format!("http://{silent}"),
-        short,
-        (FailureKind::Timeout, FailureStage::Headers),
-    )
-    .await;
+    let mut silent = spawn_silent_after_head().await;
+    let executor = executor(HttpVersion::Auto);
+    for request in requests(&format!("http://{}", silent.addr)) {
+        assert_clean_text(&format!("{request:?}"));
+        let mut hop = pin!(send_within(&executor, &request, short));
+        until(&mut hop, silent.head_read()).await;
+        let hop = expire(hop, short).await;
+        assert_eq!(failure(&hop), (FailureKind::Timeout, FailureStage::Headers));
+        assert_clean(&hop);
+    }
 
-    let stalled = spawn_raw(stalled_body).await;
-    expect_failure(
-        &executor(HttpVersion::Auto),
-        &format!("http://{stalled}"),
-        short,
-        (FailureKind::Timeout, FailureStage::Body),
-    )
-    .await;
+    let mut stalled = spawn_body_stall().await;
+    let executor = crate::common::executor(HttpVersion::Auto);
+    for request in requests(&format!("http://{}", stalled.addr)) {
+        assert_clean_text(&format!("{request:?}"));
+        let mut hop = pin!(send_within(&executor, &request, short));
+        until(&mut hop, stalled.sent()).await;
+        let hop = expire(hop, short).await;
+        assert_eq!(failure(&hop), (FailureKind::Timeout, FailureStage::Body));
+        assert_clean(&hop);
+    }
 }
 
 fn gzip(data: &[u8]) -> Vec<u8> {
