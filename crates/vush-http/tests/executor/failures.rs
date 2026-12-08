@@ -18,7 +18,8 @@ use crate::common::{
     h2_204_of_length_0_with_data, h2_204_then_trailers, h2_204_with_data,
     h2_204_with_two_data_frames, h2_304_of_length_80_then_data,
     h2_304_of_length_80_then_protocol_reset, h2_304_then_trailers, h2_304_with_data,
-    h2_head_with_a_path_then_16_kib, h2_head_with_a_protocol_then_16_kib, h2_head_with_te_gzip,
+    h2_head_over_16_kib_with_a_protocol_in_one_frame, h2_head_with_a_path_then_16_kib,
+    h2_head_with_a_protocol_then_16_kib, h2_head_with_te_gzip,
     h2_head_with_te_gzip_split_inside_the_next_field, h2_no_error_reset_after_one_frame,
     h2_reset_after_one_frame, head_of_1_mb, head_of_len, head_of_the_buffer, header_values, hold,
     http10_to_close, hundred_and_one_headers, hundred_headers, limited, malformed_chunk, method,
@@ -1188,16 +1189,19 @@ async fn an_http2_head_of_16_kib_passes_and_one_byte_more_fails() {
     );
 }
 
-/// Ruling R111. h2 0.4.20 counts a head's size anew at each frame from the
-/// fields it has stored so far, `:path` included, but leaves `:protocol`
-/// out, so `:protocol` counts toward the 16 KiB only in its own frame.
-/// Both servers send `:status: 200` and a pseudo-header field counted as
-/// 8,192 bytes in a `HEADERS` frame, then `x-big` in a `CONTINUATION`, so
-/// that `:status` and `x-big` count 16,384. With `:protocol`, the head of
-/// 24 KiB in full passes, as h2 drops `:protocol` (R108). With `:path`,
-/// which h2 counts in every frame, it fails as `protocol` in `headers`, as
-/// the 16 KiB test's `/16385` does. An h2 that counts `:protocol` throughout
-/// fails this test.
+/// Rulings R111 and R112. h2 0.4.20 counts a head's size anew at each frame
+/// from the fields it has stored so far, `:path` included, but leaves
+/// `:protocol` out, so `:protocol` counts toward the 16 KiB only in its own
+/// frame. The first two servers send `:status: 200` and a pseudo-header field
+/// counted as 8,192 bytes in a `HEADERS` frame, then `x-big` in a
+/// `CONTINUATION`, so that `:status` and `x-big` count 16,384. With
+/// `:protocol`, the head of 24 KiB in full passes, as h2 drops `:protocol`
+/// (R108). With `:path`, which h2 counts in every frame, it fails as `protocol`
+/// in `headers`, as the 16 KiB test's `/16385` does. In one `HEADERS` frame,
+/// `:protocol` counts: a head of `:status`, the same `:protocol` and an `x-big`
+/// that count 16,385 fails the same way, though it counts 8,193 without
+/// `:protocol`. An h2 that counts `:protocol` throughout, or not at all, fails
+/// this test.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_http2_head_counts_its_protocol_field_only_in_its_own_frame() {
     let executor = executor(HttpVersion::Http2);
@@ -1210,12 +1214,9 @@ async fn an_http2_head_counts_its_protocol_field_only_in_its_own_frame() {
 
     let addr = spawn_raw(h2_head_with_a_path_then_16_kib).await;
     let hop = send(&executor, &get(format!("http://{addr}/"))).await;
-    assert_eq!(
-        hop.outcome,
-        Err(Failure {
-            kind: FailureKind::Protocol,
-            stage: FailureStage::Headers,
-            message: "the response broke HTTP rules",
-        })
-    );
+    assert_eq!(hop.outcome.err(), Some(broke_rules(FailureStage::Headers)));
+
+    let addr = spawn_raw(h2_head_over_16_kib_with_a_protocol_in_one_frame).await;
+    let hop = send(&executor, &get(format!("http://{addr}/"))).await;
+    assert_eq!(hop.outcome.err(), Some(broke_rules(FailureStage::Headers)));
 }
