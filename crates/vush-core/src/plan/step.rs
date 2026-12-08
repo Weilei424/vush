@@ -25,6 +25,19 @@ pub const MAX_REQUEST_HEADERS: usize = 256;
 /// a name `vush validate` passes can be sent.
 pub const MAX_HEADER_NAME_BYTES: usize = 65_535;
 
+/// Whether `url` starts with `http://` or `https://`, in any letter case,
+/// as a `url` and a `base_url` must. The plan checks a literal URL with it,
+/// and the HTTP executor a URL as a request resolves it, before a URL parser
+/// can read a spelling such as `https:host` or `http:/host` as
+/// `https://host/` or `http://host/`.
+pub fn has_http_scheme_prefix(url: &str) -> bool {
+    ["http://", "https://"].iter().any(|prefix| {
+        url.as_bytes()
+            .get(..prefix.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
+    })
+}
+
 /// Whether `value` is a host with an optional port, as a request's `Host`
 /// header must be. `value` is already trimmed of leading and trailing spaces
 /// and tabs. `vush validate` and the HTTP client both check a `Host` with
@@ -330,6 +343,34 @@ pub enum Scalar {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Ruling R114. The plan and the HTTP executor share this check, so a
+    /// URL a request resolves to passes only as its literal spelling would.
+    #[test]
+    fn a_url_needs_an_http_or_https_prefix_in_any_case() {
+        for url in [
+            "http://h",
+            "https://h/p",
+            "HTTP://H",
+            "Https://h",
+            "http://",
+        ] {
+            assert!(has_http_scheme_prefix(url), "{url:?}");
+        }
+        for url in [
+            "https:h",
+            "https:/h",
+            "http:\\\\h",
+            " http://h",
+            "\thttps://h",
+            "ftp://h",
+            "h",
+            "",
+            "http:",
+        ] {
+            assert!(!has_http_scheme_prefix(url), "{url:?}");
+        }
+    }
 
     #[test]
     fn step_defaults_match_schema() {
