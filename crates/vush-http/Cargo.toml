@@ -20,6 +20,7 @@ http-body-util = { workspace = true }
 # "server" is needed only for `hyper::Error::is_parse_too_large`.
 hyper = { workspace = true, features = ["client", "http1", "http2", "server"] }
 hyper-util = { workspace = true, features = ["tokio"] }
+libc = { workspace = true }
 percent-encoding = { workspace = true }
 rustls = { workspace = true, features = ["ring", "std", "tls12"] }
 rustls-native-certs = { workspace = true }
