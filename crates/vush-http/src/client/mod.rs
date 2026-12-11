@@ -444,7 +444,7 @@ impl Pool {
                 let Some(pool) = Pool::upgrade(&sweeping.pool) else {
                     return;
                 };
-                pool.sweep(crate::clock::now());
+                pool.sweep(crate::clock::pool_now());
             }
         });
     }
