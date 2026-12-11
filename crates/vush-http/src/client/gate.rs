@@ -115,7 +115,7 @@ impl Gate {
                 closed: false,
                 next: 0,
                 queue: VecDeque::new(),
-                idle_since: Some(crate::clock::now()),
+                idle_since: Some(crate::clock::pool_now()),
                 idle_waker: None,
             }),
         })
@@ -300,7 +300,7 @@ impl State {
         if self.idle_since.is_some() {
             return None;
         }
-        self.idle_since = Some(crate::clock::now());
+        self.idle_since = Some(crate::clock::pool_now());
         self.idle_waker.take()
     }
 }
