@@ -244,7 +244,7 @@ impl Pool {
                     ..
                 } = &mut *state;
                 let origin = origins.entry(key.clone()).or_default();
-                let now = crate::clock::now();
+                let now = crate::clock::pool_now();
                 let stale = origin.take_stale_h2(now);
                 let expired = origin.expire(now);
                 let next = if let Some(conn) = &origin.h2 {
@@ -354,7 +354,7 @@ impl Pool {
         let (offers, unused, stale, start) = {
             let mut state = self.lock();
             let origin = state.origins.entry(key.clone()).or_default();
-            let stale = origin.take_stale_h2(crate::clock::now());
+            let stale = origin.take_stale_h2(crate::clock::pool_now());
             let place = |conn: &Arc<H2Conn>| Lent::H2(conn.clone(), conn.link.gate.take());
             // Places taken under the lock, so no hop that finds the
             // connection gets ahead of these.
@@ -501,7 +501,7 @@ impl Pool {
                     ..
                 } = &mut *state;
                 let origin = origins.entry(key.clone()).or_default();
-                let stale = origin.take_stale_h2(crate::clock::now());
+                let stale = origin.take_stale_h2(crate::clock::pool_now());
                 let next = match &origin.h2 {
                     Some(conn) => NextH2::Conn(conn.clone()),
                     None => {
@@ -715,7 +715,7 @@ impl State {
             let Some((_, giver)) = origin.waiters.pop_first() else {
                 origin.idle.push(Idle {
                     conn,
-                    since: crate::clock::now(),
+                    since: crate::clock::pool_now(),
                 });
                 break true;
             };
@@ -1407,6 +1407,62 @@ mod tests {
         assert_eq!(pool.origins(), 0);
         pool.put(key, conn);
         assert_eq!(pool.origins(), 1);
+    }
+
+    /// Ruling R122. A pool's idle times are on std's clock, which every
+    /// runtime shares, not on tokio's, which a test can pause on one runtime
+    /// and move on its own. A connection made and returned on one runtime is
+    /// reused at once from another whose paused clock is twice the idle limit
+    /// ahead, under HTTP/1.1 and under HTTP/2.
+    #[test]
+    fn a_runtime_whose_clock_is_ahead_reuses_an_idle_connection() {
+        for version in [HttpVersion::Http1, HttpVersion::Http2] {
+            let running = runtime();
+            let ahead = Builder::new_current_thread()
+                .enable_all()
+                .start_paused(true)
+                .build()
+                .unwrap();
+            ahead.block_on(tokio::time::advance(2 * IDLE_TIMEOUT));
+            let (addr, _) = running.block_on(spawn_counted(version));
+            let pool = pool(version);
+            let first = running.block_on(hop(&pool, addr));
+            // Frozen, so a connect the hop wrongly starts finishes, and the
+            // test fails on the connection, not on the connect's limit.
+            let again = ahead.block_on(async {
+                let _frozen = crate::clock::Frozen::new();
+                hop(&pool, addr).await
+            });
+            assert_eq!(again.info.id, first.info.id, "{version:?}");
+        }
+    }
+
+    /// Ruling R122, the other way round. A connection made and returned on a
+    /// runtime whose paused clock is twice the idle limit ahead is idle from
+    /// std's now, so a sweep at std's now plus the idle limit closes it,
+    /// under HTTP/1.1 and under HTTP/2.
+    #[test]
+    fn a_connection_returned_on_a_runtime_whose_clock_is_ahead_still_ages() {
+        for version in [HttpVersion::Http1, HttpVersion::Http2] {
+            let running = runtime();
+            let ahead = Builder::new_current_thread()
+                .enable_all()
+                .start_paused(true)
+                .build()
+                .unwrap();
+            ahead.block_on(tokio::time::advance(2 * IDLE_TIMEOUT));
+            let (addr, _) = running.block_on(spawn_counted(version));
+            let pool = pool(version);
+            // Frozen, so the connect's I/O with the server on `running`
+            // finishes before the connect's limit.
+            ahead.block_on(async {
+                let _frozen = crate::clock::Frozen::new();
+                hop(&pool, addr).await
+            });
+            assert_eq!(pool.origins(), 1, "{version:?}");
+            pool.sweep(Instant::now() + IDLE_TIMEOUT + Duration::from_millis(1));
+            assert_eq!(pool.origins(), 0, "{version:?}");
+        }
     }
 
     /// Ruling R119. A hop that stops waiting leaves by its wait ID, and a
