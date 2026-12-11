@@ -297,12 +297,16 @@ async fn an_http2_101_is_never_the_hops_response() {
 // See also the stage timeouts in `failures.rs`.
 
 /// The server's two waits are on a frozen clock, and the test moves it past
-/// each once the server has started it.
+/// each once the server has started it. The server starts its second wait
+/// only once the client has read the head, and [`until`] polls the hop
+/// before it gives the server's signal, so the hop takes the head before the
+/// test moves the clock again: exactly [`HEAD_DELAY`] in, and it ends
+/// exactly [`BODY_DELAY`] later.
 #[tokio::test(start_paused = true)]
 async fn a_slow_response_still_succeeds_and_times_its_parts() {
     let _frozen = Frozen::new();
     let mut server = spawn_slow_reply().await;
-    let executor = executor(HttpVersion::Http1);
+    let executor = executor(HttpVersion::Http2);
     let request = get(format!("http://{}/", server.addr));
     let mut hop = pin!(send(&executor, &request));
     until(&mut hop, server.waiting()).await;
@@ -311,14 +315,13 @@ async fn a_slow_response_still_succeeds_and_times_its_parts() {
     tokio::time::advance(BODY_DELAY).await;
     let hop = hop.await;
     assert_eq!(response(&hop).body, b"helloworld");
-    let to_headers = hop.timing.to_headers.expect("the head arrived");
-    assert!(to_headers >= HEAD_DELAY, "{to_headers:?}");
-    assert!(
-        hop.timing.total >= HEAD_DELAY + BODY_DELAY,
+    assert_eq!(hop.timing.to_headers, Some(HEAD_DELAY), "{:?}", hop.timing);
+    assert_eq!(
+        hop.timing.total,
+        HEAD_DELAY + BODY_DELAY,
         "{:?}",
         hop.timing
     );
-    assert!(hop.timing.total >= to_headers);
 }
 
 /// An HTTP/2 hop whose server takes the request and never sends a head
