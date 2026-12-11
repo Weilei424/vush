@@ -1,14 +1,26 @@
-//! The clock vush-http reads: tokio's, as a std `Instant`.
+//! The clocks vush-http reads.
 //!
-//! Outside a runtime whose clock a test paused, tokio's clock is std's. Every
-//! deadline, timing and idle check here reads this clock, and every timer
-//! here is tokio's, so a test that pauses the clock moves them all together.
+//! A hop's deadline and timings are on tokio's clock ([`now`], [`since`]),
+//! read on the hop's runtime, as its timers are. A connect's setup times
+//! and a connection's write-stall limit are on tokio's clock too, read on
+//! the runtime the connect runs on, that of the hop that started it, as
+//! their timers are. So a test that pauses a runtime's clock moves each
+//! read with its timers. A pool's idle times are on std's clock
+//! ([`pool_now`]): a pool can serve hops on several runtimes, and a clock
+//! paused on one of them would otherwise age or freshen connections the
+//! others return. Outside a runtime whose clock a test paused, tokio's
+//! clock is std's, so the two agree.
 
 use std::time::{Duration, Instant};
 
 /// Now, on tokio's clock.
 pub(crate) fn now() -> Instant {
     tokio::time::Instant::now().into_std()
+}
+
+/// Now, for a pool's idle times: on std's clock, which every runtime shares.
+pub(crate) fn pool_now() -> Instant {
+    Instant::now()
 }
 
 /// The time from `start` to now, on tokio's clock, or zero if `start` is
