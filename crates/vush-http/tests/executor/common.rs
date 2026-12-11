@@ -290,9 +290,10 @@ impl Frozen {
     }
 }
 
-/// Polls `future` until `ready` ends, and gives what `ready` gave. It panics
-/// if `future` ends first: what the test waits for must come while `future`
-/// still runs.
+/// Polls `future` until `ready` ends, and gives what `ready` gave. Each
+/// time, it polls `future` first, so `future` takes what reached it before
+/// `ready` ended. It panics if `future` ends first: what the test waits for
+/// must come while `future` still runs.
 pub async fn until<F: Future + Unpin, R>(future: &mut F, ready: impl Future<Output = R>) -> R {
     tokio::select! {
         biased;
@@ -1182,39 +1183,62 @@ pub struct SlowReply {
 
 impl SlowReply {
     /// Waits until the server has started its next wait: [`HEAD_DELAY`] once
-    /// it has read the request head, then [`BODY_DELAY`] once it has sent
+    /// it has read the request, then [`BODY_DELAY`] once the client has read
     /// the head and `hello`.
     pub async fn waiting(&mut self) {
         self.waiting.recv().await.expect("the server ended");
     }
 }
 
-/// Serves one connection. It reads the request head, waits [`HEAD_DELAY`],
-/// sends a head promising 10 bytes and `hello`, waits [`BODY_DELAY`], sends
-/// `world`, and holds the connection. Each wait is on tokio's clock, and
-/// starts before the server signals it, so on a frozen clock an advance made
-/// once the signal came ends it.
+/// Serves one connection over HTTP/2 with prior knowledge, on h2's own
+/// server. It reads the request, waits [`HEAD_DELAY`], sends a head
+/// promising 10 bytes and `hello`, and pings the client twice, waiting for
+/// each answer. h2 writes a pending `PING` before pending stream frames, so
+/// the first can go out ahead of the head, but the second goes out after
+/// it, and a client answers a `PING` only once it has read every frame
+/// before it: the second answer shows the client has the head. Then it
+/// waits [`BODY_DELAY`], sends `world`, and holds the connection. Each wait
+/// is on tokio's clock, and starts before the server signals it, so on a
+/// frozen clock an advance made once the signal came ends it.
 pub async fn spawn_slow_reply() -> SlowReply {
     let listener = bind().await;
     let addr = listener.local_addr().unwrap();
     let (waiting_tx, waiting) = mpsc::unbounded_channel();
     tokio::spawn(async move {
-        let Ok((stream, _)) = listener.accept().await else {
+        let Ok((tcp, _)) = listener.accept().await else {
             return;
         };
-        read_head(&stream).await;
+        let Ok(mut connection) = h2::server::handshake(tcp).await else {
+            return;
+        };
+        let mut pings = connection.ping_pong().expect("the connection's pings");
+        let Some(Ok((_, mut respond))) = connection.accept().await else {
+            return;
+        };
+        // Drives the connection from here on, which sends the frames below
+        // and reads the client's answers.
+        tokio::spawn(async move { while connection.accept().await.is_some() {} });
         let head_delay = tokio::time::sleep(HEAD_DELAY);
         let _ = waiting_tx.send(());
         head_delay.await;
-        write_all(
-            &stream,
-            b"HTTP/1.1 200 OK\r\ncontent-length: 10\r\n\r\nhello",
-        )
-        .await;
+        let mut head = Response::new(());
+        head.headers_mut()
+            .insert("content-length", http::HeaderValue::from_static("10"));
+        let Ok(mut body) = respond.send_response(head, false) else {
+            return;
+        };
+        if body.send_data(Bytes::from_static(b"hello"), false).is_err() {
+            return;
+        }
+        for _ in 0..2 {
+            if pings.ping(h2::Ping::opaque()).await.is_err() {
+                return;
+            }
+        }
         let body_delay = tokio::time::sleep(BODY_DELAY);
         let _ = waiting_tx.send(());
         body_delay.await;
-        write_all(&stream, b"world").await;
+        let _ = body.send_data(Bytes::from_static(b"world"), true);
         pending::<()>().await;
     });
     SlowReply { addr, waiting }
