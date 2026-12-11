@@ -1465,6 +1465,48 @@ mod tests {
         }
     }
 
+    /// Ruling R123. The pool's sweep sleeps on the timer of the runtime that
+    /// stored its first idle connection, and sweeps at std's now, not at
+    /// that runtime's. Here that runtime's paused clock is twice the idle
+    /// limit ahead, so a sweep at its now would find even a connection just
+    /// returned idle past the limit: without that head start, the test
+    /// would pass with the sweep on tokio's clock. The first connection's
+    /// idle time is set back by the limit, as no test can wait 90 s, and the
+    /// second is returned just before the clock moves to the sweep's first
+    /// tick. The tick closes the first and keeps the second.
+    #[tokio::test(start_paused = true)]
+    async fn a_timed_sweep_on_a_runtime_whose_clock_is_ahead_keeps_a_fresh_connection() {
+        let _frozen = crate::clock::Frozen::new();
+        tokio::time::advance(2 * IDLE_TIMEOUT).await;
+        let (old, _) = spawn_counted(HttpVersion::Http1).await;
+        let (fresh, _) = spawn_counted(HttpVersion::Http1).await;
+        let pool = pool(HttpVersion::Http1);
+        // Storing it starts the sweep, whose first tick is one limit away.
+        hop(&pool, old).await;
+        for origin in pool.lock().origins.values_mut() {
+            for idle in &mut origin.idle {
+                idle.since = idle
+                    .since
+                    .checked_sub(IDLE_TIMEOUT)
+                    .expect("the system has been up longer than the idle limit");
+            }
+        }
+        hop(&pool, fresh).await;
+        assert_eq!(pool.origins(), 2);
+        tokio::time::advance(IDLE_TIMEOUT).await;
+        for _ in 0..1000 {
+            if pool.origins() < 2 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            pool.origins(),
+            1,
+            "the tick keeps only the fresh connection"
+        );
+    }
+
     /// Ruling R119. A hop that stops waiting leaves by its wait ID, and a
     /// connection returned goes to the longest-waiting hop left: of three
     /// hops queued in turn, the first is forgotten while its taker is still
