@@ -93,6 +93,7 @@ mod executor;
 mod executors;
 mod follow;
 mod json;
+mod lookup;
 mod pool;
 mod prepare;
 mod stage;
