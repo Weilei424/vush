@@ -49,7 +49,10 @@ pub(crate) const MAX_LOOKUPS: usize = 64;
 
 /// How many lookup tasks one connector and its copies have on the blocking
 /// pool at once, at most: running, or queued, including those of lookups
-/// that ended while queued.
+/// that ended while queued. A task counts from when its lookup is made until
+/// its own last step, after it has ended the lookup, if it hadn't already
+/// ended, and woken the connects waiting. What tokio does after that to
+/// finish the task isn't counted.
 pub(crate) const MAX_TASKS: usize = 4 * MAX_LOOKUPS;
 
 /// Looks up a host's addresses, blocking, with port 0. A seam, so a test can
@@ -208,8 +211,8 @@ impl Lookups {
 /// Runs a lookup's blocking call, and ends the lookup when it drops: with
 /// what the call found, or as failed if the call failed, panicked or never
 /// ran. It takes the lookup out of the running ones first, so a connect from
-/// then on starts a new one. Its drop also takes its task out of the count
-/// that [`MAX_TASKS`] bounds.
+/// then on starts a new one. Last, once every connect waiting is woken, its
+/// drop takes its task out of the count that [`MAX_TASKS`] bounds.
 struct Ending {
     lookups: Arc<Lookups>,
     host: String,
@@ -232,8 +235,9 @@ impl Ending {
 impl Drop for Ending {
     fn drop(&mut self) {
         Lookups::remove(&mut lock(&self.lookups.running), &self.host, &self.lookup);
-        self.lookups.tasks.fetch_sub(1, Ordering::SeqCst);
         self.lookup.end(self.found.take().map(Arc::from));
+        // Last: the task counts until it has woken every connect waiting.
+        self.lookups.tasks.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -453,6 +457,17 @@ mod tests {
         }
     }
 
+    /// Waits until `lookups` has `count` tasks. A task leaves the count on
+    /// its thread just after waking the connects waiting, so a connect can
+    /// see its result first. A guard against a hang, not a timing.
+    fn wait_tasks(lookups: &Lookups, count: usize) {
+        let end = Instant::now() + GUARD;
+        while lookups.tasks() != count && Instant::now() < end {
+            std::thread::yield_now();
+        }
+        assert_eq!(lookups.tasks(), count);
+    }
+
     /// Polls `future` once.
     fn poll_once<F: Future + Unpin>(future: &mut F) -> Poll<F::Output> {
         Pin::new(future).poll(&mut Context::from_waker(TaskWaker::noop()))
@@ -478,7 +493,7 @@ mod tests {
         assert_eq!(found, [SocketAddr::from((Ipv4Addr::LOCALHOST, 443))]);
         assert_eq!(gate.started(), ["held.test"]);
         assert_eq!(lookups.running(), 0);
-        assert_eq!(lookups.tasks(), 0);
+        wait_tasks(&lookups, 0);
     }
 
     /// Every connect waiting for a lookup when it ends gets its result, each
@@ -622,6 +637,97 @@ mod tests {
             fresh.await.unwrap();
             assert_eq!(gate.started(), ["busy.test", "fresh.test"]);
         });
+    }
+
+    /// A waker whose wake signals, then holds the waking thread until the
+    /// test releases it, or [`HOLD`] passes.
+    #[derive(Default)]
+    struct HeldWake {
+        /// Whether it was woken, and whether it is released.
+        state: Mutex<(bool, bool)>,
+        changed: Condvar,
+    }
+
+    impl std::task::Wake for HeldWake {
+        fn wake(self: Arc<Self>) {
+            self.wake_by_ref();
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            let mut state = lock(&self.state);
+            state.0 = true;
+            self.changed.notify_all();
+            let _held = self
+                .changed
+                .wait_timeout_while(state, HOLD, |state| !state.1)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    impl HeldWake {
+        /// Waits until a thread is held in its wake.
+        fn wait_woken(&self) {
+            let state = self
+                .changed
+                .wait_timeout_while(lock(&self.state), HOLD, |state| !state.0)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+            assert!(state.0, "never woken");
+        }
+    }
+
+    /// Releases its waker's held thread when it drops.
+    struct Releases(Arc<HeldWake>);
+
+    impl Drop for Releases {
+        fn drop(&mut self) {
+            lock(&self.0.state).1 = true;
+            self.0.changed.notify_all();
+        }
+    }
+
+    /// A task counts until it has ended its lookup and woken the connects
+    /// waiting: while the blocking pool's only thread is held waking a
+    /// connect, [`MAX_TASKS`] − 1 more tasks are let in, and no more.
+    #[test]
+    fn a_task_counts_until_it_has_woken_its_connects() {
+        // Made first, so it drops last: a failed test releases the held
+        // wake and the gate first, which the runtime's drop would wait on.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        let gate = Gate::default();
+        let waking = Releases(Arc::new(HeldWake::default()));
+        let (resolver, lookups) = resolver(gate.blocking());
+        let _entered = runtime.enter();
+        let waker = Waker::from(waking.0.clone());
+        let mut held = resolver("held.test".to_owned(), 80);
+        assert!(
+            Pin::new(&mut held)
+                .poll(&mut Context::from_waker(&waker))
+                .is_pending()
+        );
+        gate.wait_started(1);
+        gate.release("held.test");
+        waking.0.wait_woken();
+        let mut admitted = 0;
+        loop {
+            // Dropped at once: its lookup ends while queued, and its task
+            // stays.
+            let mut asked = resolver(format!("host-{admitted}.test"), 80);
+            match poll_once(&mut asked) {
+                Poll::Pending => admitted += 1,
+                Poll::Ready(Err(error)) => {
+                    assert!(is_full(&error), "{error}");
+                    break;
+                }
+                Poll::Ready(Ok(found)) => panic!("{found:?}"),
+            }
+            assert!(admitted <= MAX_TASKS, "past the task limit");
+        }
+        assert_eq!(admitted, MAX_TASKS - 1);
+        assert_eq!(lookups.tasks(), MAX_TASKS);
     }
 
     /// Past the limit, a new host fails at once, a host already being looked
