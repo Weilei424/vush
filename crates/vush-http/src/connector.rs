@@ -8,7 +8,9 @@
 //! HTTP/2.
 //!
 //! Each connect, from resolving to the end of the handshake, runs under a
-//! limit and fails as a timeout past it. The pool runs each connect on a
+//! limit and fails as a timeout past it. A lookup on the system's resolver
+//! can't be cancelled, so it runs on past that limit, bounded as
+//! [`crate::lookup`] says. The pool runs each connect on a
 //! task of its own and finishes it after its hop took another connection or
 //! was dropped, so no hop's deadline bounds that connect.
 //!
@@ -111,6 +113,7 @@ const UNSUPPORTED_SCHEME: ConnectError =
 const NO_HOST: ConnectError = error(FailureKind::InvalidRequest, text::URL_NO_HOST);
 const UNPARSABLE: ConnectError = error(FailureKind::InvalidRequest, text::URL_UNPARSABLE);
 const UNRESOLVED: ConnectError = error(FailureKind::Dns, text::HOST_UNRESOLVED);
+const LOOKUPS_FULL: ConnectError = error(FailureKind::Dns, text::LOOKUPS_FULL);
 const UNREACHABLE: ConnectError = error(FailureKind::Connect, text::CONNECTION_UNREACHABLE);
 const HANDSHAKE_FAILED: ConnectError = error(FailureKind::Tls, text::HANDSHAKE_FAILED);
 const NO_HTTP2: ConnectError = error(FailureKind::Tls, text::NO_HTTP2);
@@ -123,18 +126,6 @@ pub(crate) type Resolver = Arc<
         + Send
         + Sync,
 >;
-
-/// The system's resolver.
-fn lookup(
-    host: String,
-    port: u16,
-) -> Pin<Box<dyn Future<Output = io::Result<Vec<SocketAddr>>> + Send>> {
-    Box::pin(async move {
-        Ok(tokio::net::lookup_host((host.as_str(), port))
-            .await?
-            .collect())
-    })
-}
 
 /// The host part of a URL.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -190,7 +181,8 @@ pub(crate) struct Connector {
 }
 
 impl Connector {
-    /// A connector that uses `tls` for `https` and the system's resolver.
+    /// A connector that uses `tls` for `https` and the system's resolver,
+    /// with lookups of its own (see [`crate::lookup`]).
     /// `version` must be the one `tls` was built for. A connect that takes
     /// longer than `limit` fails as a timeout, and so does an HTTP/1.1 write that
     /// waits longer than `limit` with nothing written.
@@ -199,7 +191,7 @@ impl Connector {
             tls: TlsConnector::from(tls),
             version,
             limit,
-            resolver: Arc::new(lookup),
+            resolver: crate::lookup::system(),
         }
     }
 
@@ -248,9 +240,13 @@ impl Connector {
             Host::Ip(ip) => (vec![SocketAddr::new(*ip, port)], None),
             Host::Name(name) => {
                 let start = crate::clock::now();
-                let addrs = (self.resolver)(name.clone(), port)
-                    .await
-                    .map_err(|_| UNRESOLVED)?;
+                let addrs = (self.resolver)(name.clone(), port).await.map_err(|error| {
+                    if crate::lookup::is_full(&error) {
+                        LOOKUPS_FULL
+                    } else {
+                        UNRESOLVED
+                    }
+                })?;
                 if addrs.is_empty() {
                     return Err(UNRESOLVED);
                 }
