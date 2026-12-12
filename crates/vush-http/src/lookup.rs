@@ -51,8 +51,8 @@ pub(crate) const MAX_LOOKUPS: usize = 64;
 /// pool at once, at most: running, or queued, including those of lookups
 /// that ended while queued. A task counts from when its lookup is made until
 /// its own last step, after it has ended the lookup, if it hadn't already
-/// ended, and woken the connects waiting. What tokio does after that to
-/// finish the task isn't counted.
+/// ended, and woken the connects waiting, or after a waker it called
+/// panicked. What tokio does after that to finish the task isn't counted.
 pub(crate) const MAX_TASKS: usize = 4 * MAX_LOOKUPS;
 
 /// Looks up a host's addresses, blocking, with port 0. A seam, so a test can
@@ -211,8 +211,9 @@ impl Lookups {
 /// Runs a lookup's blocking call, and ends the lookup when it drops: with
 /// what the call found, or as failed if the call failed, panicked or never
 /// ran. It takes the lookup out of the running ones first, so a connect from
-/// then on starts a new one. Last, once every connect waiting is woken, its
-/// drop takes its task out of the count that [`MAX_TASKS`] bounds.
+/// then on starts a new one. Last, once every connect waiting is woken, or a
+/// waker it calls panics, its drop takes its task out of the count that
+/// [`MAX_TASKS`] bounds.
 struct Ending {
     lookups: Arc<Lookups>,
     host: String,
@@ -234,10 +235,21 @@ impl Ending {
 
 impl Drop for Ending {
     fn drop(&mut self) {
+        // Dropped last, whether the wakes return or one panics: the task
+        // counts until it has woken every connect waiting.
+        let _task = Task(&self.lookups.tasks);
         Lookups::remove(&mut lock(&self.lookups.running), &self.host, &self.lookup);
         self.lookup.end(self.found.take().map(Arc::from));
-        // Last: the task counts until it has woken every connect waiting.
-        self.lookups.tasks.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// A lookup task's place in the count that [`MAX_TASKS`] bounds. It takes the
+/// task out when it drops, on a return or a panic alike.
+struct Task<'a>(&'a AtomicUsize);
+
+impl Drop for Task<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -289,7 +301,8 @@ impl State {
 
 impl Lookup {
     /// Ends the lookup with `found`, unless it already ended, and wakes
-    /// every connect waiting.
+    /// every connect waiting. If a waker panics, the panic goes on, and the
+    /// connects not yet woken see the result only when they are polled again.
     fn end(&self, found: Option<Arc<[SocketAddr]>>) {
         let waiting = {
             let mut state = lock(&self.state);
@@ -728,6 +741,41 @@ mod tests {
         }
         assert_eq!(admitted, MAX_TASKS - 1);
         assert_eq!(lookups.tasks(), MAX_TASKS);
+    }
+
+    /// A waker whose wake panics.
+    struct Panics;
+
+    impl std::task::Wake for Panics {
+        fn wake(self: Arc<Self>) {
+            panic!("the waker panics");
+        }
+    }
+
+    /// A task leaves the count even when a waker it calls panics, and its
+    /// lookup still ends: the connect whose waker panicked finds the result
+    /// when it is polled again.
+    #[tokio::test]
+    async fn a_task_leaves_the_count_when_a_waker_panics() {
+        let gate = Gate::default();
+        let (resolver, lookups) = resolver(gate.blocking());
+        let waker = Waker::from(Arc::new(Panics));
+        let mut held = resolver("held.test".to_owned(), 80);
+        assert!(
+            Pin::new(&mut held)
+                .poll(&mut Context::from_waker(&waker))
+                .is_pending()
+        );
+        assert_eq!(lookups.tasks(), 1);
+        gate.release("held.test");
+        wait_tasks(&lookups, 0);
+        assert_eq!(lookups.running(), 0);
+        match poll_once(&mut held) {
+            Poll::Ready(Ok(found)) => {
+                assert_eq!(found, [SocketAddr::from((Ipv4Addr::LOCALHOST, 80))]);
+            }
+            _ => panic!("the lookup ended with its result"),
+        }
     }
 
     /// Past the limit, a new host fails at once, a host already being looked
