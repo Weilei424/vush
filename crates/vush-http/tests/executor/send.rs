@@ -11,7 +11,7 @@ use vush_core::protocol::{FailureKind, FailureStage};
 use vush_http::Executor;
 
 use crate::common::{
-    Echo, LOCALHOST, MIB, NO_DIR, TestCa, echo, executor, failure, get,
+    BULK, Echo, LOCALHOST, MIB, NO_DIR, TestCa, echo, executor, failure, get,
     h2_304_of_length_80_ended_by_its_head, h2_304_of_length_80_then_empty_data,
     h2_answer_then_no_error_reset, head_with_length, header_values, json_a_1, limited, method,
     no_content, pairs, raw_headers, redirecting, response, send, send_within, settings, sized,
@@ -189,7 +189,7 @@ async fn bodies_over_the_limit_are_cut() {
         ("/fixed/1048576", false),
         ("/chunked/1048576", false),
     ] {
-        let hop = send(&executor, &get(format!("http://{addr}{path}"))).await;
+        let hop = send_within(&executor, &get(format!("http://{addr}{path}")), BULK).await;
         let got = response(&hop);
         assert_eq!(got.status, 200, "{path}");
         assert_eq!(got.truncated, truncated, "{path}");
@@ -219,7 +219,7 @@ async fn a_lone_executor_keeps_at_most_64_mib() {
 async fn cut_bodies_share_a_connection(base: &str, executor: &Executor) {
     let mut seen = Vec::new();
     for path in ["/fixed/2097152", "/fixed/2097152", "/chunked/2097152"] {
-        let hop = send(executor, &get(format!("{base}{path}"))).await;
+        let hop = send_within(executor, &get(format!("{base}{path}")), BULK).await;
         assert!(response(&hop).truncated, "{path}");
         assert_eq!(hop.sizes.received, 2_097_152, "{path}");
         seen.push(hop.connection.expect("a connection"));
