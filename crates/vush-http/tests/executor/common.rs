@@ -70,6 +70,11 @@ pub const MIB: u64 = 1_048_576;
 
 /// The hop timeout of every test that doesn't state its own.
 pub const TIMEOUT: Duration = Duration::from_secs(5);
+/// The timeout of tests whose hops read bodies of 1 or 2 MiB: a guard
+/// against a hang, not a timing. Such a hop takes about a tenth of a second
+/// locally, but on CI, on a macOS x86_64 runner, an HTTP/1.1 hop and an
+/// HTTP/2 hop once both ran past [`TIMEOUT`] at about the same time.
+pub const BULK: Duration = Duration::from_secs(30);
 /// The test directory of executors that set no `tls.ca_file`.
 pub const NO_DIR: &str = ".";
 
