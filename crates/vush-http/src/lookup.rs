@@ -3,7 +3,7 @@
 //! The system's resolver is a blocking call that nothing can cancel, so each
 //! lookup runs on tokio's blocking pool until the resolver returns, whether
 //! or not a connect still waits for it. A connect that runs out of time
-//! stops waiting on schedule, but its lookup goes on. Two bounds keep that
+//! stops waiting on schedule, but its lookup goes on. Four bounds keep that
 //! work from piling up:
 //!
 //! - A connect to a host whose lookup still runs waits for that lookup and
@@ -13,15 +13,24 @@
 //!   and the copies made from it: one shared pool's, or, when each user has
 //!   a pool of its own, all of those pools' together. Past that, a connect
 //!   fails at once as `dns`.
+//! - A lookup still queued for the blocking pool, whose call hasn't started,
+//!   ends when its last connect leaves, and frees its host's place then. Its
+//!   call never runs. A lookup whose call has started keeps its place until
+//!   the call returns.
+//! - A lookup that ends while queued leaves its task in tokio's blocking
+//!   queue until a thread takes it up and drops it. At most [`MAX_TASKS`]
+//!   lookup tasks are on the blocking pool at once for one connector and its
+//!   copies, running or queued, counting such tasks. Past that, a connect to a
+//!   new host fails at once as `dns` too.
 //!
 //! A lookup's result goes to the connects waiting for it when it ends, and
 //! nothing keeps it: the next connect to that host starts a new lookup.
 //!
 //! What remains: dropping a runtime waits for its blocking pool, so it waits
-//! for the lookups still running there. They run side by side, so it waits
-//! until the slowest returns, which the system's resolver bounds by its own
-//! timeouts (on Linux, `timeout` and `attempts` in `resolv.conf`), not the
-//! connect's limit.
+//! for the lookup calls still running there. They run side by side, so it
+//! waits until the slowest returns, which the system's resolver bounds by its
+//! own timeouts (on Linux, `timeout` and `attempts` in `resolv.conf`), not
+//! the connect's limit.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -29,6 +38,7 @@ use std::future::Future;
 use std::io;
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll, Waker};
 
@@ -36,6 +46,11 @@ use crate::connector::Resolver;
 
 /// How many hosts one connector and its copies look up at once, at most.
 pub(crate) const MAX_LOOKUPS: usize = 64;
+
+/// How many lookup tasks one connector and its copies have on the blocking
+/// pool at once, at most: running, or queued, including those of lookups
+/// that ended while queued.
+pub(crate) const MAX_TASKS: usize = 4 * MAX_LOOKUPS;
 
 /// Looks up a host's addresses, blocking, with port 0. A seam, so a test can
 /// hold a lookup.
@@ -53,13 +68,14 @@ pub(crate) fn resolver(resolve: Blocking) -> (Resolver, Arc<Lookups>) {
     let lookups = Arc::new(Lookups {
         resolve,
         running: Mutex::default(),
+        tasks: AtomicUsize::new(0),
     });
     let shared = lookups.clone();
     let resolver: Resolver = Arc::new(move |host, port| {
         let lookups = shared.clone();
         Box::pin(async move {
-            let lookup = lookups.join(host)?;
-            let found = Wait { lookup, id: None }
+            let found = lookups
+                .join(host)?
                 .await
                 .ok_or_else(|| io::Error::other("the lookup failed"))?;
             Ok(found
@@ -97,39 +113,72 @@ impl fmt::Display for Full {
 
 impl std::error::Error for Full {}
 
-/// The lookups one resolver runs, by host.
+/// The lookups one resolver runs, by host. Each lookup here hasn't ended.
+///
+/// Locks are taken in one order: this map's, then a lookup's.
 pub(crate) struct Lookups {
     resolve: Blocking,
     running: Mutex<HashMap<String, Arc<Lookup>>>,
+    /// The lookup tasks on the blocking pool, as [`MAX_TASKS`] counts them.
+    /// It rises only under the map's lock.
+    tasks: AtomicUsize,
 }
 
 impl Lookups {
-    /// `host`'s running lookup, or a new one started on the blocking pool.
-    /// It fails with [`full`] if [`MAX_LOOKUPS`] hosts are being looked up.
-    fn join(self: &Arc<Self>, host: String) -> io::Result<Arc<Lookup>> {
+    /// A wait for `host`'s running lookup, or for a new one queued for the
+    /// blocking pool. The wait counts as a connect waiting from here, before
+    /// its first poll. It fails with [`full`] if [`MAX_LOOKUPS`] hosts are
+    /// being looked up, or if a new lookup would make more than
+    /// [`MAX_TASKS`] tasks.
+    fn join(self: &Arc<Self>, host: String) -> io::Result<Wait> {
         let mut running = lock(&self.running);
-        if let Some(lookup) = running.get(&host) {
-            return Ok(lookup.clone());
-        }
-        if running.len() >= MAX_LOOKUPS {
-            return Err(full());
-        }
-        let lookup = Arc::new(Lookup::default());
-        running.insert(host.clone(), lookup.clone());
+        let (lookup, new) = match running.get(&host) {
+            Some(lookup) => (lookup.clone(), false),
+            None if running.len() >= MAX_LOOKUPS
+                || self.tasks.load(Ordering::SeqCst) >= MAX_TASKS =>
+            {
+                return Err(full());
+            }
+            None => {
+                let lookup = Arc::new(Lookup::default());
+                running.insert(host.clone(), lookup.clone());
+                self.tasks.fetch_add(1, Ordering::SeqCst);
+                (lookup, true)
+            }
+        };
+        let id = lock(&lookup.state).add();
         // Unlocked first: `Ending` locks it when it drops, which can happen
         // inside `spawn_blocking`.
         drop(running);
-        let mut ending = Ending {
+        if new {
+            let mut ending = Ending {
+                lookups: self.clone(),
+                host: host.clone(),
+                lookup: lookup.clone(),
+                found: None,
+            };
+            // The task runs on without its handle. If the pool never runs it,
+            // as when its runtime is shutting down, the task drops with
+            // `ending` in it, which ends the lookup as failed.
+            drop(tokio::task::spawn_blocking(move || ending.run()));
+        }
+        Ok(Wait {
             lookups: self.clone(),
             host,
-            lookup: lookup.clone(),
-            found: None,
-        };
-        // The task runs on without its handle. If the pool never runs it, as
-        // when its runtime is shutting down, the task drops with `ending`
-        // in it, which ends the lookup as failed.
-        drop(tokio::task::spawn_blocking(move || ending.run()));
-        Ok(lookup)
+            lookup,
+            id,
+        })
+    }
+
+    /// Takes `host`'s entry out, if it is `lookup`'s: a newer lookup of the
+    /// host may have taken the place of one that ended.
+    fn remove(running: &mut HashMap<String, Arc<Lookup>>, host: &str, lookup: &Arc<Lookup>) {
+        if running
+            .get(host)
+            .is_some_and(|entry| Arc::ptr_eq(entry, lookup))
+        {
+            running.remove(host);
+        }
     }
 
     /// How many hosts are being looked up.
@@ -138,21 +187,29 @@ impl Lookups {
         lock(&self.running).len()
     }
 
+    /// How many lookup tasks are on the blocking pool.
+    #[cfg(test)]
+    fn tasks(&self) -> usize {
+        self.tasks.load(Ordering::SeqCst)
+    }
+
     /// How many connects wait for `host`'s running lookup.
     #[cfg(test)]
     fn waiting(&self, host: &str) -> usize {
         lock(&self.running)
             .get(host)
             .map_or(0, |lookup| match &*lock(&lookup.state) {
-                State::Running { waiting, .. } => waiting.len(),
+                State::Live { waiting, .. } => waiting.len(),
                 State::Ended(_) => 0,
             })
     }
 }
 
-/// Ends its lookup when it drops: with what the blocking call found, or as
-/// failed if the call failed, panicked or never ran. It takes the lookup out
-/// of the running ones first, so a connect from then on starts a new one.
+/// Runs a lookup's blocking call, and ends the lookup when it drops: with
+/// what the call found, or as failed if the call failed, panicked or never
+/// ran. It takes the lookup out of the running ones first, so a connect from
+/// then on starts a new one. Its drop also takes its task out of the count
+/// that [`MAX_TASKS`] bounds.
 struct Ending {
     lookups: Arc<Lookups>,
     host: String,
@@ -161,16 +218,21 @@ struct Ending {
 }
 
 impl Ending {
-    /// Runs the blocking call. The lookup ends with what it found once
-    /// `self` drops.
+    /// Runs the blocking call, unless the lookup already ended because every
+    /// connect left while it was queued.
     fn run(&mut self) {
+        match &mut *lock(&self.lookup.state) {
+            State::Live { started, .. } => *started = true,
+            State::Ended(_) => return,
+        }
         self.found = (self.lookups.resolve)(&self.host).ok();
     }
 }
 
 impl Drop for Ending {
     fn drop(&mut self) {
-        lock(&self.lookups.running).remove(&self.host);
+        Lookups::remove(&mut lock(&self.lookups.running), &self.host, &self.lookup);
+        self.lookups.tasks.fetch_sub(1, Ordering::SeqCst);
         self.lookup.end(self.found.take().map(Arc::from));
     }
 }
@@ -182,38 +244,70 @@ struct Lookup {
 }
 
 enum State {
-    /// Running, with the wakers of the connects waiting, by wait ID.
-    Running {
-        waiting: HashMap<u64, Waker>,
+    /// Not ended. The connects waiting hold wait IDs here, each with its
+    /// waker once polled. `started` says whether the blocking call has
+    /// started.
+    Live {
+        waiting: HashMap<u64, Option<Waker>>,
         next: u64,
+        started: bool,
     },
-    /// Ended, with the addresses found, or `None` if it failed.
+    /// Ended, with the addresses found, or `None` if it failed or every
+    /// connect left before its call started.
     Ended(Option<Arc<[SocketAddr]>>),
 }
 
 impl Default for State {
     fn default() -> Self {
-        Self::Running {
+        Self::Live {
             waiting: HashMap::new(),
             next: 0,
+            started: false,
+        }
+    }
+}
+
+impl State {
+    /// A new wait ID, counted as a connect waiting, if the lookup hasn't
+    /// ended.
+    fn add(&mut self) -> Option<u64> {
+        match self {
+            Self::Live { waiting, next, .. } => {
+                let id = *next;
+                *next += 1;
+                waiting.insert(id, None);
+                Some(id)
+            }
+            Self::Ended(_) => None,
         }
     }
 }
 
 impl Lookup {
-    /// Ends the lookup with `found` and wakes every connect waiting.
+    /// Ends the lookup with `found`, unless it already ended, and wakes
+    /// every connect waiting.
     fn end(&self, found: Option<Arc<[SocketAddr]>>) {
-        let waiting = match std::mem::replace(&mut *lock(&self.state), State::Ended(found)) {
-            State::Running { waiting, .. } => waiting,
-            State::Ended(_) => HashMap::new(),
+        let waiting = {
+            let mut state = lock(&self.state);
+            match &mut *state {
+                State::Live { waiting, .. } => {
+                    let waiting = std::mem::take(waiting);
+                    *state = State::Ended(found);
+                    waiting
+                }
+                State::Ended(_) => return,
+            }
         };
-        waiting.into_values().for_each(Waker::wake);
+        waiting.into_values().flatten().for_each(Waker::wake);
     }
 }
 
 /// A connect's wait for a lookup. It gives what the lookup found, or `None`
-/// if it failed. Dropping it takes its waker out.
+/// if it failed. Dropping it takes the connect out; a lookup still queued
+/// that it leaves with no connect waiting ends then, and frees its place.
 struct Wait {
+    lookups: Arc<Lookups>,
+    host: String,
     lookup: Arc<Lookup>,
     id: Option<u64>,
 }
@@ -226,13 +320,13 @@ impl Future for Wait {
         let mut state = lock(&this.lookup.state);
         match &mut *state {
             State::Ended(found) => Poll::Ready(found.clone()),
-            State::Running { waiting, next } => {
+            State::Live { waiting, next, .. } => {
                 let id = *this.id.get_or_insert_with(|| {
                     let id = *next;
                     *next += 1;
                     id
                 });
-                waiting.insert(id, cx.waker().clone());
+                waiting.insert(id, Some(cx.waker().clone()));
                 Poll::Pending
             }
         }
@@ -241,11 +335,23 @@ impl Future for Wait {
 
 impl Drop for Wait {
     fn drop(&mut self) {
-        if let Some(id) = self.id
-            && let State::Running { waiting, .. } = &mut *lock(&self.lookup.state)
-        {
-            waiting.remove(&id);
+        let Some(id) = self.id else {
+            return;
+        };
+        let mut running = lock(&self.lookups.running);
+        let mut state = lock(&self.lookup.state);
+        let State::Live {
+            waiting, started, ..
+        } = &mut *state
+        else {
+            return;
+        };
+        waiting.remove(&id);
+        if *started || !waiting.is_empty() {
+            return;
         }
+        *state = State::Ended(None);
+        Lookups::remove(&mut running, &self.host, &self.lookup);
     }
 }
 
@@ -256,7 +362,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
-    use std::net::Ipv4Addr;
+    use std::net::{Ipv4Addr, Ipv6Addr};
     use std::sync::Condvar;
     use std::task::Waker as TaskWaker;
     use std::time::{Duration, Instant};
@@ -275,6 +381,9 @@ mod tests {
     /// How long a held lookup waits, in real time, before it returns anyway.
     const HOLD: Duration = Duration::from_secs(60);
 
+    /// How long a test waits, in real time, for what should come at once.
+    const GUARD: Duration = Duration::from_secs(10);
+
     #[derive(Default)]
     struct Held {
         started: Vec<String>,
@@ -286,14 +395,16 @@ mod tests {
     /// until the test releases that host or every host, or [`HOLD`] passes,
     /// and gives 127.0.0.1. Dropping the gate releases every host, so a
     /// test that fails leaves no lookup for its runtime to wait on.
-    #[derive(Clone, Default)]
+    #[derive(Default)]
     struct Gate(Arc<(Mutex<Held>, Condvar)>);
 
     impl Gate {
         fn blocking(&self) -> Blocking {
-            let gate = self.clone();
+            // The state only: only the test's own gate releases every host
+            // when it drops.
+            let shared = self.0.clone();
             Arc::new(move |host| {
-                let (held, changed) = &*gate.0;
+                let (held, changed) = &*shared;
                 let mut held = lock(held);
                 held.started.push(host.to_owned());
                 changed.notify_all();
@@ -367,6 +478,150 @@ mod tests {
         assert_eq!(found, [SocketAddr::from((Ipv4Addr::LOCALHOST, 443))]);
         assert_eq!(gate.started(), ["held.test"]);
         assert_eq!(lookups.running(), 0);
+        assert_eq!(lookups.tasks(), 0);
+    }
+
+    /// Every connect waiting for a lookup when it ends gets its result, each
+    /// with its own port: two tasks of their own wait for one host.
+    #[tokio::test]
+    async fn a_lookup_that_ends_wakes_every_connect_waiting() {
+        let gate = Gate::default();
+        let (resolver, lookups) = resolver(gate.blocking());
+        let tasks = [80, 443].map(|port| tokio::spawn(resolver("shared.test".to_owned(), port)));
+        for _ in 0..1000 {
+            if lookups.waiting("shared.test") == 2 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(lookups.waiting("shared.test"), 2);
+        gate.release("shared.test");
+        for (task, port) in tasks.into_iter().zip([80, 443]) {
+            // A guard against a hang, not a timing.
+            let found = tokio::time::timeout(GUARD, task)
+                .await
+                .expect("each connect waiting is woken")
+                .unwrap()
+                .unwrap();
+            assert_eq!(found, [SocketAddr::from((Ipv4Addr::LOCALHOST, port))]);
+        }
+        assert_eq!(gate.started(), ["shared.test"]);
+    }
+
+    /// Lookups still queued, behind a blocking call that holds the pool's
+    /// only thread, end when their connects leave: their places free at
+    /// once, so a new host isn't refused, and their calls never run. A host
+    /// asked for again gets a new lookup, which keeps its place when the old
+    /// one's queued task comes up and ends.
+    #[test]
+    fn queued_lookups_whose_connects_left_free_their_places_and_never_run() {
+        // Made first, so it drops last: a failed test drops the gate first,
+        // which releases every call the runtime's drop would wait on.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        let gate = Gate::default();
+        let (resolver, lookups) = resolver(gate.blocking());
+        runtime.block_on(async {
+            let busy = gate.blocking();
+            let held = tokio::task::spawn_blocking(move || busy("busy.test"));
+            gate.wait_started(1);
+            for n in 0..MAX_LOOKUPS {
+                let mut asked = resolver(format!("host-{n}.test"), 80);
+                assert!(poll_once(&mut asked).is_pending());
+            }
+            assert_eq!(lookups.running(), 0, "every queued lookup ended");
+            let mut fresh = resolver("fresh.test".to_owned(), 80);
+            assert!(poll_once(&mut fresh).is_pending(), "not refused as full");
+            let mut again = resolver("host-0.test".to_owned(), 80);
+            assert!(poll_once(&mut again).is_pending());
+            gate.release("busy.test");
+            held.await.unwrap().unwrap();
+            // The blocking pool takes queued tasks in order, so the old tasks for
+            // every `host-n` have come up and ended by the time `fresh.test`'s
+            // call starts.
+            gate.wait_started(2);
+            assert_eq!(gate.started(), ["busy.test", "fresh.test"]);
+            assert_eq!(lookups.running(), 2, "host-0's new lookup kept its place");
+            gate.release("fresh.test");
+            fresh.await.unwrap();
+            gate.release("host-0.test");
+            again.await.unwrap();
+            assert_eq!(gate.started(), ["busy.test", "fresh.test", "host-0.test"]);
+        });
+    }
+
+    /// A connect counts as waiting from the moment it asks: the last other
+    /// connect leaving between its ask and its first poll doesn't end the
+    /// lookup, though its call hasn't started.
+    #[test]
+    fn a_connect_waits_from_the_moment_it_asks() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        let gate = Gate::default();
+        let (resolver, lookups) = resolver(gate.blocking());
+        runtime.block_on(async {
+            let busy = gate.blocking();
+            let held = tokio::task::spawn_blocking(move || busy("busy.test"));
+            gate.wait_started(1);
+            let mut first = resolver("queued.test".to_owned(), 80);
+            assert!(poll_once(&mut first).is_pending());
+            let mut asked = lookups.join("queued.test".to_owned()).unwrap();
+            drop(first);
+            assert_eq!(lookups.running(), 1, "the lookup still has a connect");
+            assert!(poll_once(&mut asked).is_pending());
+            gate.release("busy.test");
+            held.await.unwrap().unwrap();
+            gate.release("queued.test");
+            assert!(asked.await.is_some());
+            assert_eq!(gate.started(), ["busy.test", "queued.test"]);
+        });
+    }
+
+    /// The tasks of lookups that ended while queued count until the
+    /// blocking pool takes them up: behind a blocking call that holds the
+    /// pool's only thread, [`MAX_TASKS`] of them refuse a new host, which
+    /// is accepted once the pool has taken them up.
+    #[test]
+    fn tasks_of_lookups_that_ended_while_queued_count_until_taken_up() {
+        // Made first, so it drops last: a failed test drops the gate first,
+        // which releases every call the runtime's drop would wait on.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        let gate = Gate::default();
+        let (resolver, lookups) = resolver(gate.blocking());
+        runtime.block_on(async {
+            let busy = gate.blocking();
+            let held = tokio::task::spawn_blocking(move || busy("busy.test"));
+            gate.wait_started(1);
+            for n in 0..MAX_TASKS {
+                let mut asked = resolver(format!("host-{n}.test"), 80);
+                assert!(poll_once(&mut asked).is_pending());
+            }
+            assert_eq!(lookups.running(), 0);
+            assert_eq!(lookups.tasks(), MAX_TASKS);
+            let mut refused = resolver("fresh.test".to_owned(), 80);
+            match poll_once(&mut refused) {
+                Poll::Ready(Err(error)) => assert!(is_full(&error), "{error}"),
+                _ => panic!("a new host past the task limit fails at once"),
+            }
+            gate.release("busy.test");
+            held.await.unwrap().unwrap();
+            // The blocking pool takes queued tasks in order, so every old
+            // task has come up and ended by the time this one runs.
+            tokio::task::spawn_blocking(|| ()).await.unwrap();
+            assert_eq!(lookups.tasks(), 0);
+            let mut fresh = resolver("fresh.test".to_owned(), 80);
+            assert!(poll_once(&mut fresh).is_pending());
+            gate.release("fresh.test");
+            fresh.await.unwrap();
+            assert_eq!(gate.started(), ["busy.test", "fresh.test"]);
+        });
     }
 
     /// Past the limit, a new host fails at once, a host already being looked
@@ -377,10 +632,15 @@ mod tests {
         let (resolver, lookups) = resolver(gate.blocking());
         let mut first = resolver("host-0.test".to_owned(), 80);
         assert!(poll_once(&mut first).is_pending());
-        for n in 1..MAX_LOOKUPS {
-            let mut asked = resolver(format!("host-{n}.test"), 80);
-            assert!(poll_once(&mut asked).is_pending());
+        let mut asked: Vec<_> = (1..MAX_LOOKUPS)
+            .map(|n| resolver(format!("host-{n}.test"), 80))
+            .collect();
+        for asked in &mut asked {
+            assert!(poll_once(asked).is_pending());
         }
+        // Started, so each keeps its place once its connect leaves.
+        gate.wait_started(MAX_LOOKUPS);
+        drop(asked);
         assert_eq!(lookups.running(), MAX_LOOKUPS);
         let mut refused = resolver("one-more.test".to_owned(), 80);
         match poll_once(&mut refused) {
@@ -413,6 +673,7 @@ mod tests {
         let mut asked = resolver("never.test".to_owned(), 80);
         assert!(matches!(poll_once(&mut asked), Poll::Ready(Err(_))));
         assert_eq!(lookups.running(), 0);
+        assert_eq!(lookups.tasks(), 0);
         assert!(gate.started().is_empty());
     }
 
@@ -448,16 +709,18 @@ mod tests {
         assert_eq!(gate.started(), ["held.test"]);
     }
 
-    /// The system's resolver finds `localhost`, which the system answers
-    /// itself, on a loopback address, with the port asked for on each.
+    /// The system's resolver gives what it finds with the port asked for.
+    /// A numeric address keeps the test off the machine's resolver: std reads
+    /// it without asking.
     #[tokio::test]
-    async fn the_system_resolver_finds_localhost() {
-        let found = system()("localhost".to_owned(), 8080).await.unwrap();
-        assert!(
-            found.iter().any(|addr| addr.ip().is_loopback()),
-            "{found:?}"
-        );
-        assert!(found.iter().all(|addr| addr.port() == 8080), "{found:?}");
+    async fn the_system_resolver_sets_the_port_asked_for() {
+        for (host, addr) in [
+            ("127.0.0.1", SocketAddr::from((Ipv4Addr::LOCALHOST, 8080))),
+            ("::1", SocketAddr::from((Ipv6Addr::LOCALHOST, 8080))),
+        ] {
+            let found = system()(host.to_owned(), 8080).await.unwrap();
+            assert_eq!(found, [addr], "{host}");
+        }
     }
 
     /// A resolver that is full fails the connect as `dns`, with its own text.
