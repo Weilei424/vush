@@ -18,18 +18,28 @@ use vush_core::runner::{AttemptResult, Timer, run_attempt};
 use vush_http::Executor;
 
 use crate::common::{
-    BoxError, Echo, MIB, RealClock, ReplyFuture, TIMEOUT, TestCa, echo, executor, get, json_a_1,
-    method, pairs, redirecting, reply, spawn_gated_h1, spawn_h1, trusting,
+    BULK, BoxError, Echo, MIB, RealClock, ReplyFuture, TIMEOUT, TestCa, echo, executor, get,
+    json_a_1, method, pairs, redirecting, reply, spawn_gated_h1, spawn_h1, trusting,
 };
 
 async fn attempt(executor: &Executor, request: HttpRequest, redirects: u32) -> AttemptResult {
+    attempt_within(executor, request, redirects, TIMEOUT).await
+}
+
+/// [`attempt`], within `timeout` rather than [`TIMEOUT`].
+async fn attempt_within(
+    executor: &Executor,
+    request: HttpRequest,
+    redirects: u32,
+    timeout: Duration,
+) -> AttemptResult {
     let mut session = executor.new_session();
     run_attempt(
         executor,
         &RealClock,
         &mut session,
         &request,
-        TIMEOUT,
+        timeout,
         redirects,
     )
     .await
@@ -344,7 +354,7 @@ async fn a_large_redirect_body_keeps_its_connection() {
     )
     .await;
     let executor = trusting(&ca, HttpVersion::Http1);
-    let result = attempt(&executor, get(format!("https://{addr}/big")), 5).await;
+    let result = attempt_within(&executor, get(format!("https://{addr}/big")), 5, BULK).await;
     let hops = result.record.hops();
     assert_eq!(hops.len(), 2);
     assert_eq!(hops[0].sizes.received, 2 * MIB);
