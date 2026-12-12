@@ -36,6 +36,7 @@ pub(crate) const REDIRECT_JSON_TOO_DEEP: &str =
 
 // `dns`, `connect`, `tls` and `timeout`, from the connector and `classify`.
 pub(crate) const HOST_UNRESOLVED: &str = "the host name didn't resolve";
+pub(crate) const LOOKUPS_FULL: &str = "too many host name lookups were still running";
 pub(crate) const CONNECTION_UNREACHABLE: &str = "the connection was refused or unreachable";
 pub(crate) const HANDSHAKE_FAILED: &str = "the TLS handshake failed";
 pub(crate) const NO_HTTP2: &str = "the server didn't agree to HTTP/2";
@@ -81,6 +82,7 @@ pub(crate) const ALL: &[&str] = &[
     REDIRECT_CREDENTIALS,
     REDIRECT_JSON_TOO_DEEP,
     HOST_UNRESOLVED,
+    LOOKUPS_FULL,
     CONNECTION_UNREACHABLE,
     HANDSHAKE_FAILED,
     NO_HTTP2,
@@ -111,7 +113,7 @@ mod tests {
             assert!(seen.insert(*text), "duplicate: {text}");
         }
         // Update the count when a text is added to or removed from `ALL`.
-        assert_eq!(ALL.len(), 37);
+        assert_eq!(ALL.len(), 38);
     }
 
     /// The texts for a JSON body nested too deeply name the limit.
