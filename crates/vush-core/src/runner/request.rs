@@ -16,7 +16,7 @@ use super::step::{StepPolicy, StepResult, Timer, run_step};
 /// gives the step's record and why it failed, if it did. The response is
 /// dropped before it returns.
 ///
-/// `base` is the `base_url`'s text, which a `path` joins to, `redirects` is
+/// `base` is the plan's `base_url`, which a `path` joins to, `redirects` is
 /// the scenario's `http.redirects`, and `deadline` is the limit the whole
 /// step keeps to, or `None` for no limit. A failure of a step the limit cut
 /// short is `deadline`, whatever the judging found. A step that passed stays
@@ -26,7 +26,7 @@ pub(super) async fn run_request<E: HttpExecutor, T: Timer>(
     timer: &T,
     session: &mut E::Session,
     step: &RequestStep,
-    base: Option<&str>,
+    base: Option<&Template>,
     redirects: u32,
     deadline: Option<Instant>,
 ) -> (StepRecord, Option<StepFailure>) {
@@ -54,13 +54,14 @@ pub(super) async fn run_request<E: HttpExecutor, T: Timer>(
 }
 
 /// The request `step` sends. Building a runner refused every reference, so
-/// each template's text is used as written. A `path` always has a `base`
-/// (see [`StepTable::base`](super::build::StepTable::base)).
-fn build(step: &RequestStep, base: Option<&str>) -> HttpRequest {
+/// each template's text is used as written. A `path` always has a `base`:
+/// the plan requires a `base_url` for a `path`, and building a runner
+/// refuses a `base_url` with a reference when a request uses `path`.
+fn build(step: &RequestStep, base: Option<&Template>) -> HttpRequest {
     let url = match &step.target {
         RequestTarget::Url(url) => RequestUrl::Absolute(text(url)),
         RequestTarget::Path(path) => RequestUrl::Joined {
-            base: base.unwrap_or_default().to_owned(),
+            base: base.map(text).unwrap_or_default(),
             path: text(path),
         },
     };
