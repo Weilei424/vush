@@ -42,9 +42,10 @@ use crate::protocol::http::{HttpHop, HttpRequest, HttpResponse};
 ///    without sending anything. A request that fails its checks while
 ///    preparing is the exception: it fails with `invalid_request` in
 ///    `prepare`, however long the checks took, because core never retries
-///    `invalid_request` but may retry a `timeout`. `None` is no deadline,
-///    which core passes only when even an attempt's capped timeout can't be
-///    added to the clock's [`Instant`].
+///    `invalid_request` but may retry a `timeout`. Every hop has a finite
+///    deadline: core sets one even when an attempt's timeout can't be added
+///    to the clock's [`Instant`] (see
+///    [`run_attempt`](crate::runner::run_attempt)).
 /// 3. **No panics on input.** Nothing a server or the network does, and
 ///    nothing in a request (for example a header value holding `\r\n`), makes
 ///    `send` or `follow` panic. Every problem comes back as a [`Failure`].
@@ -98,8 +99,8 @@ pub trait HttpExecutor: Send + Sync + 'static {
     fn new_session(&self) -> Self::Session;
 
     /// Sends one request and returns its hop (contract points 1 to 5 and 8).
-    /// `deadline` is when the hop must end, on the caller's clock, or `None`
-    /// for no deadline (contract point 2).
+    /// `deadline` is when the hop must end, on the caller's clock (contract
+    /// point 2).
     ///
     /// An implementation may write `async fn send(&self, …) -> HttpHop`, as
     /// the test fake does. The future must still be `Send`.
@@ -107,7 +108,7 @@ pub trait HttpExecutor: Send + Sync + 'static {
         &self,
         session: &mut Self::Session,
         request: &HttpRequest,
-        deadline: Option<Instant>,
+        deadline: Instant,
     ) -> impl Future<Output = HttpHop> + Send;
 
     /// Decides whether `response` is a redirect, and what to send next
