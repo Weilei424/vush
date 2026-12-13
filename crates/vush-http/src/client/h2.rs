@@ -993,7 +993,7 @@ mod tests {
     use vush_core::protocol::{FailureKind, FailureStage};
 
     use super::*;
-    use crate::client::tests::{hop, pool};
+    use crate::client::tests::{far_off, hop, pool};
     use crate::client::{Hop, Pool, ResponseBody};
     use crate::executor::IDLE_TIMEOUT;
     use crate::stage::StageMarker;
@@ -1647,7 +1647,7 @@ mod tests {
             marker: &marker,
             sent: &sent,
             handed: &mut handed,
-            deadline: None,
+            deadline: far_off(),
         };
         let request = Request::get(url).body(Bytes::new()).unwrap();
         pool.send(request, hop).await
