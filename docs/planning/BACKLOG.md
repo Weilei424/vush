@@ -522,22 +522,51 @@
 
 ## Phase 3 Execution Checklist — Scenario interpreter
 
-- [ ] P3.1 Implement ordered step execution and fail-fast per-iteration policy.
+- [ ] P3.1 Implement ordered step execution and fail-fast per-iteration policy (design approved 2026-12-12).
+  - Spec: `docs/superpowers/specs/2026-12-12-phase-3-1-scenario-runner-design.md` · Plan: `docs/superpowers/plans/2026-12-12-phase-3-1-scenario-runner.md` (local only).
+  - Decided 2026-12-12:
+    - **Scope.** P3.1 settles the runner's shape for P3.2 to P3.5, and runs request steps with no `${…}` reference and the status check only, `wait`, `repeat` and fail-fast. Building a runner refuses the rest before any traffic: `${…}` references, `extract`, `body_contains`, `expect.json` and `if`. Each later item lifts its part. `wait` and `repeat` move here from P3.4.
+    - **The runner.** `vush_core::runner::ScenarioRunner` is built once per scenario per run. It numbers every step in pre-order, and a `repeat`'s rounds reuse the numbers. An iteration takes the user's number and iteration count, the user's session and variables, and the read-only environment, global and scenario values.
+    - **Values.** Variables hold typed JSON values. `vu.id` starts at 1 and `vu.iteration` at 0, as k6's `__VU` and `__ITER` do.
+    - **Reports.** Each request step's report goes to the caller's sink as the step ends: its number, its attempts and its failure category. The iteration returns only `Completed` or `Failed { step, failure }`. Pass or fail lives in the report, not in `StepRecord`.
+    - **Categories.** Eight stable labels: `unset_variable`, `no_response`, `status`, `body_contains`, `json`, `truncated`, `extract` and `deadline`. A request step's checks run in the order no response, status, `body_contains`, each `json` check, each extraction.
+    - **Hard limits.** A `repeat`'s `deadline`, and P3.5's `hook_timeout`, cap every attempt, retry delay and `wait` inside them. Limits nest, and the earliest applies. Once one runs out nothing more starts, the step in progress fails as `deadline`, and the iteration ends naming the outermost `repeat` whose deadline passed. `run_step` gains the outer deadline this needs.
+  - [ ] `run_step` keeps to an outer deadline (plan Task 1).
+  - [ ] Step-failure categories and an iteration's inputs (plan Task 2).
+  - [ ] Building a runner: step numbers and refusals (plan Task 3).
+  - [ ] Running an iteration: requests, the status check, `wait`, `repeat`, fail-fast and reports (plan Task 4).
+  - [ ] Hard limits (plan Task 5).
+  - [ ] End-to-end tests over the real executor (plan Task 6).
+  - [ ] Documents (plan Task 7).
+  - [ ] CI green on all four runners after the user pushes (plan Task 8).
 - [ ] P3.2 Add per-VU state, JSON/header extraction, interpolation and cookie/token propagation.
   - From P2.4: cookies already carry over through the session's jar, and the response keeps its `Set-Cookie` headers for `extract`. P3.2 only needs to propagate tokens.
+  - From P3.1:
+    - Resolve `${…}` from the iteration's inputs, whose values are typed JSON. Decide how each kind becomes text in a template, how a value is encoded in a URL, and how a whole `"${x}"` keeps its type in a JSON body.
+    - Write `user.variables` from `extract` only once a step's checks are done, never across a wait, so a cancelled iteration never leaves a variable half written. Decide how a failed optional step leaves its extractions unset.
+    - Produce `unset_variable`, found before anything is sent, so its report has no record, and `extract`. Lift the runner's `Reference` and `Extract` refusals.
 - [ ] P3.3 Add status/content/JSON assertions and distinct failure categories.
   - From P2.5:
     - Decide how `expect` and `extract` treat a `truncated` body.
     - Decide how they treat a body kept raw because its `Content-Encoding` wasn't decoded.
     - Decide whether bodies that no step reads can be counted and dropped instead of kept, like k6's `discardResponseBodies`.
-- [ ] P3.4 Add think time, structured `if/else` and bounded loops.
+  - From P3.1:
+    - Run `body_contains`, then each `json` check, after P3.1's status check, and produce `body_contains`, `json` and `truncated`. Lift the runner's `BodyContains` and `JsonChecks` refusals.
+    - A step whose retry delay ran into a limit may end with a response as its last outcome but no response kept. `cut_short` is then set. Decide how body checks treat that step.
+- [ ] P3.4 Add structured `if/else` and conditions. Think time (`wait`) and bounded loops (`repeat`) moved to P3.1 on 2026-12-12.
+  - From P3.1: an `if` whose `when` reads a name with no value ends the iteration with `unset_variable`. Lift the runner's `If` refusal, and with it `Unsupported`.
 - [ ] P3.5 Implement global/per-scenario declarative setup/teardown and define their failure policies.
+  - From P3.1:
+    - Run hooks on P3.1's walk, each run with a session of its own and `hook_timeout` as its outer limit. Number hook steps after `steps`, so P3.1's numbers don't move. Fill `scopes.global` and `scopes.scenario`.
+    - Decide whether a hook run returns `IterationEnd` or a type of the same shape, and which step a run names when `hook_timeout` and a `repeat` inside it both ran out.
 - [ ] P3.6 Enforce body, variable, loop and hook bounds; test auth-flow and failing-flow cases.
   - Decide how `max_variables` relates to the names a scenario extracts. P1.3 doesn't compare them.
+  - From P3.1: P3.1 adds no way to write a variable. Bound `max_variables` and `max_variable_size` where P3.2's writes land.
 
 ## Phase 4 Execution Checklist — Stateful VUs and closed scheduling
 
 - [ ] P4.1 Implement VU lifecycle/ownership; one iteration at a time; persistent state by default.
+  - From P3.1: each user gets one `UserState` and one `Vu`, and a loop that calls `ScenarioRunner::run_iteration`. Decide whether user numbers are unique per scenario or per run, whether a retired user's number comes back, and what `vu.iteration` is in `vu_setup` and `vu_teardown`.
 - [ ] P4.2 Implement fixed and ramping VU schedules; avoid one OS thread per VU.
   - Decide a ceiling on VU counts from measurements. P1.3 sets none.
 - [ ] P4.3 Add configurable per-iteration state reset and shared/scenario/VU connection scope.
@@ -608,7 +637,7 @@
 - [x] Phase 1: exact source-location validation behavior. Schema names and provisional default limits decided 2026-11-02 (P1.1). Decided 2026-11-03 (P1.2): every error carries a key path and a line and column in both formats, and never quotes a value from the file.
 - [x] Phase 2: where the protocol-neutral executor trait lives. Decided 2026-11-11 (P2.1): `HttpExecutor` in `vush_core::protocol::http`, implemented by `vush-http`, so crate dependencies stay acyclic and `vush-core` has none. The plan compiler's home is decided: `crates/vush-config` (2026-11-02, P1.1), so `crates/vush` doesn't need a library target for it.
 - [x] Phase 2: maintained HTTP/TLS dependencies and retry/pooling implementation. The YAML library is decided: `saphyr-parser` (2026-11-03, P1.2). Retries run in core's attempt loop (decided in P2.1). Decided 2026-11-12 (P2.2 design), revised 2026-11-27 (P2.7): hyper's connection API for HTTP/1.1 and h2 for HTTP/2, with Vush's own pool and connector, rustls with `ring`, and the system's trusted roots. Pooling and retries decided 2026-11-15 (P2.3).
-- [ ] Phases 3–4: hook failure/cleanup precedence, state reset semantics, VU worker ownership. Also whether `all` and `any` stop at the first decisive condition (the schema example relies on it), whether `vu.id` and `vu.iteration` start at 0 or 1, what exceeding `max_response_size` or `deadline` does, and how `exists` treats JSON `null`.
+- [ ] Phases 3–4: hook failure/cleanup precedence, state reset semantics, VU worker ownership. Also whether `all` and `any` stop at the first decisive condition (the schema example relies on it), whether `vu.id` and `vu.iteration` start at 0 or 1, what exceeding `max_response_size` or `deadline` does, and how `exists` treats JSON `null`. Decided 2026-12-12 (P3.1): `vu.id` starts at 1 and `vu.iteration` at 0, and a `repeat`'s `deadline` is a hard limit: running out fails the step in progress as `deadline` and ends the iteration.
 - [ ] Whichever phase adds `vush run`: a `--dry-run` that makes every check a run makes before traffic, such as `${env.NAME}` being set and `tls.ca_file` being readable. It never prints the plan's `Debug` output, which holds literal header and body text. Moved from Phase 1 on 2026-11-08.
 - [ ] Phase 5: hard cap vs target request-rate, burst/fairness policy, retry attempt rate, scheduling tick precision, emergency signals.
 - [ ] Phase 6: percentile algorithm, metrics schema and exit-code precedence, default threshold behavior.
