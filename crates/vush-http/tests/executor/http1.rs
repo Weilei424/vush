@@ -21,7 +21,7 @@ use vush_core::protocol::http::{HttpBody, HttpExecutor};
 
 use crate::common::{
     LOCALHOST, ReplyFuture, TIMEOUT, TestCa, echo, executor, get, method, poll_once, reply,
-    response, send, spawn_gated_h1, spawn_h1, trusting, write_all,
+    response, send, spawn_gated_h1, spawn_h1, trusting, within, write_all,
 };
 
 /// Serves HTTP/1.1 on `tcp` with `handler`, until the connection ends.
@@ -135,7 +135,7 @@ async fn fifty_hops_in_a_row_share_one_connection() {
     let mut session = executor.new_session();
     let request = get(format!("http://{addr}/"));
 
-    let first = executor.send(&mut session, &request, TIMEOUT).await;
+    let first = executor.send(&mut session, &request, within(TIMEOUT)).await;
     response(&first);
     let connection = first
         .connection
@@ -143,7 +143,7 @@ async fn fifty_hops_in_a_row_share_one_connection() {
     assert!(first.timing.setup.is_some());
 
     for n in 1..50 {
-        let hop = executor.send(&mut session, &request, TIMEOUT).await;
+        let hop = executor.send(&mut session, &request, within(TIMEOUT)).await;
         response(&hop);
         assert_eq!(hop.connection, Some(connection), "hop {n}");
         assert_eq!(hop.timing.setup, None, "hop {n}");
@@ -157,9 +157,9 @@ async fn a_connection_closed_after_its_answer_is_not_reused() {
     let mut session = executor.new_session();
     let request = get(format!("http://{addr}/"));
 
-    let first = executor.send(&mut session, &request, TIMEOUT).await;
+    let first = executor.send(&mut session, &request, within(TIMEOUT)).await;
     response(&first);
-    let second = executor.send(&mut session, &request, TIMEOUT).await;
+    let second = executor.send(&mut session, &request, within(TIMEOUT)).await;
     response(&second);
 
     assert!(first.connection.is_some());
@@ -202,7 +202,7 @@ async fn a_hop_waiting_for_a_connection_takes_one_returned_to_the_pool() {
     // One poll makes the hop a waiter and starts its own connect.
     let mut session = executor.new_session();
     let request = get(format!("https://{addr}/"));
-    let mut waiting = Box::pin(executor.send(&mut session, &request, TIMEOUT));
+    let mut waiting = Box::pin(executor.send(&mut session, &request, within(TIMEOUT)));
     assert!(poll_once(&mut waiting).await.is_pending());
 
     release.send(true).unwrap();
@@ -224,12 +224,16 @@ async fn an_early_answer_to_an_upload_leaves_the_next_hop_a_new_connection() {
     upload.method = method("POST");
     upload.body = Some(HttpBody::Text("x".repeat(32 << 20)));
 
-    let early = executor.send(&mut session, &upload, TIMEOUT).await;
+    let early = executor.send(&mut session, &upload, within(TIMEOUT)).await;
     assert_eq!(response(&early).status, 200);
     // The first connection is still writing the upload, which the server
     // never reads, so the next hop opens a connection of its own.
     let next = executor
-        .send(&mut session, &get(format!("http://{addr}/")), TIMEOUT)
+        .send(
+            &mut session,
+            &get(format!("http://{addr}/")),
+            within(TIMEOUT),
+        )
         .await;
     assert_eq!(response(&next).status, 200);
 
