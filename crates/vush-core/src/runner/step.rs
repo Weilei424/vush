@@ -114,11 +114,12 @@ pub struct StepResult {
 ///   one armed late still ends by the deadline.
 /// - A retry is made only when time is left at the reading before it.
 ///   Otherwise the step ends with no response.
-/// - A retry whose one hop failed as `timeout` in `prepare`, so it sent
-///   nothing, isn't kept once the deadline has been reached: its `send`
-///   found the deadline reached as it started. The step ends with the
-///   attempt before it as its last, no response, and cut short. A step's
-///   first attempt is always kept, so a step always records one.
+/// - A retry whose one hop failed as `timeout` in `prepare` isn't kept once
+///   the deadline has been reached: it sent nothing, because its time ran
+///   out before it could, as its `send` started or while its request was
+///   prepared. The step ends with the attempt before it as its last, no
+///   response, and cut short. A step's first attempt is always kept, so a
+///   step always records one.
 /// - [`StepResult::cut_short`] says whether no time was left as the step
 ///   ended, with a last attempt that timed out or would have been retried.
 ///
@@ -295,8 +296,8 @@ async fn repeat<A: Attempt, T: Timer>(
         }
         let (next, next_response) = attempt.attempt(until(now)).await;
         if sent_nothing(&next) && time_left(deadline, timer) == Some(Duration::ZERO) {
-            // Its `send` found the deadline reached as it started, so the
-            // attempt before it stays the last.
+            // It sent nothing, because its time ran out before it could, so
+            // the attempt before it stays the last.
             return (record, None, true);
         }
         record.push(next);
