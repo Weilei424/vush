@@ -75,10 +75,13 @@ impl ScenarioRunner {
     /// Runs one iteration of the scenario's `steps`, and gives how it ended.
     ///
     /// - **The caller's part.** `executor` must be the scenario's executor,
-    ///   which for a plan is `vush_http::Executors::scenario(index)`, and
-    ///   `iteration.user.session` a session that executor made. The runner
-    ///   can't check either: a session from another executor fails `send` as
-    ///   `invalid_request`. P3.1 reads nothing else of `iteration`.
+    ///   which for a plan is `vush_http::Executors::scenario(index)`,
+    ///   `iteration.user.session` a session that executor made, and `timer`
+    ///   the clock that executor reads, tokio's for `vush_http`: every
+    ///   deadline the runner gives `send` is an instant on `timer`'s clock.
+    ///   The runner can't check any of these: a session from another
+    ///   executor fails `send` as `invalid_request`. P3.1 reads nothing else
+    ///   of `iteration`.
     /// - **Reports.** `sink` is called synchronously, once for each request
     ///   step that started, as soon as the step is judged and before the
     ///   next step starts. `wait` and `repeat` aren't reported. A sink must
@@ -89,16 +92,18 @@ impl ScenarioRunner {
     ///   category (unless it fails as `deadline`; see Limits).
     /// - **Limits.** A `repeat`'s `deadline` is a hard limit on everything
     ///   inside it, timed on `timer`'s clock from when the `repeat` starts:
-    ///   attempts, retry delays and `wait`s get at most the time left. A
-    ///   request step it cuts short that would fail fails as `deadline`,
+    ///   attempts, retry delays and `wait`s end by it. A delay or `wait` it
+    ///   bounds is armed at an instant, so one armed late still ends by it.
+    ///   A request step it cuts short that would fail fails as `deadline`,
     ///   required or not, and ends the iteration as `Failed`, naming the
     ///   outermost `repeat` whose deadline passed. A step that passed stays
     ///   passed. A `wait` it shortens, or a step due with no time left, ends
     ///   the iteration the same way. So does a step that ends after the
     ///   limit, even a loop's last, unless a required step's own failure
-    ///   ended the iteration first. A loop whose last step ends exactly at
-    ///   its limit finishes normally. The iteration's `steps` have no limit
-    ///   of their own.
+    ///   ended the iteration first. A request step's end is read before its
+    ///   report, so the time the sink takes doesn't change how the iteration
+    ///   ends. A loop whose last step ends exactly at its limit finishes
+    ///   normally. The iteration's `steps` have no limit of their own.
     /// - **Cancelling.** Dropping the future cancels the iteration: the step
     ///   in progress is dropped without a report, the executor and the
     ///   session stay usable, and the reports already made stay with the
