@@ -92,6 +92,16 @@ impl ScriptedExecutor {
         RecordingTimer {
             clock: self.clock.clone(),
             sleeps: Mutex::new(Vec::new()),
+            cost: Duration::ZERO,
+        }
+    }
+
+    /// A timer on this executor's clock whose every wait takes `cost` more
+    /// than it was asked for.
+    fn costly_timer(&self, cost: Duration) -> RecordingTimer {
+        RecordingTimer {
+            cost,
+            ..self.timer()
         }
     }
 
@@ -491,11 +501,12 @@ fn a_hand_built_redirect_limit_is_held_to_the_cap() {
     assert!(result.response.is_none());
 }
 
-/// A timer on a fake's clock. It records each wait, and lets the wait's time
-/// pass at once.
+/// A timer on a fake's clock. It records each wait, and lets the wait's time,
+/// plus `cost`, pass at once.
 struct RecordingTimer {
     clock: Clock,
     sleeps: Mutex<Vec<Duration>>,
+    cost: Duration,
 }
 
 impl RecordingTimer {
@@ -507,7 +518,7 @@ impl RecordingTimer {
 impl Timer for RecordingTimer {
     async fn sleep(&self, duration: Duration) {
         self.sleeps.lock().unwrap().push(duration);
-        self.clock.advance(duration);
+        self.clock.advance(duration + self.cost);
     }
 
     fn now(&self) -> Instant {
@@ -538,6 +549,7 @@ fn retrying(attempts: u32, backoff_ms: u64, allow: bool) -> StepPolicy {
             backoff: Duration::from_millis(backoff_ms),
             allow_non_idempotent: allow,
         }),
+        deadline: None,
     }
 }
 
@@ -546,7 +558,13 @@ fn once() -> StepPolicy {
         timeout: THIRTY,
         redirects: 5,
         retry: None,
+        deadline: None,
     }
+}
+
+/// A deadline `by` after the timer's clock now.
+fn within(timer: &RecordingTimer, by: Duration) -> Option<Instant> {
+    Some(timer.now() + by)
 }
 
 fn outcomes(result: &StepResult) -> Vec<Outcome> {
@@ -946,4 +964,157 @@ fn a_step_future_is_send() {
     let fake = ScriptedExecutor::new(vec![], vec![]);
     let timer = fake.timer();
     assert_send(&run_step(&fake, &timer, &mut (), request(), &once()));
+}
+
+fn millis(ms: u64) -> Duration {
+    Duration::from_millis(ms)
+}
+
+#[test]
+fn a_deadline_caps_each_attempts_timeout() {
+    let fake = ScriptedExecutor::new(
+        vec![answered(503, 4), answered(503, 4), answered(200, 1)],
+        vec![Ok(None); 3],
+    );
+    let timer = fake.timer();
+    let mut policy = retrying(3, 0, false);
+    policy.deadline = within(&timer, secs(10));
+    let result = step(&fake, &timer, request(), &policy);
+    assert_eq!(fake.timeouts(), [secs(10), secs(6), secs(2)]);
+    assert_eq!(result.response.unwrap().status, 200);
+    assert!(!result.cut_short);
+}
+
+#[test]
+fn a_retry_delay_that_reaches_the_deadline_keeps_the_response() {
+    let fake = ScriptedExecutor::new(vec![answered(503, 4)], vec![Ok(None)]);
+    let timer = fake.timer();
+    let mut policy = retrying(3, 5000, false);
+    policy.deadline = within(&timer, secs(6));
+    let result = step(&fake, &timer, request(), &policy);
+    assert_eq!(outcomes(&result), [status(503)]);
+    assert_eq!(timer.sleeps(), [secs(2)]);
+    assert_eq!(result.response.as_ref().unwrap().status, 503);
+    assert!(result.cut_short);
+}
+
+#[test]
+fn a_retry_delay_shorter_than_the_time_left_retries() {
+    let fake = ScriptedExecutor::new(vec![answered(503, 1), answered(200, 1)], vec![Ok(None); 2]);
+    let timer = fake.timer();
+    let mut policy = retrying(3, 2000, false);
+    policy.deadline = within(&timer, secs(10));
+    let result = step(&fake, &timer, request(), &policy);
+    assert_eq!(fake.timeouts(), [secs(10), secs(7)]);
+    assert_eq!(timer.sleeps(), [secs(2)]);
+    assert_eq!(result.response.unwrap().status, 200);
+    assert!(!result.cut_short);
+}
+
+#[test]
+fn a_retry_delay_that_wakes_at_the_deadline_ends_without_a_response() {
+    let fake = ScriptedExecutor::new(vec![answered(503, 4)], vec![Ok(None)]);
+    let timer = fake.costly_timer(millis(1));
+    let mut policy = retrying(3, 1999, false);
+    policy.deadline = within(&timer, secs(6));
+    let result = step(&fake, &timer, request(), &policy);
+    assert_eq!(outcomes(&result), [status(503)]);
+    assert_eq!(timer.sleeps(), [millis(1999)]);
+    assert!(result.response.is_none());
+    assert!(result.cut_short);
+}
+
+#[test]
+fn an_attempt_cut_by_the_deadline_is_cut_short() {
+    let timed_out = ended(FailureKind::Timeout, FailureStage::Body);
+    for hop in [
+        failed(FailureKind::Timeout, FailureStage::Body, 10),
+        failed(FailureKind::ConnectionClosed, FailureStage::Body, 12),
+    ] {
+        let fake = ScriptedExecutor::new(vec![hop], vec![]);
+        let timer = fake.timer();
+        let mut policy = once();
+        policy.deadline = within(&timer, secs(10));
+        let result = step(&fake, &timer, request(), &policy);
+        assert_eq!(outcomes(&result), [timed_out]);
+        assert_eq!(fake.timeouts(), [secs(10)]);
+        assert!(result.cut_short);
+    }
+}
+
+#[test]
+fn a_response_at_the_deadline_is_a_timeout_and_cut_short() {
+    let fake = ScriptedExecutor::new(vec![answered(200, 10)], vec![Ok(None)]);
+    let timer = fake.timer();
+    let mut policy = once();
+    policy.deadline = within(&timer, secs(10));
+    let result = step(&fake, &timer, request(), &policy);
+    assert_eq!(
+        outcomes(&result),
+        [ended(FailureKind::Timeout, FailureStage::Prepare)]
+    );
+    assert!(result.response.is_none());
+    assert!(result.cut_short);
+}
+
+#[test]
+fn a_step_with_no_time_left_makes_one_attempt_with_no_time() {
+    let fake = ScriptedExecutor::new(
+        vec![failed(FailureKind::Timeout, FailureStage::Connect, 0)],
+        vec![],
+    );
+    let timer = fake.timer();
+    let mut policy = retrying(3, 0, false);
+    policy.deadline = within(&timer, Duration::ZERO);
+    fake.clock.advance(secs(1));
+    let result = step(&fake, &timer, request(), &policy);
+    assert_eq!(fake.timeouts(), [Duration::ZERO]);
+    assert_eq!(result.record.attempts().len(), 1);
+    assert!(timer.sleeps().is_empty());
+    assert!(result.cut_short);
+}
+
+#[test]
+fn a_timeout_before_the_deadline_is_not_cut_short() {
+    let fake = ScriptedExecutor::new(
+        vec![failed(FailureKind::Timeout, FailureStage::Headers, 5)],
+        vec![],
+    );
+    let timer = fake.timer();
+    let mut policy = once();
+    policy.timeout = secs(5);
+    policy.deadline = within(&timer, secs(10));
+    let result = step(&fake, &timer, request(), &policy);
+    assert!(!result.cut_short);
+}
+
+#[test]
+fn a_requests_own_error_past_the_deadline_is_not_cut_short() {
+    let fake = ScriptedExecutor::new(
+        vec![failed(
+            FailureKind::InvalidRequest,
+            FailureStage::Prepare,
+            12,
+        )],
+        vec![],
+    );
+    let timer = fake.timer();
+    let mut policy = retrying(3, 0, false);
+    policy.deadline = within(&timer, secs(10));
+    let result = step(&fake, &timer, request(), &policy);
+    assert_eq!(
+        outcomes(&result),
+        [ended(FailureKind::InvalidRequest, FailureStage::Prepare)]
+    );
+    assert!(!result.cut_short);
+}
+
+#[test]
+fn without_a_deadline_a_timeout_is_not_cut_short() {
+    let fake = ScriptedExecutor::new(
+        vec![failed(FailureKind::Timeout, FailureStage::Headers, 30)],
+        vec![],
+    );
+    let result = step(&fake, &fake.timer(), request(), &once());
+    assert!(!result.cut_short);
 }
