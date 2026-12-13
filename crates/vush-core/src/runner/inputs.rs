@@ -1,0 +1,155 @@
+//! What one iteration takes in: the user, their variables and the shared
+//! scopes.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::num::NonZeroU32;
+
+use crate::protocol::JsonValue;
+
+/// Everything an iteration reads and writes besides the plan.
+pub struct Iteration<'a, S> {
+    /// The user's number and iteration count.
+    pub vu: Vu,
+    /// The user's own state.
+    pub user: &'a mut UserState<S>,
+    /// The values shared between users.
+    pub scopes: Scopes<'a>,
+}
+
+/// Who runs an iteration, as `vu.id` and `vu.iteration` read it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Vu {
+    /// `vu.id`: the user's number, from 1. Phase 4 fills it.
+    pub id: NonZeroU32,
+    /// `vu.iteration`: how many iterations this user started before this
+    /// one, so 0 in its first, counting iterations that ended early. Phase 4
+    /// fills it.
+    pub iteration: u64,
+}
+
+/// One user's state, which persists across their iterations.
+#[derive(Clone)]
+pub struct UserState<S> {
+    /// The executor's session: cookies, and the user's own pool under
+    /// `pool: vu`. Phase 4 fills it, one per user, from
+    /// `HttpExecutor::new_session`.
+    pub session: S,
+    /// The user's own variables, from `extract` in `vu_setup`, `steps` and
+    /// `vu_teardown`. P3.2 writes them, and Phase 4 keeps or restores them by
+    /// `state`.
+    pub variables: Variables,
+}
+
+impl<S> UserState<S> {
+    /// A user with no variables yet.
+    pub fn new(session: S) -> Self {
+        UserState {
+            session,
+            variables: Variables::new(),
+        }
+    }
+}
+
+/// The variable stores shared by all users, read only.
+#[derive(Debug, Clone, Copy)]
+pub struct Scopes<'a> {
+    /// The values of the `${env.NAME}` names the plan reads, as strings,
+    /// read once when the run starts. The phase that adds `vush run` fills
+    /// it. Core never reads the environment.
+    pub env: &'a Variables,
+    /// The `global.` values the file-level `setup` extracted. P3.5 fills it.
+    pub global: &'a Variables,
+    /// The `scenario.` values this scenario's `setup` extracted. P3.5 fills
+    /// it.
+    pub scenario: &'a Variables,
+}
+
+/// Names, each with a typed value. Nothing writes one in P3.1: the item that
+/// fills each store adds a writer.
+#[derive(Clone, Default, PartialEq)]
+pub struct Variables {
+    map: BTreeMap<String, JsonValue>,
+}
+
+impl Variables {
+    /// A store with no names.
+    pub fn new() -> Self {
+        Variables::default()
+    }
+
+    /// The value held under `name`, if any.
+    pub fn get(&self, name: &str) -> Option<&JsonValue> {
+        self.map.get(name)
+    }
+
+    /// How many names are set.
+    pub fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    /// Whether no name is set.
+    pub fn is_empty(&self) -> bool {
+        self.map.is_empty()
+    }
+}
+
+/// Shows the names in sorted order and never a value: names come from the
+/// plan, while values can be tokens.
+impl fmt::Debug for Variables {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Variables")
+            .field("names", &self.map.keys().collect::<Vec<_>>())
+            .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::plan::JsonNumber;
+
+    fn sample() -> Variables {
+        let mut variables = Variables::new();
+        variables
+            .map
+            .insert("token".into(), JsonValue::String("CANARY-7f3a".into()));
+        variables
+            .map
+            .insert("id".into(), JsonValue::Number(JsonNumber::Int(7)));
+        variables
+    }
+
+    #[test]
+    fn variables_debug_shows_sorted_names_and_no_value() {
+        let variables = sample();
+        assert_eq!(
+            format!("{variables:?}"),
+            r#"Variables { names: ["id", "token"] }"#
+        );
+        let empty = Variables::new();
+        let scopes = Scopes {
+            env: &variables,
+            global: &empty,
+            scenario: &empty,
+        };
+        assert!(!format!("{scopes:?}").contains("CANARY"));
+    }
+
+    #[test]
+    fn variables_are_read_by_name() {
+        let variables = sample();
+        assert_eq!(
+            variables.get("id"),
+            Some(&JsonValue::Number(JsonNumber::Int(7)))
+        );
+        assert_eq!(variables.get("nope"), None);
+        assert_eq!(variables.len(), 2);
+        assert!(Variables::new().is_empty());
+    }
+
+    #[test]
+    fn a_new_user_has_no_variables() {
+        assert!(UserState::new(()).variables == Variables::new());
+    }
+}
