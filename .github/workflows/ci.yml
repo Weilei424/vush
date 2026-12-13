@@ -13,6 +13,19 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+# The jobs set up Rust themselves rather than with
+# actions-rust-lang/setup-rust-toolchain: on macOS that action runs
+# `brew install bash`, and Homebrew has no Intel bottle for bash, so the Intel
+# runner built it from source on every run, for 8 to 14 minutes. These are
+# the settings that action made: warnings fail every build, and dev builds
+# skip incremental state and debug info.
+env:
+  CARGO_BUILD_WARNINGS: deny
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: 0
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: short
+
 jobs:
   fmt:
     name: rustfmt
@@ -20,9 +33,18 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
-      - uses: actions-rust-lang/setup-rust-toolchain@v2
-        with:
-          cache: false
+      - name: Install the toolchain in rust-toolchain.toml
+        shell: bash
+        run: |
+          if ! command -v rustup > /dev/null; then
+            curl --proto '=https' --tlsv1.2 --retry 10 --retry-connrefused -fsSL https://sh.rustup.rs | sh -s -- --default-toolchain none -y
+            echo "${CARGO_HOME:-$HOME/.cargo}/bin" >> "$GITHUB_PATH"
+            export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
+          fi
+          # Older rustup installs the file's toolchain on `show`; newer
+          # rustup needs `toolchain install`.
+          rustup show active-toolchain || rustup toolchain install
+          rustc --version
       - run: cargo fmt --all --check
 
   check:
@@ -39,7 +61,21 @@ jobs:
           - { name: macos-x86_64, runner: macos-15-intel }
     steps:
       - uses: actions/checkout@v7
-      - uses: actions-rust-lang/setup-rust-toolchain@v2
+      - name: Install the toolchain in rust-toolchain.toml
+        shell: bash
+        run: |
+          if ! command -v rustup > /dev/null; then
+            curl --proto '=https' --tlsv1.2 --retry 10 --retry-connrefused -fsSL https://sh.rustup.rs | sh -s -- --default-toolchain none -y
+            echo "${CARGO_HOME:-$HOME/.cargo}/bin" >> "$GITHUB_PATH"
+            export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
+          fi
+          # Older rustup installs the file's toolchain on `show`; newer
+          # rustup needs `toolchain install`.
+          rustup show active-toolchain || rustup toolchain install
+          rustc --version
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --all-targets --locked
       - run: cargo test --workspace --doc --locked
