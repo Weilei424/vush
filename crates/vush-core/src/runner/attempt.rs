@@ -314,7 +314,7 @@ mod tests {
     /// A wait that overflows gives an instant at least half the way to the
     /// latest one: twice the time it adds, and a nanosecond, would overflow.
     #[test]
-    fn a_wait_that_overflows_gets_more_than_half_the_way() {
+    fn a_wait_that_overflows_gets_at_least_half_the_way() {
         let now = Instant::now();
         let deadline = deadline_after(now, Duration::MAX);
         assert!(deadline > now);
