@@ -107,6 +107,10 @@ async fn a_loop_ends_with_too_many_redirects() {
 }
 
 /// The real clock, ahead by `ahead_secs`, which a test's server moves on.
+/// It runs ahead of the executor's clock, tokio's, on purpose, against the
+/// rule that the timer and the executor read one clock: core sees time run
+/// out between hops while each hop still has time left. Its tests check
+/// only core's checks.
 struct Ahead {
     ahead_secs: Arc<AtomicU64>,
 }
