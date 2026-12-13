@@ -1410,13 +1410,14 @@ fn a_last_optional_request_that_ends_past_the_limit_ends_the_iteration() {
     assert_eq!(ending(end), Some((0, StepFailure::Deadline)));
 }
 
-/// Codex's case. A retry whose `send` finds the loop's deadline reached as
-/// it starts sends nothing, and isn't kept, so a step that allows `503`
-/// still passes with its `503`. The executor reads the clock 1 s after a
-/// send is called. The `503` comes back at 2 s of a 4 s loop, the retry
-/// waits 1 s, and its `send` reads 4 s.
+/// The gap the step accepts, as a scenario. The time can run out between
+/// the step's reading before a retry and the executor's own check as `send`
+/// starts. The retry is then recorded as `timeout` in `prepare`, so a step
+/// that allows `503` fails as `deadline`. The executor reads the clock 1 s
+/// after a send is called. The `503` comes back at 2 s of a 4 s loop, the
+/// retry waits 1 s, and its `send` reads 4 s.
 #[test]
-fn a_retry_that_finds_the_limit_reached_leaves_a_passed_step_passed() {
+fn a_retry_refused_as_its_send_starts_fails_the_step_as_deadline() {
     let s = Duration::from_secs;
     let fake = Fake::new(vec![ok(503, s(1)), ok(200, Duration::ZERO)]).checking(s(1));
     let step = with(retrying(get("/a"), s(1)), |r| {
@@ -1426,13 +1427,53 @@ fn a_retry_that_finds_the_limit_reached_leaves_a_passed_step_passed() {
     let (end, reports) = run(&runner(steps), &fake, &fake.timer());
     assert_eq!(
         outcomes(&reports[0]),
-        [Outcome::Response {
-            status: 503,
-            truncated: false,
-        }]
+        [
+            Outcome::Response {
+                status: 503,
+                truncated: false,
+            },
+            Outcome::Failed {
+                kind: FailureKind::Timeout,
+                stage: FailureStage::Prepare,
+            },
+        ]
     );
-    assert_eq!(failures(&reports), [None]);
-    assert_eq!(end, IterationEnd::Completed);
+    assert_eq!(failures(&reports), [Some(StepFailure::Deadline)]);
+    assert_eq!(ending(end), Some((0, StepFailure::Deadline)));
+}
+
+/// Codex's third case, as a scenario. A retry that starts with time left is
+/// kept, even when it spends all of that time preparing its request, so a
+/// step that allows `503` fails as `deadline`. The `503` comes back at 1 s
+/// of a 3 s loop, the retry has no backoff, and its hop fails as `timeout`
+/// in `prepare` at 3 s.
+#[test]
+fn a_retry_that_spends_its_time_preparing_fails_the_step_as_deadline() {
+    let s = Duration::from_secs;
+    let fake = Fake::new(vec![
+        ok(503, s(1)),
+        fail(FailureKind::Timeout, FailureStage::Prepare, s(2)),
+    ]);
+    let step = with(retrying(get("/a"), Duration::ZERO), |r| {
+        r.expect.status = StatusMatch::OneOf(vec![503]);
+    });
+    let steps = vec![repeat(1, s(3), vec![step])];
+    let (end, reports) = run(&runner(steps), &fake, &fake.timer());
+    assert_eq!(
+        outcomes(&reports[0]),
+        [
+            Outcome::Response {
+                status: 503,
+                truncated: false,
+            },
+            Outcome::Failed {
+                kind: FailureKind::Timeout,
+                stage: FailureStage::Prepare,
+            },
+        ]
+    );
+    assert_eq!(failures(&reports), [Some(StepFailure::Deadline)]);
+    assert_eq!(ending(end), Some((0, StepFailure::Deadline)));
 }
 
 /// Reporting a step doesn't make that step end past its limit: the walk
