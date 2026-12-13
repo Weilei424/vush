@@ -31,6 +31,9 @@ pub struct StepPolicy {
     pub redirects: u32,
     /// Retries, off when `None`.
     pub retry: Option<RetryPolicy>,
+    /// The time by which the whole step must end, on the caller's clock, or
+    /// no limit when `None`.
+    pub deadline: Option<Instant>,
 }
 
 /// What [`run_step`] leaves behind.
@@ -38,8 +41,16 @@ pub struct StepPolicy {
 pub struct StepResult {
     /// Every attempt, in order.
     pub record: StepRecord,
-    /// The last attempt's response, present only when it ended in one.
+    /// The last attempt's response, present only when it ended in one. One
+    /// case has none though the last attempt ended in a response: a retry
+    /// delay shorter than the time left that wakes at or past the deadline,
+    /// after the response was dropped.
     pub response: Option<HttpResponse>,
+    /// Whether the deadline cut the step short: no time is left as the step
+    /// ends, and either the last attempt failed as `timeout`, or its outcome
+    /// is one that is retried and the step had attempts to spare. Always
+    /// `false` without a deadline.
+    pub cut_short: bool,
 }
 
 /// Runs one request step as one or more attempts, each one a
@@ -68,6 +79,21 @@ pub struct StepResult {
 ///   takes at most `attempts × timeout + (attempts − 1) × backoff`, with
 ///   each so capped, on the caller's clock.
 ///
+/// With a `deadline`, "left" is the time from `timer.now()` to it, zero once
+/// it has passed:
+///
+/// - Each attempt's timeout is the smaller of `timeout` and the time left as
+///   it starts, so a step that starts with no time left makes its first
+///   attempt with a zero timeout.
+/// - An attempt that would be retried but ends with no time left ends the
+///   step at once, with its response and no wait.
+/// - When `backoff` is at least the time left, the step keeps the response,
+///   waits the time left, and ends. Otherwise it drops the response and waits
+///   `backoff`, then attempts again, or ends with no response if the timer
+///   woke with no time left.
+/// - [`StepResult::cut_short`] says whether no time was left as the step
+///   ended, with a last attempt that timed out or would have been retried.
+///
 /// The future is `Send` whenever the executor's and the timer's futures are.
 ///
 /// [`MAX_REDIRECTS`]: crate::plan::MAX_REDIRECTS
@@ -95,11 +121,22 @@ pub async fn run_step<E: HttpExecutor, T: Timer>(
         timer,
         session,
         request,
-        timeout: policy.timeout,
         redirects: policy.redirects,
     };
-    let (record, response) = repeat(attempts, backoff, timer, &mut driver).await;
-    StepResult { record, response }
+    let (record, response, cut_short) = repeat(
+        attempts,
+        backoff,
+        policy.timeout,
+        policy.deadline,
+        timer,
+        &mut driver,
+    )
+    .await;
+    StepResult {
+        record,
+        response,
+        cut_short,
+    }
 }
 
 /// Where a step's attempts come from: [`Driver`] for [`run_step`], and a fake
@@ -108,8 +145,12 @@ trait Attempt {
     /// The response an attempt can end with.
     type Response;
 
-    /// Makes the next attempt, and gives its record and its response.
-    fn attempt(&mut self) -> impl Future<Output = (AttemptRecord, Option<Self::Response>)>;
+    /// Makes the next attempt within `timeout`, and gives its record and its
+    /// response.
+    fn attempt(
+        &mut self,
+        timeout: Duration,
+    ) -> impl Future<Output = (AttemptRecord, Option<Self::Response>)>;
 }
 
 /// The attempts [`run_step`] makes: each one a [`run_attempt`] of the
@@ -119,20 +160,19 @@ struct Driver<'a, E: HttpExecutor, T: Timer> {
     timer: &'a T,
     session: &'a mut E::Session,
     request: HttpRequest,
-    timeout: Duration,
     redirects: u32,
 }
 
 impl<E: HttpExecutor, T: Timer> Attempt for Driver<'_, E, T> {
     type Response = HttpResponse;
 
-    async fn attempt(&mut self) -> (AttemptRecord, Option<HttpResponse>) {
+    async fn attempt(&mut self, timeout: Duration) -> (AttemptRecord, Option<HttpResponse>) {
         let result = run_attempt(
             self.executor,
             self.timer,
             self.session,
             &self.request,
-            self.timeout,
+            timeout,
             self.redirects,
         )
         .await;
@@ -141,30 +181,62 @@ impl<E: HttpExecutor, T: Timer> Attempt for Driver<'_, E, T> {
 }
 
 /// The attempt loop of [`run_step`]: makes up to `attempts` attempts through
-/// `attempt`, and waits `backoff` through `timer` before each retry.
+/// `attempt`, each within `timeout` or the time left to `deadline` if that is
+/// less, and waits `backoff` through `timer` before each retry. It also says
+/// whether the deadline cut the step short.
 ///
 /// The response of an attempt that is retried is dropped before the wait
 /// starts, so a retrying step never holds two responses, each up to the
-/// response-size limit, at once. It is generic over the attempts so a test
-/// can see when a response drops.
+/// response-size limit, at once. The one exception is a wait that reaches the
+/// deadline, which ends the step with that response. It is generic over the
+/// attempts so a test can see when a response drops.
 async fn repeat<A: Attempt, T: Timer>(
     attempts: u32,
     backoff: Duration,
+    timeout: Duration,
+    deadline: Option<Instant>,
     timer: &T,
     attempt: &mut A,
-) -> (StepRecord, Option<A::Response>) {
-    let (first, mut response) = attempt.attempt().await;
+) -> (StepRecord, Option<A::Response>, bool) {
+    let left = |timer: &T| deadline.map(|d| d.saturating_duration_since(timer.now()));
+    let capped = |left: Option<Duration>| left.map_or(timeout, |left| timeout.min(left));
+    let (first, mut response) = attempt.attempt(capped(left(timer))).await;
     let mut record = StepRecord::new(first);
     let mut made = 1;
-    while made < attempts && is_retryable(record.attempts().last().map(|a| a.outcome())) {
+    loop {
+        let outcome = record.attempts().last().map(|a| a.outcome());
+        let retry = made < attempts && is_retryable(outcome);
+        let remaining = left(timer);
+        let none_left = remaining == Some(Duration::ZERO);
+        if !retry {
+            let timed_out = matches!(
+                outcome,
+                Some(Outcome::Failed {
+                    kind: FailureKind::Timeout,
+                    ..
+                })
+            );
+            return (record, response, none_left && timed_out);
+        }
+        match remaining {
+            Some(Duration::ZERO) => return (record, response, true),
+            Some(left) if backoff >= left => {
+                timer.sleep(left).await;
+                return (record, response, true);
+            }
+            _ => {}
+        }
         drop(response.take());
         timer.sleep(backoff).await;
-        let (next, next_response) = attempt.attempt().await;
+        let remaining = left(timer);
+        if remaining == Some(Duration::ZERO) {
+            return (record, None, true);
+        }
+        let (next, next_response) = attempt.attempt(capped(remaining)).await;
         record.push(next);
         response = next_response;
         made += 1;
     }
-    (record, response)
 }
 
 fn is_retryable(outcome: Option<Outcome>) -> bool {
@@ -251,7 +323,7 @@ mod tests {
     impl Attempt for Busy {
         type Response = Counted;
 
-        async fn attempt(&mut self) -> (AttemptRecord, Option<Counted>) {
+        async fn attempt(&mut self, _timeout: Duration) -> (AttemptRecord, Option<Counted>) {
             self.made += 1;
             self.live.fetch_add(1, Ordering::SeqCst);
             let response = Counted {
@@ -294,7 +366,14 @@ mod tests {
             made: 0,
         };
         let backoff = Duration::from_millis(100);
-        let (record, response) = block_on(repeat(3, backoff, &timer, &mut busy));
+        let (record, response, _) = block_on(repeat(
+            3,
+            backoff,
+            Duration::from_secs(30),
+            None,
+            &timer,
+            &mut busy,
+        ));
         assert_eq!(record.attempts().len(), 3);
         assert_eq!(*timer.seen.lock().unwrap(), [0, 0]);
         let response = response.expect("the last attempt's response");
@@ -323,7 +402,7 @@ mod tests {
     impl Attempt for Statuses {
         type Response = u16;
 
-        async fn attempt(&mut self) -> (AttemptRecord, Option<u16>) {
+        async fn attempt(&mut self, _timeout: Duration) -> (AttemptRecord, Option<u16>) {
             let status = self.statuses[self.made];
             self.made += 1;
             (answered(status), Some(status))
@@ -346,7 +425,14 @@ mod tests {
     fn two_attempts(statuses: &[u16]) -> (Vec<u16>, Option<u16>) {
         let mut answers = Statuses::new(statuses);
         let timer = Still(Instant::now());
-        let (record, response) = block_on(repeat(2, Duration::ZERO, &timer, &mut answers));
+        let (record, response, _) = block_on(repeat(
+            2,
+            Duration::ZERO,
+            Duration::from_secs(30),
+            None,
+            &timer,
+            &mut answers,
+        ));
         let seen = record
             .attempts()
             .iter()
