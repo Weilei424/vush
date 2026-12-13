@@ -13,7 +13,9 @@ use http::header::{COOKIE, SET_COOKIE};
 use http::{HeaderValue, Method, Request, Response, StatusCode, Version};
 use http_body_util::BodyExt;
 use rustls::RootCertStore;
-use vush_core::plan::{HttpSettings, HttpVersion, MAX_COOKIES, MAX_RESPONSE_SIZE, ResourceLimits};
+use vush_core::plan::{
+    HttpSettings, HttpVersion, MAX_COOKIES, MAX_DURATION, MAX_RESPONSE_SIZE, ResourceLimits,
+};
 use vush_core::protocol::http::{HttpExecutor, HttpHop, HttpRequest, HttpResponse, WireVersion};
 use vush_core::protocol::{BodySizes, Failure, FailureKind, FailureStage, HopTiming};
 
@@ -284,14 +286,15 @@ pub(crate) enum Transport {
 ///   attempt's deadline, and follows redirects itself. A hop's deadline is
 ///   an instant on tokio's clock, the one `tokio::time::Instant::now`
 ///   reads, paused or not, so the timer core runs the executor with must
-///   read that clock too. Every hop has a deadline, so every hop is timed.
-///   `send` uses the deadline as it is, and adds no time of its own: a hop
-///   whose deadline is at or before its start fails as `timeout` in
-///   `prepare` and sends nothing. A hop that ends at or after its deadline
-///   fails as `timeout`, even when its body was all read or it failed
-///   another way on the way. A request that fails its own checks is the
-///   exception: it fails as `invalid_request` in `prepare`, however long the
-///   checks took, so a step's `retry` never retries it.
+///   read that clock too. Every hop has a deadline, so every hop is timed,
+///   for at most [`MAX_DURATION`] after its start: a later deadline acts as
+///   that cap. `send` uses the deadline as it is, and adds no time of its
+///   own: a hop whose deadline is at or before its start fails as `timeout`
+///   in `prepare` and sends nothing. A hop that ends at or after its
+///   deadline fails as `timeout`, even when its body was all read or it
+///   failed another way on the way. A request that fails its own checks is
+///   the exception: it fails as `invalid_request` in `prepare`, however long
+///   the checks took, so a step's `retry` never retries it.
 /// - `tls.ca_file` names a PEM file, resolved against the test file's
 ///   directory, whose certificates are trusted as well as the system's
 ///   roots. It is read once, while building. `tls.insecure` accepts any
@@ -431,7 +434,10 @@ impl Executor {
     /// while a body decodes or while its frames keep coming. A hop that ends at
     /// or after its deadline, with `Ok` or a failure, still ran out of time,
     /// and reports a timeout too (see [`settle`]). Every hop has a deadline,
-    /// so every hop is timed.
+    /// so every hop is timed. The timer is armed at the deadline, or at
+    /// [`MAX_DURATION`] after the hop's start if that is earlier, because
+    /// tokio's timer panics on an instant within 1 ms of the latest one the
+    /// clock can hold. No attempt lasts longer than that cap anyway.
     async fn exchange(
         &self,
         sending: Sending<'_>,
@@ -446,12 +452,16 @@ impl Executor {
         // when h2 takes it. Every move is on this hop's task.
         let marker = StageMarker::new();
         marker.set(FailureStage::Connect);
+        let wake = progress
+            .start
+            .checked_add(MAX_DURATION)
+            .map_or(deadline, |cap| cap.min(deadline));
         let hop = self.drive(sending, &marker, deadline, progress, jar);
         let mut hop = std::pin::pin!(hop);
         let outcome = tokio::select! {
             biased;
             outcome = &mut hop => outcome,
-            () = tokio::time::sleep_until(deadline.into()) => {
+            () = tokio::time::sleep_until(wake.into()) => {
                 // The hop isn't polled again, so the marker stays where its
                 // last poll left it.
                 return Err(timeout(marker.get()));
@@ -627,6 +637,10 @@ impl HttpExecutor for Executor {
         }
     }
 
+    /// Sends one hop, which ends by `deadline` (see [`Executor`]). A hop
+    /// never waits more than [`MAX_DURATION`], core's cap on an attempt's
+    /// timeout, after its start: a later deadline, even the latest instant
+    /// the clock can hold, times the hop out then.
     async fn send(
         &self,
         session: &mut Session,
@@ -1401,7 +1415,9 @@ mod tests {
             "http://h.test/".to_owned(),
             &[("Cookie", "a=1"), ("Cookie", "b=2")],
         );
-        let prepared = ready(&request, Some(&mut jar), within(NAMED_TIMEOUT), false).unwrap();
+        // A deadline an hour off, which preparing never reaches.
+        let far_off = within(Duration::from_secs(3600));
+        let prepared = ready(&request, Some(&mut jar), far_off, false).unwrap();
         let values: Vec<&[u8]> = prepared
             .headers
             .get_all(COOKIE)
