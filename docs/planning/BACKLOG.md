@@ -534,7 +534,7 @@
   - [x] `run_step` keeps to an outer deadline (plan Task 1).
   - [x] Step-failure categories and an iteration's inputs (plan Task 2).
   - [x] Building a runner: step numbers and refusals (plan Task 3).
-  - [ ] Running an iteration: requests, the status check, `wait`, `repeat`, fail-fast and reports (plan Task 4).
+  - [x] Running an iteration: requests, the status check, `wait`, `repeat`, fail-fast and reports (plan Task 4).
   - [ ] Hard limits (plan Task 5).
   - [ ] End-to-end tests over the real executor (plan Task 6).
   - [ ] Documents (plan Task 7).
