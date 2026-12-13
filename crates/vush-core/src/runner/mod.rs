@@ -1,15 +1,19 @@
-//! The scenario runner's request driver. Phase 3 adds the rest.
+//! The scenario runner and its request driver.
 
 mod attempt;
 mod build;
 mod failure;
 mod inputs;
+mod report;
+mod request;
 mod scenario;
 mod step;
+mod walk;
 
 pub use attempt::{AttemptResult, run_attempt};
 pub use build::{RunnerError, Unsupported};
 pub use failure::StepFailure;
 pub use inputs::{Iteration, Scopes, UserState, Variables, Vu};
+pub use report::{IterationEnd, StepId, StepReport, StepSink};
 pub use scenario::ScenarioRunner;
 pub use step::{StepPolicy, StepResult, Timer, run_step};
