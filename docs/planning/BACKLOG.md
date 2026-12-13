@@ -533,7 +533,7 @@
     - **Hard limits.** A `repeat`'s `deadline`, and P3.5's `hook_timeout`, cap every attempt, retry delay and `wait` inside them. Limits nest, and the earliest applies. Once one runs out nothing more starts, the step in progress fails as `deadline`, and the iteration ends naming the outermost `repeat` whose deadline passed. `run_step` gains the outer deadline this needs.
   - [x] `run_step` keeps to an outer deadline (plan Task 1).
   - [x] Step-failure categories and an iteration's inputs (plan Task 2).
-  - [ ] Building a runner: step numbers and refusals (plan Task 3).
+  - [x] Building a runner: step numbers and refusals (plan Task 3).
   - [ ] Running an iteration: requests, the status check, `wait`, `repeat`, fail-fast and reports (plan Task 4).
   - [ ] Hard limits (plan Task 5).
   - [ ] End-to-end tests over the real executor (plan Task 6).
