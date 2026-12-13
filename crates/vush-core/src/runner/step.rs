@@ -201,9 +201,10 @@ impl<E: HttpExecutor, T: Timer> Attempt for Driver<'_, E, T> {
 ///
 /// The response of an attempt that is retried is dropped before the wait
 /// starts, so a retrying step never holds two responses, each up to the
-/// response-size limit, at once. The one exception is a wait that reaches the
-/// deadline, which ends the step with that response. It is generic over the
-/// attempts so a test can see when a response drops.
+/// response-size limit, at once. The one exception is a wait judged, before
+/// the drop, to reach the deadline, which ends the step with that response.
+/// A wait cut to the time left after the drop ends it with none. It is
+/// generic over the attempts so a test can see when a response drops.
 async fn repeat<A: Attempt, T: Timer>(
     attempts: u32,
     backoff: Duration,
