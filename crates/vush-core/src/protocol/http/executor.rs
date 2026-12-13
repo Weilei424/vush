@@ -1,6 +1,6 @@
 //! The trait an HTTP executor implements.
 
-use std::time::Duration;
+use std::time::Instant;
 
 use crate::protocol::Failure;
 use crate::protocol::http::{HttpHop, HttpRequest, HttpResponse};
@@ -24,17 +24,24 @@ use crate::protocol::http::{HttpHop, HttpRequest, HttpResponse};
 ///    hop gone before it starts the request drops it unsent. Such a hop
 ///    counts as maybe sent, an over-count, never an under-count. `send`
 ///    never follows a redirect and never retries.
-/// 2. **Finite time.** `timeout` covers the whole hop: preparing the request,
-///    connecting, sending, the response head and the body. The body is read to
-///    the end within `timeout`, whatever its length. A hop that runs out of
-///    time ends with a `timeout` failure. Only preparing can run past
-///    `timeout`, because it is synchronous and can't be cut short: a hop whose
-///    preparation used up the time fails with `timeout` in `prepare` as soon
-///    as it is done, without sending anything. A zero `timeout` fails the same
-///    way before preparing. A request that fails its checks while preparing
-///    is the exception: it fails with `invalid_request` in `prepare`, however
-///    long the checks took, because core never retries `invalid_request`
-///    but may retry a `timeout`.
+/// 2. **Finite time.** `deadline` is an instant on the caller's clock: the
+///    clock of the [`Timer`](crate::runner::Timer) core runs the executor
+///    with, so the executor and that timer read one clock. `send` uses the
+///    deadline as it is, and never adds a time of its own to a reading of
+///    its own. The whole hop ends by the deadline: preparing the request,
+///    connecting, sending, the response head and the body. The body is read
+///    to the end by the deadline, whatever its length. A hop that runs out of
+///    time ends with a `timeout` failure. A `send` called at or past its
+///    deadline fails with `timeout` in `prepare` before preparing, and sends
+///    nothing. Only preparing can run past the deadline, because it is
+///    synchronous and can't be cut short: a hop whose preparation reached the
+///    deadline fails with `timeout` in `prepare` as soon as it is done,
+///    without sending anything. A request that fails its checks while
+///    preparing is the exception: it fails with `invalid_request` in
+///    `prepare`, however long the checks took, because core never retries
+///    `invalid_request` but may retry a `timeout`. `None` is no deadline,
+///    which core passes only when even an attempt's capped timeout can't be
+///    added to the clock's [`Instant`].
 /// 3. **No panics on input.** Nothing a server or the network does, and
 ///    nothing in a request (for example a header value holding `\r\n`), makes
 ///    `send` or `follow` panic. Every problem comes back as a [`Failure`].
@@ -88,6 +95,8 @@ pub trait HttpExecutor: Send + Sync + 'static {
     fn new_session(&self) -> Self::Session;
 
     /// Sends one request and returns its hop (contract points 1 to 5 and 8).
+    /// `deadline` is when the hop must end, on the caller's clock, or `None`
+    /// for no deadline (contract point 2).
     ///
     /// An implementation may write `async fn send(&self, …) -> HttpHop`, as
     /// the test fake does. The future must still be `Send`.
@@ -95,7 +104,7 @@ pub trait HttpExecutor: Send + Sync + 'static {
         &self,
         session: &mut Self::Session,
         request: &HttpRequest,
-        timeout: Duration,
+        deadline: Option<Instant>,
     ) -> impl Future<Output = HttpHop> + Send;
 
     /// Decides whether `response` is a redirect, and what to send next
