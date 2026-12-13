@@ -76,10 +76,11 @@ impl Frame<'_> {
 /// - Under a limit, the walk reads the clock once as a step is due. The step
 ///   doesn't start when that reading is at or past the limit.
 /// - Under a limit, the walk also reads the clock once as a request or
-///   `wait` step ends: for a request step, before it is reported, so a sink
-///   that takes time can't change how the iteration ends, and for a `wait`,
-///   as it wakes. That one reading judges the step's end and names a limit's
-///   ending.
+///   `wait` step ends: for a request step, before it is reported, and for a
+///   `wait`, as it wakes. That one reading decides whether the step ended
+///   past its limit, and names a limit's ending. So the time a sink takes
+///   can't make the step it reports end past its limit, but it counts
+///   against the step due next.
 /// - A request or `wait` step that ends after its list's limit ends the
 ///   iteration, a request step once it is reported, unless a `required`
 ///   failure of its own ended it first. One that ends exactly at the limit
