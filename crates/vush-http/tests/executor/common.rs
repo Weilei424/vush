@@ -230,8 +230,8 @@ impl Timer for RealClock {
 
 /// A deadline `timeout` from now on tokio's clock, the clock the executor
 /// reads, for a `send`.
-pub fn within(timeout: Duration) -> Option<Instant> {
-    RealClock.now().checked_add(timeout)
+pub fn within(timeout: Duration) -> Instant {
+    RealClock.now() + timeout
 }
 
 /// Sends `request` on a fresh session, within [`TIMEOUT`].
