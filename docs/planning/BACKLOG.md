@@ -537,7 +537,7 @@
   - [x] Running an iteration: requests, the status check, `wait`, `repeat`, fail-fast and reports (plan Task 4).
   - [x] Hard limits (plan Task 5).
   - [x] End-to-end tests over the real executor (plan Task 6).
-  - [ ] Documents (plan Task 7).
+  - [x] Documents (plan Task 7).
   - [ ] CI green on all four runners after the user pushes (plan Task 8).
 - [ ] P3.2 Add per-VU state, JSON/header extraction, interpolation and cookie/token propagation.
   - From P2.4: cookies already carry over through the session's jar, and the response keeps its `Set-Cookie` headers for `extract`. P3.2 only needs to propagate tokens.
