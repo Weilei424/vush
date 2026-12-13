@@ -1,6 +1,6 @@
 # Backlog — Vush
 
-> **Status:** MVP planning baseline, 2026-11-01. Phase 0 complete 2026-11-01 (CI green on all four targets); Phase 1 complete 2026-11-11 (CI green on all four targets); Phase 2 in progress (P2.1 complete 2026-11-11, CI green on all four targets); Phases 3–8 remain baseline planning. `IMPLEMENTATION_PLAN.md` defines phase goals and acceptance criteria; `ARCHITECTURE_NOTES.md` is the architecture reference. This is a phase/task checklist, **not** a substitute for phase-specific design specs/plans.
+> **Status:** MVP planning baseline, 2026-11-01. Phase 0 complete 2026-11-01 (CI green on all four targets); Phase 1 complete 2026-11-11 (CI green on all four targets); Phase 2 complete 2026-12-12 (CI green on all four targets); Phases 3–8 remain baseline planning. `IMPLEMENTATION_PLAN.md` defines phase goals and acceptance criteria; `ARCHITECTURE_NOTES.md` is the architecture reference. This is a phase/task checklist, **not** a substitute for phase-specific design specs/plans.
 
 ## Status legend
 
@@ -286,7 +286,7 @@
     - Making the plaintext reuse tests deterministic moves to P2.6.
   - [x] Codex review round 5 fix (2026-11-22): the pool-key test pins that `decompress` doesn't change pool sharing.
   - [x] CI green on all four runners after the user pushes (plan Task 6). Run 45119738867 on `4517307`, 2026-11-22, then run 45130538974 on `1737c04` with the round 5 fix, covering every Codex fix.
-- [ ] P2.6 Add local test-server integration tests for success, failure, delay, redirect, oversized body, TLS and reuse (design approved 2026-11-23).
+- [x] P2.6 Add local test-server integration tests for success, failure, delay, redirect, oversized body, TLS and reuse (design approved 2026-11-23, finished 2026-12-12).
   - Spec: `docs/superpowers/specs/2026-11-23-phase-2-6-executor-contract-suite-design.md` · Plan: `docs/superpowers/plans/2026-11-23-phase-2-6-executor-contract-suite.md` (local only).
   - Decided 2026-11-23:
     - **Keep hyper-util's pool** (answers P2.5's reuse note). Vush doesn't guarantee HTTP/1.1 reuse:
@@ -313,9 +313,9 @@
   - [x] Fixes from Codex's fourth review (2026-11-26): a write whose stall wait has run past the limit fails even when the socket would take bytes again, and a hop that hyper-util moves to a new connection, and that runs out of time while connecting it, reports `timeout` in `connect` with no connection.
   - [x] Fixes from Codex's fifth review (2026-11-26): a hop is in `headers` once hyper gives its request to a connection, not once hyper-util assigns it one, so a hop that a GOAWAY hands back, or that waits for a free HTTP/2 stream, times out in `connect` with no connection. A failure that comes after the deadline becomes a timeout in its own stage.
   - [x] Fix from Codex's sixth review (2026-11-26): a failure whose request never went out is in `connect`, not `headers`. That covers a new connection that closes before taking the request, and a connection that hands it back unsent.
-  - [~] Own the HTTP/2 stream limit (Codex's sixth review, 2026-11-26; chosen by the user the same day). Under HTTP/2, h2 holds one request per connection until the server allows another stream, and it sends that request once a stream frees, even after its hop timed out or was dropped. Vush is to hand h2 a request only when a stream is free, so an ended hop's request never goes out. On 2026-11-27 the user picked Vush's own connection pool for this, so the work moved to P2.7.
-  - [ ] CI green on all four runners after the user pushes (plan Task 5). Phase 2 is marked complete after P2.7.
-- [~] P2.7 Own the connection pool: HTTP/1.1 on hyper's connection API, HTTP/2 on h2 with a stream gate, so a hop that ends while it waits for a stream never sends its request (design approved 2026-11-27).
+  - [x] Own the HTTP/2 stream limit (Codex's sixth review, 2026-11-26; chosen by the user the same day). Under HTTP/2, h2 holds one request per connection until the server allows another stream, and it sends that request once a stream frees, even after its hop timed out or was dropped. Vush is to hand h2 a request only when a stream is free, so an ended hop's request never goes out. On 2026-11-27 the user picked Vush's own connection pool for this, so the work moved to P2.7. It is done there.
+  - [x] CI green on all four runners after the user pushes (plan Task 5). Run 49042405820 on `7419c07`, 2026-12-12, after P2.7. Phase 2 is marked complete there.
+- [x] P2.7 Own the connection pool: HTTP/1.1 on hyper's connection API, HTTP/2 on h2 with a stream gate, so a hop that ends while it waits for a stream never sends its request (design approved 2026-11-27, finished 2026-12-12).
   - Spec: `docs/superpowers/specs/2026-11-27-phase-2-7-own-connection-pool-design.md` · Plan: `docs/superpowers/plans/2026-11-27-phase-2-7-own-connection-pool.md` (local only).
   - It changes P2.2's decision "hyper + hyper-util with Vush's own connector". It also makes HTTP/1.1 reuse certain for hops in a row, and gives every hop waiting for an `http2` connect that connect's own failure.
   - Decided 2026-11-27:
@@ -518,7 +518,7 @@
     - Refuse an HTTP/2 response whose head, interim or final, carries a pseudo-header field defined for requests, or whose trailers open with a pseudo-header field (RFC 9113 §8.3). h2 0.4.20 drops those without refusing the response, so Vush never sees them, and a final head that carries one stores its `Set-Cookie`.
     - Refuse an HTTP/2 field section with a connection-specific field, a `te` other than `trailers`, or a misplaced or repeated pseudo-header field when the frame that holds that field ends inside a later field. h2 0.4.20 then drops the field without refusing the response.
     - Count a `:protocol` field toward the 16 KiB in every frame of its field section. h2 0.4.20 counts it only in the frame that holds it, so a head or trailer section that goes on in a later frame can be larger in full.
-  - [ ] CI green on all four runners after the user pushes, and Phase 2 marked complete (plan Task 7).
+  - [x] CI green on all four runners after the user pushes, and Phase 2 marked complete (plan Task 7). Run 49042405820 on `7419c07`, 2026-12-12, covering every fix through Codex's fortieth review and the macOS test fix. Phase 2 is marked complete here, in `IMPLEMENTATION_PLAN.md` and in `ARCHITECTURE_NOTES.md`.
 
 ## Phase 3 Execution Checklist — Scenario interpreter
 
