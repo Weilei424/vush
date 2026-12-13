@@ -1259,23 +1259,51 @@ fn a_send_gets_the_step_deadline_itself_on_a_moving_clock() {
     }
 }
 
-/// Codex's case. A retry whose `send` finds the deadline reached as it
-/// starts sends nothing, and isn't kept: it doesn't replace the step's last
-/// outcome. Every timer read lets 1 s pass, and the executor reads the
-/// clock 3 s after a send is called. The deadline is at 12 s. The first
-/// attempt's `503` comes back at 5 s, and the retry has no backoff. The step
-/// reads 9 s before the retry, so the retry's deadline is the step's, but
-/// its `send` reads 12 s and sends nothing. The step ends with the `503` as
-/// its last attempt, no response, and cut short.
+/// The gap the step accepts. A retry is made only when time is left at the
+/// reading before it, but the time can run out before the executor checks
+/// the deadline as `send` starts. The retry is then recorded as `timeout` in
+/// `prepare`, and it is the step's last attempt. Every timer read lets 1 s
+/// pass, and the executor reads the clock 3 s after a send is called. The
+/// deadline is at 12 s. The first attempt's `503` comes back at 5 s, and the
+/// retry has no backoff. The step reads 9 s before the retry, so the retry's
+/// deadline is the step's, but its `send` reads 12 s and sends nothing. The
+/// step ends with the retry as its last attempt, no response, and cut short.
 #[test]
-fn a_retry_that_finds_the_deadline_reached_is_not_kept() {
+fn a_retry_refused_as_its_send_starts_is_a_timeout_in_prepare() {
     let fake = ScriptedExecutor::new(vec![answered(503, 1), answered(200, 0)], vec![Ok(None); 2])
         .checking(secs(3));
     let timer = fake.ticking_timer(secs(1));
     let mut policy = retrying(3, 0, false);
     policy.deadline = Some(fake.clock.now() + secs(12));
     let result = step(&fake, &timer, request(), &policy);
-    assert_eq!(outcomes(&result), [status(503)]);
+    let timeout = ended(FailureKind::Timeout, FailureStage::Prepare);
+    assert_eq!(outcomes(&result), [status(503), timeout]);
+    assert_eq!(fake.sent_at().len(), 1);
+    assert!(result.response.is_none());
+    assert!(result.cut_short);
+}
+
+/// Codex's third case. A retry that starts with time left is kept, even
+/// when it spends all of that time preparing its request. The deadline is at
+/// 3 s. The first attempt's `503` comes back at 1 s, and the retry has no
+/// backoff, so it starts with 2 s left. Its hop fails as `timeout` in
+/// `prepare` at 3 s.
+#[test]
+fn a_retry_that_spends_its_time_preparing_is_kept() {
+    let fake = ScriptedExecutor::new(
+        vec![
+            answered(503, 1),
+            failed(FailureKind::Timeout, FailureStage::Prepare, 2),
+        ],
+        vec![Ok(None)],
+    );
+    let timer = fake.timer();
+    let mut policy = retrying(3, 0, false);
+    policy.deadline = within(&timer, secs(3));
+    let result = step(&fake, &timer, request(), &policy);
+    let timeout = ended(FailureKind::Timeout, FailureStage::Prepare);
+    assert_eq!(outcomes(&result), [status(503), timeout]);
+    assert_eq!(fake.timeouts(), [secs(3), secs(2)]);
     assert!(result.response.is_none());
     assert!(result.cut_short);
 }
