@@ -53,16 +53,27 @@ impl Clock {
 /// Gives each `send` its scripted hop, and each `follow` its scripted answer.
 /// Its clock moves only when a fake moves it: by each hop's `timing.total`
 /// as the hop is sent, by each scripted follow time as `follow` answers, by
-/// each wait of a timer from [`ScriptedExecutor::timer`], and by each read of
-/// a timer from [`ScriptedExecutor::ticking_timer`].
+/// each wait of a timer from [`ScriptedExecutor::timer`], by each read of
+/// a timer from [`ScriptedExecutor::ticking_timer`], and as each `send` of
+/// a fake from [`ScriptedExecutor::checking`] starts.
 struct ScriptedExecutor {
     hops: Mutex<VecDeque<HttpHop>>,
     follows: Mutex<VecDeque<Result<Option<HttpRequest>, Failure>>>,
     /// How long each `follow` takes, in order, and no time once they run out.
     follow_times: Mutex<VecDeque<Duration>>,
     clock: Clock,
+    /// The time left before each `send`'s deadline as it starts, on the
+    /// fake's clock, or `Duration::MAX` with no deadline.
     timeouts: Mutex<Vec<Duration>>,
-    /// The clock's time as each `send` starts.
+    /// The deadline each `send` got.
+    deadlines: Mutex<Vec<Option<Instant>>>,
+    /// When set, each `send` first lets this pass, as a thread paused before
+    /// the executor reads its clock would see, and then checks its deadline
+    /// there, as a real executor does: one at or past it fails as `timeout`
+    /// in `prepare`, sends nothing and uses no scripted hop.
+    entry: Option<Duration>,
+    /// The clock's time as each request goes out, which is as its `send`
+    /// starts. A `send` that sent nothing isn't here.
     sent_at: Mutex<Vec<Instant>>,
     urls: Mutex<Vec<RequestUrl>>,
     /// Where each sent request's URL text lives, so a copy shows.
@@ -78,6 +89,8 @@ impl ScriptedExecutor {
             follow_times: Mutex::new(VecDeque::new()),
             clock: Clock::new(),
             timeouts: Mutex::new(Vec::new()),
+            deadlines: Mutex::new(Vec::new()),
+            entry: None,
             sent_at: Mutex::new(Vec::new()),
             urls: Mutex::new(Vec::new()),
             url_addresses: Mutex::new(Vec::new()),
@@ -91,6 +104,15 @@ impl ScriptedExecutor {
         self
     }
 
+    /// The same, where each `send` checks its deadline at entry, `pause`
+    /// after it is called (see [`ScriptedExecutor::entry`]).
+    fn checking(self, pause: Duration) -> Self {
+        Self {
+            entry: Some(pause),
+            ..self
+        }
+    }
+
     /// A timer on this executor's clock.
     fn timer(&self) -> RecordingTimer {
         RecordingTimer {
@@ -98,6 +120,7 @@ impl ScriptedExecutor {
             sleeps: Mutex::new(Vec::new()),
             cost: Duration::ZERO,
             tick: Duration::ZERO,
+            lag: Duration::ZERO,
         }
     }
 
@@ -119,8 +142,22 @@ impl ScriptedExecutor {
         }
     }
 
+    /// A timer on this executor's clock whose every wait is armed `lag`
+    /// after it is asked for, as a thread paused between deciding a wait and
+    /// arming it would see.
+    fn lagging_timer(&self, lag: Duration) -> RecordingTimer {
+        RecordingTimer {
+            lag,
+            ..self.timer()
+        }
+    }
+
     fn timeouts(&self) -> Vec<Duration> {
         self.timeouts.lock().unwrap().clone()
+    }
+
+    fn deadlines(&self) -> Vec<Option<Instant>> {
+        self.deadlines.lock().unwrap().clone()
     }
 
     fn sent_at(&self) -> Vec<Instant> {
@@ -153,14 +190,30 @@ impl HttpExecutor for ScriptedExecutor {
 
     fn new_session(&self) {}
 
-    async fn send(&self, _session: &mut (), request: &HttpRequest, timeout: Duration) -> HttpHop {
+    async fn send(
+        &self,
+        _session: &mut (),
+        request: &HttpRequest,
+        deadline: Option<Instant>,
+    ) -> HttpHop {
         self.urls.lock().unwrap().push(request.url.clone());
         self.url_addresses
             .lock()
             .unwrap()
             .push(url_address(request));
-        self.timeouts.lock().unwrap().push(timeout);
-        self.sent_at.lock().unwrap().push(self.clock.now());
+        if let Some(pause) = self.entry {
+            self.clock.advance(pause);
+        }
+        let entry = self.clock.now();
+        self.deadlines.lock().unwrap().push(deadline);
+        let left = deadline.map_or(Duration::MAX, |deadline| {
+            deadline.saturating_duration_since(entry)
+        });
+        self.timeouts.lock().unwrap().push(left);
+        if self.entry.is_some() && deadline.is_some_and(|deadline| entry >= deadline) {
+            return failed(FailureKind::Timeout, FailureStage::Prepare, 0);
+        }
+        self.sent_at.lock().unwrap().push(entry);
         let hop = self
             .hops
             .lock()
@@ -521,12 +574,14 @@ fn a_hand_built_redirect_limit_is_held_to_the_cap() {
 }
 
 /// A timer on a fake's clock. It records each wait, and lets the wait's time,
-/// plus `cost`, pass at once. Each read of the clock first lets `tick` pass.
+/// plus `cost`, pass at once. Each read of the clock first lets `tick` pass,
+/// and each wait is armed `lag` after it is asked for.
 struct RecordingTimer {
     clock: Clock,
     sleeps: Mutex<Vec<Duration>>,
     cost: Duration,
     tick: Duration,
+    lag: Duration,
 }
 
 impl RecordingTimer {
@@ -537,8 +592,16 @@ impl RecordingTimer {
 
 impl Timer for RecordingTimer {
     async fn sleep(&self, duration: Duration) {
+        self.clock.advance(self.lag);
         self.sleeps.lock().unwrap().push(duration);
         self.clock.advance(duration + self.cost);
+    }
+
+    async fn sleep_until(&self, deadline: Instant) {
+        self.clock.advance(self.lag);
+        let wait = deadline.saturating_duration_since(self.clock.now());
+        self.sleeps.lock().unwrap().push(wait);
+        self.clock.advance(wait + self.cost);
     }
 
     fn now(&self) -> Instant {
@@ -1143,13 +1206,13 @@ fn without_a_deadline_a_timeout_is_not_cut_short() {
 /// A step's deadline holds even when the clock moves between two reads with
 /// no wait between them, as it does for a thread paused just before each
 /// read. Here each read lets 2 s pass first, and the deadline is at 10 s.
-/// The step reads 2 s, so its attempt may take 8 s. The attempt starts at
-/// 4 s and sends at 6 s, and its hop's response comes back at 9 s, which the
+/// The step reads 2 s, which sets its attempt's deadline to the step's, and
+/// the attempt sends at 2 s. Its hop's response comes back at 9 s, which the
 /// attempt reads at 11 s. The send gets no time past the deadline, and the
 /// response, read past it, is a timeout that cut the step short.
 #[test]
 fn an_attempt_keeps_to_the_step_deadline_on_a_moving_clock() {
-    let fake = ScriptedExecutor::new(vec![answered(200, 3)], vec![Ok(None)]);
+    let fake = ScriptedExecutor::new(vec![answered(200, 7)], vec![Ok(None)]);
     let timer = fake.ticking_timer(secs(2));
     let deadline = fake.clock.now() + secs(10);
     let mut policy = once();
@@ -1167,5 +1230,69 @@ fn an_attempt_keeps_to_the_step_deadline_on_a_moving_clock() {
         [ended(FailureKind::Timeout, FailureStage::Prepare)]
     );
     assert!(result.response.is_none());
+    assert!(result.cut_short);
+}
+
+/// `send` gets the step's deadline itself, not a budget the executor adds to
+/// its own later read of the clock. Here every read of the clock lets 2 s
+/// pass first, the executor's own as a send starts included, and the
+/// executor checks the deadline there, as a real one does. With the
+/// deadline at 8 s, the step reads 2 s and the executor 4 s, so the request
+/// goes out before the deadline. With the deadline at 4 s, the executor
+/// reads the deadline itself and sends nothing, and the step still records
+/// that one attempt.
+#[test]
+fn a_send_gets_the_step_deadline_itself_on_a_moving_clock() {
+    for (ahead, sent) in [(8, 1), (4, 0)] {
+        let fake = ScriptedExecutor::new(vec![answered(200, 3)], vec![Ok(None)]).checking(secs(2));
+        let timer = fake.ticking_timer(secs(2));
+        let deadline = fake.clock.now() + secs(ahead);
+        let mut policy = once();
+        policy.deadline = Some(deadline);
+        let result = step(&fake, &timer, request(), &policy);
+        assert_eq!(fake.deadlines(), [Some(deadline)], "{ahead} s");
+        let sent_at = fake.sent_at();
+        assert_eq!(sent_at.len(), sent, "{ahead} s");
+        assert!(sent_at.iter().all(|at| *at < deadline), "{ahead} s");
+        assert_eq!(result.record.attempts().len(), 1, "{ahead} s");
+        assert!(result.cut_short, "{ahead} s");
+    }
+}
+
+/// Codex's case. A retry whose `send` finds the deadline reached as it
+/// starts sends nothing, and isn't kept: it doesn't replace the step's last
+/// outcome. Every timer read lets 1 s pass, and the executor reads the
+/// clock 3 s after a send is called. The deadline is at 12 s. The first
+/// attempt's `503` comes back at 5 s, and the retry has no backoff. The step
+/// reads 9 s before the retry, so the retry's deadline is the step's, but
+/// its `send` reads 12 s and sends nothing. The step ends with the `503` as
+/// its last attempt, no response, and cut short.
+#[test]
+fn a_retry_that_finds_the_deadline_reached_is_not_kept() {
+    let fake = ScriptedExecutor::new(vec![answered(503, 1), answered(200, 0)], vec![Ok(None); 2])
+        .checking(secs(3));
+    let timer = fake.ticking_timer(secs(1));
+    let mut policy = retrying(3, 0, false);
+    policy.deadline = Some(fake.clock.now() + secs(12));
+    let result = step(&fake, &timer, request(), &policy);
+    assert_eq!(outcomes(&result), [status(503)]);
+    assert!(result.response.is_none());
+    assert!(result.cut_short);
+}
+
+/// A delay that reaches the deadline wakes at the deadline, even when it is
+/// armed late. Each wait here is armed 1 s after it is asked for. The `503`
+/// comes back at 4 s, with 2 s left and a 5 s backoff, so the step waits
+/// until the deadline at 6 s, and not 2 s from when the wait was armed.
+#[test]
+fn a_retry_delay_armed_late_wakes_at_the_deadline() {
+    let fake = ScriptedExecutor::new(vec![answered(503, 4)], vec![Ok(None)]);
+    let timer = fake.lagging_timer(secs(1));
+    let deadline = fake.clock.now() + secs(6);
+    let mut policy = retrying(3, 5000, false);
+    policy.deadline = Some(deadline);
+    let result = step(&fake, &timer, request(), &policy);
+    assert_eq!(fake.clock.now(), deadline);
+    assert_eq!(result.response.as_ref().unwrap().status, 503);
     assert!(result.cut_short);
 }
