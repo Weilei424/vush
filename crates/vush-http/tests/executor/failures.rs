@@ -1046,7 +1046,12 @@ async fn a_request_with_too_many_headers_fails_in_prepare() {
 /// `prepare` can't be cut short, so its time is charged once it is done.
 /// Copying a 4 MiB body takes far longer than the microsecond allowed. The
 /// microsecond counts from before `send` starts, so it may be up by then,
-/// and the hop fails the same way, before preparing.
+/// and the hop fails the same way, before preparing. A request that fails
+/// its checks says so even when its deadline passed while it was prepared;
+/// the in-crate test
+/// `a_failed_check_wins_over_a_deadline_that_passed_in_prepare` pins that
+/// with a deadline already up, as no timing through `send` can. Here those
+/// requests get the usual timeout.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_prepare_that_uses_up_the_timeout_fails_in_prepare() {
     let listener = CountingListener::bind().await;
@@ -1058,20 +1063,15 @@ async fn a_prepare_that_uses_up_the_timeout_fails_in_prepare() {
     assert_eq!(hop.sizes.sent, 0);
     assert_eq!(hop.connection, None);
 
-    // A request that fails its checks says so, however long they took. The
-    // JSON body's NaN is found only after its 4 MiB string is encoded, so
-    // its check fails only once the 10 ms allowed are used up. A request
-    // whose deadline is up as `send` starts fails as `timeout` before its
-    // checks, so these get 10 ms rather than a microsecond: enough that
-    // `send` starts well before the deadline.
-    let allowed = Duration::from_millis(10);
+    // A request that fails its checks says so and sends nothing. The JSON
+    // body's NaN is found only after its 4 MiB string is encoded.
     let mut late = get(format!("http://{}/", listener.addr));
     late.method = method("POST");
     late.body = Some(HttpBody::Json(JsonValue::Array(vec![
         JsonValue::String("x".repeat(4 * MIB as usize)),
         JsonValue::Number(JsonNumber::Float(f64::NAN)),
     ])));
-    let hop = send_within(&executor, &late, allowed).await;
+    let hop = send_within(&executor, &late, TIMEOUT).await;
     assert_eq!(
         failure(&hop),
         (FailureKind::InvalidRequest, FailureStage::Prepare)
@@ -1081,12 +1081,11 @@ async fn a_prepare_that_uses_up_the_timeout_fails_in_prepare() {
         message,
         Some("the JSON body holds a number that isn't finite")
     );
-    assert!(hop.timing.total >= allowed, "{:?}", hop.timing.total);
     assert_eq!(hop.sizes.sent, 0);
 
     // So does one whose checks fail at once.
     let ftp = get(format!("ftp://{}/", listener.addr));
-    let hop = send_within(&executor, &ftp, allowed).await;
+    let hop = send_within(&executor, &ftp, TIMEOUT).await;
     assert_eq!(
         failure(&hop),
         (FailureKind::InvalidRequest, FailureStage::Prepare)
