@@ -58,9 +58,30 @@ pub async fn run_attempt<E: HttpExecutor, T: Timer>(
     timeout: Duration,
     redirects: u32,
 ) -> AttemptResult {
+    run_attempt_until(executor, timer, session, request, timeout, redirects, None).await
+}
+
+/// [`run_attempt`] with an outer `limit`: an instant on `timer`'s clock, or
+/// `None` for no limit. The attempt's one deadline is the earlier of `limit`
+/// and `timeout` after its start, so each `send` gets no time past `limit`,
+/// and a response the attempt takes at or past it is a `timeout`. The
+/// attempt keeps to `limit` itself, even when the clock moves between its
+/// caller's last read and its own first.
+pub(super) async fn run_attempt_until<E: HttpExecutor, T: Timer>(
+    executor: &E,
+    timer: &T,
+    session: &mut E::Session,
+    request: &HttpRequest,
+    timeout: Duration,
+    redirects: u32,
+    limit: Option<Instant>,
+) -> AttemptResult {
     let redirects = redirects.min(MAX_REDIRECTS);
     let timeout = timeout.min(MAX_DURATION);
-    let deadline = timer.now().checked_add(timeout);
+    let deadline = [timer.now().checked_add(timeout), limit]
+        .into_iter()
+        .flatten()
+        .min();
     // The request a redirect asked for, once there is one. Until then the
     // caller's own request is sent, uncopied.
     let mut redirected: Option<HttpRequest> = None;
