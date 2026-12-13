@@ -76,8 +76,8 @@ impl Frame<'_> {
 /// - A step doesn't start when its list's limit has no time left. At exactly
 ///   the limit, none is.
 /// - A request or `wait` step that ends after its list's limit ends the
-///   iteration once it is reported, unless a `required` failure of its own
-///   ended it first. One that ends exactly at the limit doesn't, so a list
+///   iteration, a request step once it is reported, unless a `required`
+///   failure of its own ended it first. One that ends exactly at the limit doesn't, so a list
 ///   whose last step ends there still finishes normally, and the step due
 ///   next is checked in turn.
 /// - A request step's attempts and retry delays keep to the limit. A failure
