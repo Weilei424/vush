@@ -24,6 +24,10 @@ pub enum Unsupported {
 }
 
 /// Why a runner could not be built.
+///
+/// `Display` writes the path as [`PlanPath`] does: keys as written, apart
+/// from the cut at the key length limit. Code that shows an error to people
+/// must escape the path's keys, as `vush-config`'s `render_path` does.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RunnerError {
     /// The plan has no scenario at the index.
