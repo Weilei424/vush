@@ -1164,10 +1164,10 @@ mod tests {
 
     /// Codex's scenario. A new HTTP/2 connection's gate is at 0 until the
     /// server's first `SETTINGS`, which this server holds back, and a hop
-    /// whose deadline is far off waits there. No stream is open, but a hop waits, so
-    /// a sweep 91 s on keeps the connection, and the hop still waits. Once
-    /// the server sends its `SETTINGS`, the hop takes a stream on that
-    /// connection, as its first request.
+    /// whose deadline is far off waits there. No stream is open, but a hop
+    /// waits, so a sweep 91 s on keeps the connection, and the hop still
+    /// waits. Once the server sends its `SETTINGS`, the hop takes a stream
+    /// on that connection, as its first request.
     ///
     /// It also pins the zero start: while the server holds its `SETTINGS`,
     /// the gate has granted the hop nothing. A connection that assumed a
