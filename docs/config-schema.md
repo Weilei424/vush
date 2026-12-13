@@ -338,7 +338,7 @@ A failed required step ends the current iteration at once, wherever it is. Nothi
 | `backoff` | duration, can be `0s`. A fixed delay between attempts | no | `100ms` |
 | `allow_non_idempotent` | boolean. Must be `true` to retry any method other than `GET`, `HEAD`, `PUT`, `DELETE`, `OPTIONS` and `TRACE` | no | `false` |
 
-Retries are off unless you add a `retry` block. An attempt is retried when it ends with a `5xx` response or a status from 600 to 999, which RFC 9110 §15 treats as a server error, or fails for any reason except `invalid_request`, `invalid_redirect` and `too_many_redirects`. A status from 600 to 999 is kept as it arrived, never changed to a `5xx`. Each attempt gets the full `timeout`, but no more than the time left before a `repeat`'s deadline, and a delay stops at that deadline. Each attempt starts again from the original request, and follows its redirects again. `backoff` is waited between attempts, never after the last one. Every attempt counts as a physical request attempt. Any method other than `CONNECT` is allowed, so a custom method is not retried unless `allow_non_idempotent` is `true`. The request's own method decides, even when a redirect changed it.
+Retries are off unless you add a `retry` block. An attempt is retried when it ends with a `5xx` response or a status from 600 to 999, which RFC 9110 §15 treats as a server error, or fails for any reason except `invalid_request`, `invalid_redirect` and `too_many_redirects`. A status from 600 to 999 is kept as it arrived, never changed to a `5xx`. Each attempt gets the full `timeout`, but no more than the time left before a `repeat`'s deadline, and a delay gets at most the time left, and no attempt follows it. Each attempt starts again from the original request, and follows its redirects again. `backoff` is waited between attempts, never after the last one. Every attempt counts as a physical request attempt. Any method other than `CONNECT` is allowed, so a custom method is not retried unless `allow_non_idempotent` is `true`. The request's own method decides, even when a redirect changed it.
 
 #### `expect`
 
@@ -409,7 +409,7 @@ A condition is exactly one of:
 | `deadline` | duration, longer than zero. A time limit for the whole loop | no | `60s` |
 | `steps` | non-empty step list | yes | |
 
-`deadline` is a hard limit, timed from the loop's start. Every attempt, retry delay and `wait` inside the loop gets at most the time left. Nothing starts once it has run out: the step in progress fails, and the iteration ends. In nested loops, the earliest deadline applies.
+`deadline` is a hard limit, timed from the loop's start. Every attempt, retry delay and `wait` inside the loop gets at most the time left. Nothing starts once it has run out. A request step it cuts short that would fail fails as `deadline`, and the iteration ends. A step that passed stays passed, and a loop whose last step ends exactly at its limit finishes normally. In nested loops, the earliest deadline applies.
 
 ## How requests are sent
 
