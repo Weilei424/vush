@@ -980,7 +980,7 @@ mod tests {
 
     use super::Next;
     use crate::client::handoff::{Giver, handoff};
-    use crate::client::tests::{hop, pool, spawn_counted, try_hop};
+    use crate::client::tests::{far_off, hop, pool, spawn_counted, try_hop};
     use crate::client::{Hop, Pool, new_pool};
     use crate::connector::{Connector, Resolver};
     use crate::executor::IDLE_TIMEOUT;
@@ -1075,13 +1075,13 @@ mod tests {
         let pool = new_pool(connector, HttpVersion::Http2);
         let uri: Uri = HELD.parse().unwrap();
         for _ in 0..3 {
-            let mut hop = Box::pin(try_hop(&pool, HELD, None));
+            let mut hop = Box::pin(try_hop(&pool, HELD, far_off()));
             assert!(poll_once(&mut hop).await.is_pending());
             drop(hop);
         }
         assert_eq!(pool.connect_waiters(&uri), Some(0));
 
-        let mut fourth = Box::pin(try_hop(&pool, HELD, None));
+        let mut fourth = Box::pin(try_hop(&pool, HELD, far_off()));
         assert!(poll_once(&mut fourth).await.is_pending());
         assert_eq!(pool.connect_waiters(&uri), Some(1));
         assert!(go.give(()).is_ok(), "the lookup waits");
@@ -1105,7 +1105,7 @@ mod tests {
         let (connector, go, lookups) = held(HttpVersion::Http2, addr, Some(addr));
         let pool = new_pool(connector, HttpVersion::Http2);
         let uri: Uri = HELD.parse().unwrap();
-        let mut hop = Box::pin(try_hop(&pool, HELD, None));
+        let mut hop = Box::pin(try_hop(&pool, HELD, far_off()));
         assert!(poll_once(&mut hop).await.is_pending());
         drop(hop);
         assert!(go.give(()).is_ok(), "the lookup waits");
@@ -1122,7 +1122,7 @@ mod tests {
             Some(0),
             "no take for the hop that left"
         );
-        let (outcome, handed) = try_hop(&pool, HELD, None).await;
+        let (outcome, handed) = try_hop(&pool, HELD, far_off()).await;
         assert_eq!(outcome, Ok(()));
         let handed = handed.expect("the request was handed to a connection");
         assert!(handed.setup.is_some(), "the connection's first request");
@@ -1164,7 +1164,7 @@ mod tests {
 
     /// Codex's scenario. A new HTTP/2 connection's gate is at 0 until the
     /// server's first `SETTINGS`, which this server holds back, and a hop
-    /// with no deadline waits there. No stream is open, but a hop waits, so
+    /// whose deadline is far off waits there. No stream is open, but a hop waits, so
     /// a sweep 91 s on keeps the connection, and the hop still waits. Once
     /// the server sends its `SETTINGS`, the hop takes a stream on that
     /// connection, as its first request.
@@ -1179,7 +1179,7 @@ mod tests {
         let pool = pool(HttpVersion::Http2);
         let url = format!("http://{addr}/");
         let uri: Uri = url.parse().unwrap();
-        let mut hop = Box::pin(try_hop(&pool, &url, None));
+        let mut hop = Box::pin(try_hop(&pool, &url, far_off()));
         assert!(poll_once(&mut hop).await.is_pending());
         tokio::time::timeout(Duration::from_secs(5), async {
             while pool.stored_h2_takes(&uri) != Some(1) {
@@ -1230,7 +1230,7 @@ mod tests {
             marker: &marker,
             sent: &sent,
             handed: &mut handed,
-            deadline: None,
+            deadline: far_off(),
         };
         pool.send(request, hop).await.err()
     }
@@ -1297,7 +1297,7 @@ mod tests {
                 marker: &marker,
                 sent: &sent,
                 handed: &mut handed,
-                deadline: None,
+                deadline: far_off(),
             };
             let mut hop = Box::pin(pool.send(request, hop));
 
@@ -1364,7 +1364,7 @@ mod tests {
         let (addr, _) = spawn_counted(HttpVersion::Http1).await;
         let (connector, go, lookups) = held(HttpVersion::Http1, addr, Some(addr));
         let pool = new_pool(connector, HttpVersion::Http1);
-        let mut waiting = Box::pin(try_hop(&pool, HELD, None));
+        let mut waiting = Box::pin(try_hop(&pool, HELD, far_off()));
         assert!(poll_once(&mut waiting).await.is_pending());
         tokio::time::timeout(Duration::from_secs(5), async {
             while lookups.load(Ordering::SeqCst) == 0 {
@@ -1374,7 +1374,7 @@ mod tests {
         .await
         .expect("the first hop's connect looked the host up");
 
-        let (outcome, handed) = try_hop(&pool, HELD, None).await;
+        let (outcome, handed) = try_hop(&pool, HELD, far_off()).await;
         assert_eq!(outcome, Ok(()));
         let returned = handed.expect("the request was handed to a connection");
         assert!(returned.setup.is_some(), "from the second hop's connect");
@@ -1878,7 +1878,7 @@ mod tests {
             marker: &marker,
             sent: &sent,
             handed: &mut handed,
-            deadline: None,
+            deadline: far_off(),
         };
         let response = pool.send(request, hop).await.expect("the early answer");
         let mut body = response.into_body();
@@ -1893,7 +1893,7 @@ mod tests {
 
         // The next hop waits, behind the write, on a connect of its own
         // whose lookup never ends.
-        let mut next = Box::pin(try_hop(&pool, HELD, None));
+        let mut next = Box::pin(try_hop(&pool, HELD, far_off()));
         assert!(poll_once(&mut next).await.is_pending());
         looked_up(&lookups, 2).await;
 
