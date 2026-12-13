@@ -691,9 +691,9 @@ impl HttpExecutor for ScriptedExecutor {
     }
 }
 
-/// Sends one request through any executor, using only the trait.
-/// Sends `request` once, with a deadline an hour off, which a conforming
-/// executor never refuses as already reached.
+/// Sends `request` once through any executor, using only the trait, with a
+/// deadline an hour off, which a conforming executor never refuses as
+/// already reached.
 fn send_once<E: HttpExecutor>(
     executor: &E,
     session: &mut E::Session,
