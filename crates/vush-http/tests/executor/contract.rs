@@ -323,7 +323,7 @@ async fn a_send_keeps_to_the_deadline_it_is_given() {
     let deadline = RealClock.now() + Duration::from_secs(1);
     tokio::time::advance(Duration::from_secs(2)).await;
     let late = get(format!("http://{}/late", server.addr));
-    let hop = executor.send(&mut session, &late, Some(deadline)).await;
+    let hop = executor.send(&mut session, &late, deadline).await;
     assert_eq!(failure(&hop), (FailureKind::Timeout, FailureStage::Prepare));
     assert_eq!(hop.connection, None);
     assert_eq!(hop.sizes.sent, 0);
@@ -333,7 +333,7 @@ async fn a_send_keeps_to_the_deadline_it_is_given() {
     let request = get(format!("http://{}/", silent.addr));
     let deadline = RealClock.now() + Duration::from_millis(300);
     tokio::time::advance(Duration::from_millis(100)).await;
-    let mut hop = pin!(executor.send(&mut session, &request, Some(deadline)));
+    let mut hop = pin!(executor.send(&mut session, &request, deadline));
     until(&mut hop, silent.head_read()).await;
     let hop = expire(hop, Duration::from_millis(200)).await;
     assert_eq!(failure(&hop), (FailureKind::Timeout, FailureStage::Headers));
