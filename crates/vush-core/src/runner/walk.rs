@@ -74,8 +74,12 @@ impl Frame<'_> {
 ///   and the limit around it. The scenario's `steps` keep to `outer`, which
 ///   is `None` for no limit.
 /// - A step doesn't start when its list's limit has no time left. At exactly
-///   the limit, none is. A list that ends at its limit still finishes
-///   normally, and the step due next is checked in turn.
+///   the limit, none is.
+/// - A request or `wait` step that ends after its list's limit ends the
+///   iteration once it is reported, unless a `required` failure of its own
+///   ended it first. One that ends exactly at the limit doesn't, so a list
+///   whose last step ends there still finishes normally, and the step due
+///   next is checked in turn.
 /// - A request step's attempts and retry delays keep to the limit. A failure
 ///   the limit cut short is `deadline`, and ends the iteration whether the
 ///   step is `required` or not. A step that passed stays passed.
@@ -84,7 +88,8 @@ impl Frame<'_> {
 /// - A limit ends the iteration as `Failed` with `deadline`, naming the
 ///   outermost `repeat` whose own deadline has passed. When none has, which
 ///   only `outer` can cause, it names the step of the scenario's `steps`
-///   that was running or due to start.
+///   that was running, even one that just ended past the limit, or was due
+///   to start.
 pub(super) async fn walk<E: HttpExecutor, T: Timer, S: StepSink>(
     runner: &ScenarioRunner,
     executor: &E,
@@ -109,7 +114,8 @@ pub(super) async fn walk<E: HttpExecutor, T: Timer, S: StepSink>(
     while let Some(frame) = frames.last_mut() {
         let steps = frame.steps;
         let Some(step) = steps.get(frame.next) else {
-            // A list that ends finishes normally, even at its limit.
+            // A list that ends finishes normally: its last step ended by its
+            // limit, or the walk would have ended there.
             if frame.rounds > 0 {
                 frame.rounds -= 1;
                 frame.next = 0;
@@ -141,7 +147,7 @@ pub(super) async fn walk<E: HttpExecutor, T: Timer, S: StepSink>(
                     timer,
                     session,
                     request,
-                    table.base(),
+                    runner.plan().base_url(),
                     scenario.http.redirects,
                     limit,
                 )
@@ -186,6 +192,14 @@ pub(super) async fn walk<E: HttpExecutor, T: Timer, S: StepSink>(
             }
             Step::If(_) => unreachable!("building a runner refuses every `if` step"),
         }
+        // A step that ended past its list's limit ends the walk through the
+        // limit. One that ended exactly at it doesn't.
+        if let Some(limit) = limit {
+            let now = timer.now();
+            if now > limit {
+                return limit_ended(&frames, now);
+            }
+        }
         frame.advance(table);
     }
     IterationEnd::Completed
@@ -195,7 +209,8 @@ pub(super) async fn walk<E: HttpExecutor, T: Timer, S: StepSink>(
 /// outermost `repeat` whose own deadline has passed. A `repeat` is the
 /// running step of the list below its own. When none has passed, it names
 /// the running or due step of the bottom list, the scenario's `steps`, which
-/// `frames` always holds.
+/// `frames` always holds. A step that ended past its limit hasn't moved its
+/// list on, so it is still that list's running step.
 fn limit_ended(frames: &[Frame<'_>], now: Instant) -> IterationEnd {
     let step = frames
         .windows(2)
@@ -283,10 +298,12 @@ mod tests {
         }
     }
 
-    /// A clock that moves only by its sleeps, which it records.
+    /// A clock that moves only by its sleeps, which it records. Each sleep
+    /// takes `cost` more than it was asked for.
     struct Sleeps {
         start: Instant,
         sleeps: Mutex<Vec<Duration>>,
+        cost: Duration,
     }
 
     impl Timer for Sleeps {
@@ -295,7 +312,9 @@ mod tests {
         }
 
         fn now(&self) -> Instant {
-            self.start + self.sleeps.lock().unwrap().iter().sum::<Duration>()
+            let sleeps = self.sleeps.lock().unwrap();
+            let late: u32 = sleeps.len().try_into().unwrap();
+            self.start + sleeps.iter().sum::<Duration>() + self.cost * late
         }
     }
 
@@ -333,9 +352,19 @@ mod tests {
     /// Walks `steps` with an outer limit `ahead` of the clock's start, and
     /// gives how the walk ended and each sleep.
     fn walk_within(steps: Vec<Step>, ahead: Duration) -> (IterationEnd, Vec<Duration>) {
+        walk_late(steps, ahead, Duration::ZERO)
+    }
+
+    /// The same, where each sleep takes `cost` more than it was asked for.
+    fn walk_late(
+        steps: Vec<Step>,
+        ahead: Duration,
+        cost: Duration,
+    ) -> (IterationEnd, Vec<Duration>) {
         let timer = Sleeps {
             start: Instant::now(),
             sleeps: Mutex::new(Vec::new()),
+            cost,
         };
         let outer = Some(timer.start + ahead);
         let mut sink = |_: StepReport| panic!("a plan of waits reports nothing");
@@ -373,6 +402,30 @@ mod tests {
         assert_eq!(
             walk_within(vec![Step::Wait(s(1))], half),
             (deadline_at(0), vec![half])
+        );
+    }
+
+    /// Under `outer` alone, a step of the scenario's `steps` that ends past
+    /// the limit ends the walk naming that step, since the list hasn't moved
+    /// on yet, and not the step due after it. A step inside a `repeat` whose
+    /// own deadline hasn't passed names that `repeat`. Each sleep here takes
+    /// 1 s more than asked, so a 1 s `wait` ends at 2 s, past a 1.5 s limit.
+    #[test]
+    fn a_step_that_ends_past_an_outer_limit_is_named() {
+        let s = Duration::from_secs;
+        let limit = Duration::from_millis(1500);
+        assert_eq!(
+            walk_late(vec![Step::Wait(s(1)), Step::Wait(s(1))], limit, s(1)),
+            (deadline_at(0), vec![s(1)])
+        );
+        let looped = Step::Repeat(RepeatStep {
+            count: NonZeroU32::MIN,
+            deadline: s(60),
+            steps: vec![Step::Wait(s(1))],
+        });
+        assert_eq!(
+            walk_late(vec![looped, Step::Wait(s(1))], limit, s(1)),
+            (deadline_at(0), vec![s(1)])
         );
     }
 }
