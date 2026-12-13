@@ -313,7 +313,7 @@ mod tests {
 
         fn new_session(&self) {}
 
-        async fn send(&self, _: &mut (), _: &HttpRequest, _: Option<Instant>) -> HttpHop {
+        async fn send(&self, _: &mut (), _: &HttpRequest, _: Instant) -> HttpHop {
             panic!("a plan of waits sends nothing")
         }
 
