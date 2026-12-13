@@ -503,7 +503,11 @@ fn ok(status: u16, took: Duration) -> Reply {
 
 /// A hop that took `took` and failed as `kind` in `stage`.
 fn fail(kind: FailureKind, stage: FailureStage, took: Duration) -> Reply {
-    Reply::Hop(HttpHop {
+    Reply::Hop(failed_hop(kind, stage, took))
+}
+
+fn failed_hop(kind: FailureKind, stage: FailureStage, took: Duration) -> HttpHop {
+    HttpHop {
         timing: HopTiming {
             to_headers: None,
             total: took,
@@ -516,18 +520,27 @@ fn fail(kind: FailureKind, stage: FailureStage, took: Duration) -> Reply {
             stage,
             message: "scripted",
         }),
-    })
+    }
 }
 
 /// An executor that answers each `send` with its next reply, and each
-/// `follow` with no redirect. Its clock moves only by its hops' times and by
-/// the sleeps of a timer from [`Fake::timer`] or [`Fake::costly_timer`].
+/// `follow` with no redirect. Its clock moves only by its hops' times, by
+/// the sleeps of a timer from [`Fake::timer`], [`Fake::costly_timer`] or
+/// [`Fake::lagging_timer`], and as each `send` of a fake from
+/// [`Fake::checking`] starts.
 struct Fake {
     replies: Mutex<VecDeque<Reply>>,
     clock: Clock,
     requests: Mutex<Vec<HttpRequest>>,
+    /// The time left before each `send`'s deadline as it was called, on the
+    /// fake's clock, or `Duration::MAX` with no deadline.
     timeouts: Mutex<Vec<Duration>>,
     follow_calls: AtomicUsize,
+    /// When set, each `send` first lets this pass, as a thread paused before
+    /// the executor reads its clock would see, and then checks its deadline
+    /// there, as a real executor does: one at or past it fails as `timeout`
+    /// in `prepare`, sends nothing and uses no reply.
+    entry: Option<Duration>,
 }
 
 impl Fake {
@@ -538,6 +551,16 @@ impl Fake {
             requests: Mutex::new(Vec::new()),
             timeouts: Mutex::new(Vec::new()),
             follow_calls: AtomicUsize::new(0),
+            entry: None,
+        }
+    }
+
+    /// The same, where each `send` checks its deadline at entry, `pause`
+    /// after it is called (see [`Fake::entry`]).
+    fn checking(self, pause: Duration) -> Self {
+        Self {
+            entry: Some(pause),
+            ..self
         }
     }
 
@@ -553,6 +576,17 @@ impl Fake {
             clock: self.clock.clone(),
             sleeps: Mutex::new(Vec::new()),
             cost,
+            lag: Duration::ZERO,
+        }
+    }
+
+    /// A timer on this fake's clock whose every sleep is armed `lag` after
+    /// it is asked for, as a thread paused between deciding a sleep and
+    /// arming it would see.
+    fn lagging_timer(&self, lag: Duration) -> FakeTimer {
+        FakeTimer {
+            lag,
+            ..self.timer()
         }
     }
 
@@ -589,9 +623,23 @@ impl HttpExecutor for Fake {
 
     fn new_session(&self) {}
 
-    async fn send(&self, _session: &mut (), request: &HttpRequest, timeout: Duration) -> HttpHop {
+    async fn send(
+        &self,
+        _session: &mut (),
+        request: &HttpRequest,
+        deadline: Option<Instant>,
+    ) -> HttpHop {
         self.requests.lock().unwrap().push(request.clone());
-        self.timeouts.lock().unwrap().push(timeout);
+        let left = deadline.map_or(Duration::MAX, |deadline| {
+            deadline.saturating_duration_since(self.clock.now())
+        });
+        self.timeouts.lock().unwrap().push(left);
+        if let Some(pause) = self.entry {
+            self.clock.advance(pause);
+            if deadline.is_some_and(|deadline| self.clock.now() >= deadline) {
+                return failed_hop(FailureKind::Timeout, FailureStage::Prepare, Duration::ZERO);
+            }
+        }
         let reply = self
             .replies
             .lock()
@@ -617,12 +665,14 @@ impl HttpExecutor for Fake {
     }
 }
 
-/// A timer on a fake's clock: each sleep records its duration and moves the
-/// clock by it, plus `cost`.
+/// A timer on a fake's clock: each sleep is armed `lag` after it is asked
+/// for, records its duration and moves the clock by it, plus `cost`. A
+/// sleep until an instant records the time from its arming to that instant.
 struct FakeTimer {
     clock: Clock,
     sleeps: Mutex<Vec<Duration>>,
     cost: Duration,
+    lag: Duration,
 }
 
 impl FakeTimer {
@@ -633,8 +683,16 @@ impl FakeTimer {
 
 impl Timer for FakeTimer {
     async fn sleep(&self, duration: Duration) {
+        self.clock.advance(self.lag);
         self.sleeps.lock().unwrap().push(duration);
         self.clock.advance(duration + self.cost);
+    }
+
+    async fn sleep_until(&self, deadline: Instant) {
+        self.clock.advance(self.lag);
+        let wait = deadline.saturating_duration_since(self.clock.now());
+        self.sleeps.lock().unwrap().push(wait);
+        self.clock.advance(wait + self.cost);
     }
 
     fn now(&self) -> Instant {
@@ -645,6 +703,17 @@ impl Timer for FakeTimer {
 /// Runs one iteration of `runner` on `fake` and `timer`: user 1's first,
 /// with a new user and empty scopes. A closure keeps each report.
 fn run(runner: &ScenarioRunner, fake: &Fake, timer: &FakeTimer) -> (IterationEnd, Vec<StepReport>) {
+    run_slowly(runner, fake, timer, Duration::ZERO)
+}
+
+/// The same, where each report lets `takes` pass on the fake's clock, as a
+/// slow sink would.
+fn run_slowly(
+    runner: &ScenarioRunner,
+    fake: &Fake,
+    timer: &FakeTimer,
+    takes: Duration,
+) -> (IterationEnd, Vec<StepReport>) {
     let mut user = UserState::new(());
     let empty = Variables::new();
     let iteration = Iteration {
@@ -662,7 +731,8 @@ fn run(runner: &ScenarioRunner, fake: &Fake, timer: &FakeTimer) -> (IterationEnd
     let mut reports = Vec::new();
     let end = block_on(
         runner.run_iteration(fake, timer, iteration, &mut |report: StepReport| {
-            reports.push(report)
+            reports.push(report);
+            fake.clock.advance(takes);
         }),
     );
     (end, reports)
@@ -1337,5 +1407,76 @@ fn a_last_optional_request_that_ends_past_the_limit_ends_the_iteration() {
     let (end, reports) = run(&runner(steps), &fake, &fake.timer());
     assert_eq!(fake.paths(), ["/a"]);
     assert_eq!(failures(&reports), [Some(StepFailure::NoResponse)]);
+    assert_eq!(ending(end), Some((0, StepFailure::Deadline)));
+}
+
+/// Codex's case. A retry whose `send` finds the loop's deadline reached as
+/// it starts sends nothing, and isn't kept, so a step that allows `503`
+/// still passes with its `503`. The executor reads the clock 1 s after a
+/// send is called. The `503` comes back at 2 s of a 4 s loop, the retry
+/// waits 1 s, and its `send` reads 4 s.
+#[test]
+fn a_retry_that_finds_the_limit_reached_leaves_a_passed_step_passed() {
+    let s = Duration::from_secs;
+    let fake = Fake::new(vec![ok(503, s(1)), ok(200, Duration::ZERO)]).checking(s(1));
+    let step = with(retrying(get("/a"), s(1)), |r| {
+        r.expect.status = StatusMatch::OneOf(vec![503]);
+    });
+    let steps = vec![repeat(1, s(4), vec![step])];
+    let (end, reports) = run(&runner(steps), &fake, &fake.timer());
+    assert_eq!(
+        outcomes(&reports[0]),
+        [Outcome::Response {
+            status: 503,
+            truncated: false,
+        }]
+    );
+    assert_eq!(failures(&reports), [None]);
+    assert_eq!(end, IterationEnd::Completed);
+}
+
+/// Reporting a step doesn't change how the iteration ends: the walk reads
+/// the clock once as the step ends, before the report. Here each report
+/// takes 2 s. The loop's last request passes at 9 s of 10 s, and its report
+/// is done at 11 s, but the loop finishes, and `/after` runs.
+#[test]
+fn a_slow_report_doesnt_end_the_loop() {
+    let s = Duration::from_secs;
+    let fake = Fake::new(vec![ok(200, s(9)), ok(200, Duration::ZERO)]);
+    let steps = vec![repeat(1, s(10), vec![get("/a")]), get("/after")];
+    let (end, reports) = run_slowly(&runner(steps), &fake, &fake.timer(), s(2));
+    assert_eq!(fake.paths(), ["/a", "/after"]);
+    assert_eq!(failures(&reports), [None, None]);
+    assert_eq!(end, IterationEnd::Completed);
+}
+
+/// A `deadline` ending names the `repeat` by the clock as the step ended,
+/// before its report. Here each report takes 2 s. An inner 10 s loop cuts
+/// `/a` short at 10 s, inside an outer 11 s loop, so the ending names the
+/// inner loop, though the outer one's deadline has passed by the time the
+/// report is done.
+#[test]
+fn a_deadline_ending_names_the_repeat_as_the_step_ended() {
+    let s = Duration::from_secs;
+    let fake = Fake::new(vec![fail(FailureKind::Timeout, FailureStage::Body, s(10))]);
+    let steps = vec![repeat(1, s(11), vec![repeat(1, s(10), vec![get("/a")])])];
+    let (end, reports) = run_slowly(&runner(steps), &fake, &fake.timer(), s(2));
+    assert_eq!(failures(&reports), [Some(StepFailure::Deadline)]);
+    assert_eq!(ending(end), Some((1, StepFailure::Deadline)));
+}
+
+/// A `wait` the limit cuts short wakes at the limit, even when it is armed
+/// late. Each sleep here is armed 1 s after it is asked for, and a 20 s
+/// `wait` in a 10 s loop wakes at 10 s.
+#[test]
+fn a_wait_armed_late_wakes_at_the_limit() {
+    let s = Duration::from_secs;
+    let fake = Fake::new(vec![]);
+    let timer = fake.lagging_timer(s(1));
+    let start = fake.clock.now();
+    let steps = vec![repeat(1, s(10), vec![wait(s(20))]), get("/never")];
+    let (end, _) = run(&runner(steps), &fake, &timer);
+    assert_eq!(fake.clock.now(), start + s(10));
+    assert!(fake.requests().is_empty());
     assert_eq!(ending(end), Some((0, StepFailure::Deadline)));
 }
