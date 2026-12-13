@@ -18,6 +18,7 @@ use vush_http::{BuildError, CaFileProblem, Executor, Executors, Scope, Session};
 use crate::common::{
     CountingListener, Frozen, LOCALHOST, MIB, NO_DIR, TIMEOUT, TempDir, TestCa, echo, expire,
     failure, get, plan, response, send, send_within, spawn_gated_h1, spawn_h1, spawn_tls, until,
+    within,
 };
 
 const FOREIGN: &str = "the session belongs to another executor";
@@ -43,7 +44,7 @@ async fn send_on(
     request: &HttpRequest,
     timeout: Duration,
 ) -> HttpHop {
-    executor.send(session, request, timeout).await
+    executor.send(session, request, within(timeout)).await
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -121,7 +122,7 @@ async fn a_foreign_session_is_refused_before_the_timeout_check() {
         pooled(PoolScope::Shared, RootCertStore::empty()),
     );
     let mut foreign = b.new_session();
-    let hop = a.send(&mut foreign, &request, Duration::ZERO).await;
+    let hop = a.send(&mut foreign, &request, within(Duration::ZERO)).await;
     assert_eq!(
         failure(&hop),
         (FailureKind::InvalidRequest, FailureStage::Prepare)
