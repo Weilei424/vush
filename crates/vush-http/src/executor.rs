@@ -284,13 +284,14 @@ pub(crate) enum Transport {
 ///   attempt's deadline, and follows redirects itself. A hop's deadline is
 ///   an instant on tokio's clock, the one `tokio::time::Instant::now`
 ///   reads, paused or not, so the timer core runs the executor with must
-///   read that clock too. `send` uses the deadline as it is, and adds no
-///   time of its own: a hop whose deadline is at or before its start fails
-///   as `timeout` in `prepare` and sends nothing. A hop that ends at or
-///   after its deadline fails as `timeout`, even when its body was all read
-///   or it failed another way on the way. A request that fails its own
-///   checks is the exception: it fails as `invalid_request` in `prepare`,
-///   however long the checks took, so a step's `retry` never retries it.
+///   read that clock too. Every hop has a deadline, so every hop is timed.
+///   `send` uses the deadline as it is, and adds no time of its own: a hop
+///   whose deadline is at or before its start fails as `timeout` in
+///   `prepare` and sends nothing. A hop that ends at or after its deadline
+///   fails as `timeout`, even when its body was all read or it failed
+///   another way on the way. A request that fails its own checks is the
+///   exception: it fails as `invalid_request` in `prepare`, however long the
+///   checks took, so a step's `retry` never retries it.
 /// - `tls.ca_file` names a PEM file, resolved against the test file's
 ///   directory, whose certificates are trusted as well as the system's
 ///   roots. It is read once, while building. `tls.insecure` accepts any
@@ -429,12 +430,12 @@ impl Executor {
     /// after every [`FRAMES_PER_POLL`] body frames, so the deadline can fire
     /// while a body decodes or while its frames keep coming. A hop that ends at
     /// or after its deadline, with `Ok` or a failure, still ran out of time,
-    /// and reports a timeout too (see [`settle`]). With no deadline, the hop
-    /// never runs out of time.
+    /// and reports a timeout too (see [`settle`]). Every hop has a deadline,
+    /// so every hop is timed.
     async fn exchange(
         &self,
         sending: Sending<'_>,
-        deadline: Option<Instant>,
+        deadline: Instant,
         progress: &mut Progress,
         jar: Option<(&mut Jar, &Target)>,
     ) -> Result<HttpResponse, Failure> {
@@ -447,17 +448,14 @@ impl Executor {
         marker.set(FailureStage::Connect);
         let hop = self.drive(sending, &marker, deadline, progress, jar);
         let mut hop = std::pin::pin!(hop);
-        let outcome = match deadline {
-            None => hop.await,
-            Some(deadline) => tokio::select! {
-                biased;
-                outcome = &mut hop => outcome,
-                () = tokio::time::sleep_until(deadline.into()) => {
-                    // The hop isn't polled again, so the marker stays where
-                    // its last poll left it.
-                    return Err(timeout(marker.get()));
-                }
-            },
+        let outcome = tokio::select! {
+            biased;
+            outcome = &mut hop => outcome,
+            () = tokio::time::sleep_until(deadline.into()) => {
+                // The hop isn't polled again, so the marker stays where its
+                // last poll left it.
+                return Err(timeout(marker.get()));
+            }
         };
         // `now` is read on the clock the deadline was set on: tokio's (see `crate::clock`).
         settle(outcome, deadline, crate::clock::now(), marker.get())
@@ -473,7 +471,7 @@ impl Executor {
         &self,
         sending: Sending<'_>,
         marker: &StageMarker,
-        deadline: Option<Instant>,
+        deadline: Instant,
         progress: &mut Progress,
         jar: Option<(&mut Jar, &Target)>,
     ) -> Result<HttpResponse, Failure> {
@@ -633,7 +631,7 @@ impl HttpExecutor for Executor {
         &self,
         session: &mut Session,
         request: &HttpRequest,
-        deadline: Option<Instant>,
+        deadline: Instant,
     ) -> HttpHop {
         // The hop's start, on tokio's clock, the clock `deadline` is on.
         let mut progress = Progress::new();
@@ -644,7 +642,7 @@ impl HttpExecutor for Executor {
                 stage: FailureStage::Prepare,
                 message: text::FOREIGN_SESSION,
             })
-        } else if deadline.is_some_and(|deadline| deadline <= progress.start) {
+        } else if deadline <= progress.start {
             // No time is left as the hop starts, so it sends nothing.
             Err(timeout(FailureStage::Prepare))
         } else {
@@ -742,7 +740,7 @@ impl Progress {
 fn ready(
     request: &HttpRequest,
     jar: Option<&mut Jar>,
-    deadline: Option<Instant>,
+    deadline: Instant,
     decompress: bool,
 ) -> Result<Prepared, Failure> {
     let mut prepared = prepare(request)?;
@@ -764,7 +762,7 @@ fn ready(
     }
     // Preparing can't be cut short, so the deadline is checked once it is
     // done.
-    if deadline.is_some_and(|deadline| crate::clock::now() >= deadline) {
+    if crate::clock::now() >= deadline {
         return Err(timeout(FailureStage::Prepare));
     }
     if let (Some(jar), Some(picked)) = (jar, &picked) {
@@ -787,18 +785,16 @@ fn wire_request(prepared: Prepared) -> (Request<Bytes>, Target) {
 /// the `deadline` ran out of time all the same. A failure becomes a timeout
 /// in its own stage, which is the marker's unless its cause placed it, as a
 /// connect failure is. `Ok` becomes a timeout in `stage`, the marker's.
-/// Before the deadline, and with no deadline, nothing changes.
+/// Before the deadline, nothing changes.
 fn settle(
     outcome: Result<HttpResponse, Failure>,
-    deadline: Option<Instant>,
+    deadline: Instant,
     now: Instant,
     stage: FailureStage,
 ) -> Result<HttpResponse, Failure> {
     match outcome {
-        Err(failure) if deadline.is_some_and(|deadline| now >= deadline) => {
-            Err(timeout(failure.stage))
-        }
-        Ok(_) if deadline.is_some_and(|deadline| now >= deadline) => Err(timeout(stage)),
+        Err(failure) if now >= deadline => Err(timeout(failure.stage)),
+        Ok(_) if now >= deadline => Err(timeout(stage)),
         outcome => outcome,
     }
 }
@@ -850,8 +846,8 @@ mod tests {
 
     /// A deadline `timeout` from now on tokio's clock, the clock `send`
     /// reads.
-    fn within(timeout: Duration) -> Option<Instant> {
-        crate::clock::now().checked_add(timeout)
+    fn within(timeout: Duration) -> Instant {
+        crate::clock::now() + timeout
     }
 
     /// A pooled `auto` executor with a jar of 64 cookies. Its resolver maps
@@ -1080,7 +1076,7 @@ mod tests {
             &self,
             session: &mut Session,
             request: &HttpRequest,
-            deadline: Option<Instant>,
+            deadline: Instant,
         ) -> HttpHop {
             let hop = self.inner.send(session, request, deadline).await;
             if let Ok(response) = &hop.outcome {
@@ -1329,43 +1325,33 @@ mod tests {
         let body = FailureStage::Body;
         let headers = FailureStage::Headers;
         let protocol = failure(FailureKind::Protocol, body);
-        assert_eq!(settle(ok(), Some(later), now, body), ok(), "ok before");
+        assert_eq!(settle(ok(), later, now, body), ok(), "ok before");
         assert_eq!(
-            settle(Err(protocol), Some(later), now, body),
+            settle(Err(protocol), later, now, body),
             Err(protocol),
             "err before"
         );
+        assert_eq!(settle(ok(), now, now, body), Err(timeout(body)), "ok at");
         assert_eq!(
-            settle(ok(), Some(now), now, body),
-            Err(timeout(body)),
-            "ok at"
-        );
-        assert_eq!(
-            settle(Err(protocol), Some(now), now, body),
+            settle(Err(protocol), now, now, body),
             Err(timeout(body)),
             "err at"
         );
         assert_eq!(
-            settle(ok(), Some(now), later, headers),
+            settle(ok(), now, later, headers),
             Err(timeout(headers)),
             "ok after, in the stage given"
         );
         assert_eq!(
-            settle(Err(protocol), Some(now), later, headers),
+            settle(Err(protocol), now, later, headers),
             Err(timeout(body)),
             "err after, in the error's own stage"
         );
         let connect = failure(FailureKind::Connect, FailureStage::Connect);
         assert_eq!(
-            settle(Err(connect), Some(now), later, headers),
+            settle(Err(connect), now, later, headers),
             Err(timeout(FailureStage::Connect)),
             "a connect failure after, in connect"
-        );
-        assert_eq!(settle(ok(), None, later, body), ok(), "ok, no deadline");
-        assert_eq!(
-            settle(Err(protocol), None, later, body),
-            Err(protocol),
-            "err, no deadline"
         );
     }
 
@@ -1415,7 +1401,7 @@ mod tests {
             "http://h.test/".to_owned(),
             &[("Cookie", "a=1"), ("Cookie", "b=2")],
         );
-        let prepared = ready(&request, Some(&mut jar), None, false).unwrap();
+        let prepared = ready(&request, Some(&mut jar), within(NAMED_TIMEOUT), false).unwrap();
         let values: Vec<&[u8]> = prepared
             .headers
             .get_all(COOKIE)
@@ -1431,7 +1417,7 @@ mod tests {
     /// which no timing through `send` can promise.
     #[test]
     fn a_failed_check_wins_over_a_deadline_that_passed_in_prepare() {
-        let passed = Some(crate::clock::now());
+        let passed = crate::clock::now();
         let failed = |request: &HttpRequest| match ready(request, None, passed, false) {
             Ok(_) => panic!("the request should fail"),
             Err(failure) => (failure.kind, failure.stage, failure.message),
