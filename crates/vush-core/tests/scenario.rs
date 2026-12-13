@@ -1,27 +1,5 @@
 //! The scenario runner's public pieces.
 
-use vush_core::runner::StepFailure;
-
-#[test]
-fn step_failure_labels_are_stable() {
-    assert_eq!(
-        StepFailure::ALL.map(StepFailure::label),
-        [
-            "unset_variable",
-            "no_response",
-            "status",
-            "body_contains",
-            "json",
-            "truncated",
-            "extract",
-            "deadline",
-        ]
-    );
-    for failure in StepFailure::ALL {
-        assert_eq!(failure.to_string(), failure.label());
-    }
-}
-
 use std::collections::VecDeque;
 use std::num::{NonZeroU32, NonZeroU64};
 use std::pin::pin;
@@ -43,9 +21,29 @@ use vush_core::protocol::{
     BodySizes, Failure, FailureKind, FailureStage, HopTiming, JsonValue, Outcome,
 };
 use vush_core::runner::{
-    Iteration, IterationEnd, RunnerError, ScenarioRunner, Scopes, StepReport, Timer, Unsupported,
-    UserState, Variables, Vu,
+    Iteration, IterationEnd, RunnerError, ScenarioRunner, Scopes, StepFailure, StepReport, Timer,
+    Unsupported, UserState, Variables, Vu,
 };
+
+#[test]
+fn step_failure_labels_are_stable() {
+    assert_eq!(
+        StepFailure::ALL.map(StepFailure::label),
+        [
+            "unset_variable",
+            "no_response",
+            "status",
+            "body_contains",
+            "json",
+            "truncated",
+            "extract",
+            "deadline",
+        ]
+    );
+    for failure in StepFailure::ALL {
+        assert_eq!(failure.to_string(), failure.label());
+    }
+}
 
 fn tpl(text: &str) -> Template {
     text.parse().unwrap()
@@ -341,36 +339,59 @@ fn a_missing_scenario_is_no_scenario() {
 
 #[test]
 fn refusals_show_their_path_and_no_value() {
-    let path = "scenarios[0].steps[0].request.headers.Authorization";
-    let parse = |text: &str| -> vush_core::plan::PlanPath {
-        let mut segments = Vec::new();
-        for (i, key) in text.split('.').enumerate() {
-            match (i, key.split_once('[')) {
-                (_, Some((name, rest))) => {
-                    segments.push(vush_core::plan::PathSegment::Key(name.to_owned()));
-                    let n: usize = rest.trim_end_matches(']').parse().unwrap();
-                    segments.push(vush_core::plan::PathSegment::Index(n));
-                }
-                _ => segments.push(vush_core::plan::PathSegment::Key(key.to_owned())),
-            }
-        }
-        vush_core::plan::PlanPath::new(segments)
-    };
-    let wants = [
-        (Unsupported::Reference, "a `${...}` reference"),
-        (Unsupported::Extract, "`extract`"),
-        (Unsupported::BodyContains, "`expect.body_contains`"),
-        (Unsupported::JsonChecks, "`expect.json`"),
-        (Unsupported::If, "an `if` step"),
+    const CANARY: &str = "CANARY";
+    const S: &str = "scenarios[0].steps[0]";
+    let rows: Vec<(Step, &str, String)> = vec![
+        (
+            header_step("Bearer ${env.CANARY}"),
+            "a `${...}` reference",
+            format!("{S}.request.headers.Authorization"),
+        ),
+        (
+            with(get("/a"), |r| {
+                r.extract = vec![Extraction {
+                    var: CANARY.to_owned(),
+                    source: ExtractSource::Header(CANARY.to_owned()),
+                }];
+            }),
+            "`extract`",
+            format!("{S}.request.extract"),
+        ),
+        (
+            with(get("/a"), |r| r.expect.body_contains = Some(tpl(CANARY))),
+            "`expect.body_contains`",
+            format!("{S}.request.expect.body_contains"),
+        ),
+        (
+            with(get("/a"), |r| {
+                r.expect.json = vec![JsonAssertion {
+                    path: "$.CANARY".parse().unwrap(),
+                    op: Comparison::Exists(true),
+                }];
+            }),
+            "`expect.json`",
+            format!("{S}.request.expect.json"),
+        ),
+        (
+            Step::If(IfStep {
+                when: Condition::Compare {
+                    var: VarRef::VuId,
+                    op: Comparison::Exists(true),
+                },
+                then: vec![with(get("/a"), |r| {
+                    r.target = RequestTarget::Url(tpl("http://127.0.0.1/CANARY"));
+                })],
+                otherwise: vec![],
+            }),
+            "an `if` step",
+            format!("{S}.if"),
+        ),
     ];
-    for (feature, what) in wants {
-        let error = RunnerError::Unsupported {
-            feature,
-            path: parse(path),
-        };
+    for (step, what, path) in rows {
+        let error = ScenarioRunner::new(plan(None, vec![scenario(vec![step])]), 0).unwrap_err();
         let text = error.to_string();
         assert_eq!(text, format!("{path}: {what} can't run yet"));
-        assert!(!text.contains("TOKEN"));
+        assert!(!text.contains(CANARY), "{text}");
     }
 }
 
@@ -1225,6 +1246,19 @@ fn a_loop_whose_last_wait_ends_at_the_limit_ends_normally() {
     let (end, _) = run(&runner(steps), &fake, &timer);
     assert_eq!(timer.sleeps(), [s(5), s(5)]);
     assert_eq!(fake.paths(), ["/after"]);
+    assert_eq!(end, IterationEnd::Completed);
+}
+
+#[test]
+fn an_inner_loop_ending_at_its_limit_leaves_the_outer_loop_going() {
+    let s = Duration::from_secs;
+    let fake = Fake::new(vec![ok(200, Duration::ZERO)]);
+    let timer = fake.timer();
+    let inner = repeat(1, s(5), vec![wait(s(5))]);
+    let steps = vec![repeat(1, s(60), vec![inner, get("/next")])];
+    let (end, _) = run(&runner(steps), &fake, &timer);
+    assert_eq!(timer.sleeps(), [s(5)]);
+    assert_eq!(fake.paths(), ["/next"]);
     assert_eq!(end, IterationEnd::Completed);
 }
 
