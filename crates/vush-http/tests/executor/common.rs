@@ -209,8 +209,9 @@ pub fn json_a_1() -> HttpBody {
 }
 
 /// tokio's clock for core's runner: its now, as a std `Instant`, for the
-/// attempt's deadline, and its sleep for a step's backoff, so a test that
-/// pauses the clock moves both.
+/// attempt's deadline, and its sleeps for a step's backoff and `wait`s, so a
+/// test that pauses the clock moves them all. It is the clock the executor
+/// reads, so a deadline set on it is one the executor keeps to.
 pub struct RealClock;
 
 impl Timer for RealClock {
@@ -218,9 +219,19 @@ impl Timer for RealClock {
         tokio::time::sleep(duration).await;
     }
 
+    async fn sleep_until(&self, deadline: Instant) {
+        tokio::time::sleep_until(deadline.into()).await;
+    }
+
     fn now(&self) -> Instant {
         tokio::time::Instant::now().into_std()
     }
+}
+
+/// A deadline `timeout` from now on tokio's clock, the clock the executor
+/// reads, for a `send`.
+pub fn within(timeout: Duration) -> Option<Instant> {
+    RealClock.now().checked_add(timeout)
 }
 
 /// Sends `request` on a fresh session, within [`TIMEOUT`].
@@ -234,9 +245,11 @@ pub async fn poll_once<F: Future + Unpin>(future: &mut F) -> Poll<F::Output> {
     std::future::poll_fn(|cx| Poll::Ready(Pin::new(&mut *future).poll(cx))).await
 }
 
+/// Sends `request` on a fresh session, with a deadline `timeout` from when
+/// it is first polled (see [`within`]).
 pub async fn send_within(executor: &Executor, request: &HttpRequest, timeout: Duration) -> HttpHop {
     let mut session = executor.new_session();
-    executor.send(&mut session, request, timeout).await
+    executor.send(&mut session, request, within(timeout)).await
 }
 
 // ---- A frozen clock ----
