@@ -94,9 +94,11 @@ impl ScenarioRunner {
     ///   required or not, and ends the iteration as `Failed`, naming the
     ///   outermost `repeat` whose deadline passed. A step that passed stays
     ///   passed. A `wait` it shortens, or a step due with no time left, ends
-    ///   the iteration the same way. A loop whose last step ends at its limit
-    ///   finishes normally. The iteration's `steps` have no limit of their
-    ///   own.
+    ///   the iteration the same way. So does a step that ends after the
+    ///   limit, even a loop's last, unless a required step's own failure
+    ///   ended the iteration first. A loop whose last step ends exactly at
+    ///   its limit finishes normally. The iteration's `steps` have no limit
+    ///   of their own.
     /// - **Cancelling.** Dropping the future cancels the iteration: the step
     ///   in progress is dropped without a report, the executor and the
     ///   session stay usable, and the reports already made stay with the
