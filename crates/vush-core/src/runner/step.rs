@@ -92,10 +92,11 @@ pub struct StepResult {
 ///   on the caller's clock.
 /// - The step reads the clock once before each attempt, and the attempt's
 ///   deadline is `timeout` after that reading. Should that overflow the
-///   clock's [`Instant`], it is the latest instant found by halving
-///   `timeout` until the addition fits, as in [`run_attempt`], so every
-///   attempt has a finite deadline. Every hop of the attempt gets that
-///   deadline as it is.
+///   clock's [`Instant`], it is the step's deadline, which is earlier, or
+///   with none, the latest instant found by halving `timeout` until the
+///   addition fits, as in [`run_attempt`]. So every attempt has a finite
+///   deadline, and never less time than the step's deadline allows. Every
+///   hop of the attempt gets that deadline as it is.
 ///
 /// With a `deadline`, "left" is the time from `timer.now()` to it, zero once
 /// it has passed:
@@ -236,10 +237,15 @@ async fn repeat<A: Attempt, T: Timer>(
     attempt: &mut A,
 ) -> (StepRecord, Option<A::Response>, bool) {
     // An attempt's deadline, set at the reading `now` before it: `timeout`
-    // after `now`, or the step's deadline if that is earlier.
-    let until = |now: Instant| {
-        let own = deadline_after(now, timeout);
-        deadline.map_or(own, |deadline| own.min(deadline))
+    // after `now`, or the step's deadline if that is earlier. When `now`
+    // plus `timeout` overflows, it would be later than any instant, so the
+    // step's deadline is earlier. Only with no step deadline is `timeout`
+    // halved to fit.
+    let until = |now: Instant| match (now.checked_add(timeout), deadline) {
+        (Some(own), Some(deadline)) => own.min(deadline),
+        (Some(own), None) => own,
+        (None, Some(deadline)) => deadline,
+        (None, None) => deadline_after(now, timeout),
     };
     let (first, mut response) = attempt.attempt(until(timer.now())).await;
     let mut record = StepRecord::new(first);
@@ -565,6 +571,23 @@ mod tests {
         assert!(deadline <= latest);
         let step = now + Duration::from_secs(1);
         assert_eq!(deadline_of(&timer, thirty, Some(step)), step);
+    }
+
+    /// Near the clock's end, an attempt still gets all the time its step's
+    /// deadline allows. On a clock 10 s before the latest instant, `timeout`
+    /// after the reading would be later than any instant, so later than the
+    /// step's deadline 9 s on, and the attempt's deadline is the step's. A
+    /// halved timeout would land 7.5 s on, before it.
+    #[test]
+    fn an_attempt_near_the_clocks_end_keeps_the_steps_whole_deadline() {
+        let mut latest = Instant::now();
+        while deadline_after(latest, Duration::MAX) != latest {
+            latest = deadline_after(latest, Duration::MAX);
+        }
+        let now = latest - Duration::from_secs(10);
+        let step = now + Duration::from_secs(9);
+        let deadline = deadline_of(&Still(now), Duration::from_secs(30), Some(step));
+        assert_eq!(deadline, step);
     }
 
     /// A status from 600 to 999 is retried like a `5xx`, as RFC 9110 §15
