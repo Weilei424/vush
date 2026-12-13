@@ -280,12 +280,17 @@ pub(crate) enum Transport {
 ///   request they match, except a `TRACE` request, which never gets the
 ///   jar's cookies. `cookies` and `max_cookies` don't change pool sharing,
 ///   because sharing a pool never shares cookies.
-/// - `timeout` and `redirects` are core's. Core passes the time left to each
-///   `send`, and follows redirects itself. A hop that ends at or after its
-///   deadline fails as `timeout`, even when its body was all read or it
-///   failed another way on the way. A request that fails its own checks is
-///   the exception: it fails as `invalid_request` in `prepare`, however long
-///   the checks took, so a step's `retry` never retries it.
+/// - `timeout` and `redirects` are core's. Core gives each `send` its
+///   attempt's deadline, and follows redirects itself. A hop's deadline is
+///   an instant on tokio's clock, the one `tokio::time::Instant::now`
+///   reads, paused or not, so the timer core runs the executor with must
+///   read that clock too. `send` uses the deadline as it is, and adds no
+///   time of its own: a hop whose deadline is at or before its start fails
+///   as `timeout` in `prepare` and sends nothing. A hop that ends at or
+///   after its deadline fails as `timeout`, even when its body was all read
+///   or it failed another way on the way. A request that fails its own
+///   checks is the exception: it fails as `invalid_request` in `prepare`,
+///   however long the checks took, so a step's `retry` never retries it.
 /// - `tls.ca_file` names a PEM file, resolved against the test file's
 ///   directory, whose certificates are trusted as well as the system's
 ///   roots. It is read once, while building. `tls.insecure` accepts any
@@ -628,11 +633,10 @@ impl HttpExecutor for Executor {
         &self,
         session: &mut Session,
         request: &HttpRequest,
-        timeout_after: Duration,
+        deadline: Option<Instant>,
     ) -> HttpHop {
+        // The hop's start, on tokio's clock, the clock `deadline` is on.
         let mut progress = Progress::new();
-        // A timeout too long to add to the start has no deadline.
-        let deadline = progress.start.checked_add(timeout_after);
         let sent = Arc::new(AtomicU64::new(0));
         let outcome = if session.owner != self.id {
             Err(Failure {
@@ -640,7 +644,8 @@ impl HttpExecutor for Executor {
                 stage: FailureStage::Prepare,
                 message: text::FOREIGN_SESSION,
             })
-        } else if timeout_after.is_zero() {
+        } else if deadline.is_some_and(|deadline| deadline <= progress.start) {
+            // No time is left as the hop starts, so it sends nothing.
             Err(timeout(FailureStage::Prepare))
         } else {
             // The pool is borrowed apart from the jar, which the hop changes.
@@ -842,6 +847,12 @@ mod tests {
     const LOCALHOST: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
     const NAMED_TIMEOUT: Duration = Duration::from_secs(5);
 
+    /// A deadline `timeout` from now on tokio's clock, the clock `send`
+    /// reads.
+    fn within(timeout: Duration) -> Option<Instant> {
+        crate::clock::now().checked_add(timeout)
+    }
+
     /// A pooled `auto` executor with a jar of 64 cookies. Its resolver maps
     /// every name to 127.0.0.1 on the asked port, so no real resolver is
     /// asked.
@@ -959,7 +970,9 @@ mod tests {
     /// Sends a `GET` to `url` on `session` and gives the `Cookie` the server
     /// saw.
     async fn cookie_seen(executor: &Executor, session: &mut Session, url: String) -> String {
-        let hop = executor.send(session, &get(url, &[]), NAMED_TIMEOUT).await;
+        let hop = executor
+            .send(session, &get(url, &[]), within(NAMED_TIMEOUT))
+            .await;
         seen(&hop.outcome.expect("the hop should succeed")).0
     }
 
@@ -982,9 +995,13 @@ mod tests {
         }));
         let mut session = executor.new_session();
         let request = get(format!("http://reuse.vush.test:{port}/"), &[]);
-        let first = executor.send(&mut session, &request, NAMED_TIMEOUT).await;
+        let first = executor
+            .send(&mut session, &request, within(NAMED_TIMEOUT))
+            .await;
         first.outcome.as_ref().expect("the first hop succeeds");
-        let second = executor.send(&mut session, &request, NAMED_TIMEOUT).await;
+        let second = executor
+            .send(&mut session, &request, within(NAMED_TIMEOUT))
+            .await;
         second.outcome.as_ref().expect("the second hop succeeds");
         assert!(first.timing.setup.is_some());
         assert!(second.timing.setup.is_none());
@@ -1026,7 +1043,8 @@ mod tests {
         );
     }
 
-    /// The real clock for `run_attempt`, which never waits.
+    /// tokio's clock, the one the executor reads, for `run_attempt`, which
+    /// never waits.
     struct RealClock;
 
     impl Timer for RealClock {
@@ -1034,8 +1052,12 @@ mod tests {
             unreachable!("run_attempt never waits")
         }
 
+        async fn sleep_until(&self, _deadline: Instant) {
+            unreachable!("run_attempt never waits")
+        }
+
         fn now(&self) -> Instant {
-            Instant::now()
+            crate::clock::now()
         }
     }
 
@@ -1057,9 +1079,9 @@ mod tests {
             &self,
             session: &mut Session,
             request: &HttpRequest,
-            timeout: Duration,
+            deadline: Option<Instant>,
         ) -> HttpHop {
-            let hop = self.inner.send(session, request, timeout).await;
+            let hop = self.inner.send(session, request, deadline).await;
             if let Ok(response) = &hop.outcome {
                 self.responses.lock().unwrap().push(response.clone());
             }
@@ -1191,7 +1213,7 @@ mod tests {
         request: &HttpRequest,
     ) -> String {
         let hop = executor
-            .send(session, request, Duration::from_secs(5))
+            .send(session, request, within(Duration::from_secs(5)))
             .await;
         let response = hop.outcome.expect("the hop should succeed");
         let (_, value) = response
@@ -1412,7 +1434,9 @@ mod tests {
         }));
         let mut session = executor.new_session();
         let request = get("http://missing.vush.test/".to_owned(), &[]);
-        let hop = executor.send(&mut session, &request, NAMED_TIMEOUT).await;
+        let hop = executor
+            .send(&mut session, &request, within(NAMED_TIMEOUT))
+            .await;
         assert_eq!(
             hop.outcome.as_ref().unwrap_err(),
             &Failure {
@@ -1433,7 +1457,9 @@ mod tests {
         let executor = named();
         let mut session = executor.new_session();
         let request = get(format!("http://api.vush.test:{port}/"), &[]);
-        let hop = executor.send(&mut session, &request, NAMED_TIMEOUT).await;
+        let hop = executor
+            .send(&mut session, &request, within(NAMED_TIMEOUT))
+            .await;
         hop.outcome.as_ref().expect("the hop should succeed");
         let setup = hop.timing.setup.expect("a new connection");
         assert!(setup.dns.is_some());
@@ -1508,11 +1534,11 @@ mod tests {
             executor.new_session(),
         );
         // Its connect waits on the lookup that never ends.
-        let mut connecting = Box::pin(executor.send(&mut s1, &request, NAMED_TIMEOUT));
+        let mut connecting = Box::pin(executor.send(&mut s1, &request, within(NAMED_TIMEOUT)));
         assert!(poll_once(&mut connecting).await.is_pending());
         // It waits on the origin's connect in progress, which `connecting`
         // started.
-        let mut waiting = Box::pin(executor.send(&mut s2, &request, NAMED_TIMEOUT));
+        let mut waiting = Box::pin(executor.send(&mut s2, &request, within(NAMED_TIMEOUT)));
         assert!(poll_once(&mut waiting).await.is_pending());
 
         expire_the_connect(&mut connecting, &lookups, limit).await;
@@ -1527,7 +1553,9 @@ mod tests {
 
         // That connect has failed, so this hop starts one of its own, and
         // its lookup fails at once.
-        let later = executor.send(&mut s3, &request, NAMED_TIMEOUT).await;
+        let later = executor
+            .send(&mut s3, &request, within(NAMED_TIMEOUT))
+            .await;
         assert_eq!(
             later.outcome.as_ref().unwrap_err(),
             &Failure {
@@ -1559,9 +1587,9 @@ mod tests {
             executor.new_session(),
             executor.new_session(),
         );
-        let mut connecting = Box::pin(executor.send(&mut s1, &request, NAMED_TIMEOUT));
+        let mut connecting = Box::pin(executor.send(&mut s1, &request, within(NAMED_TIMEOUT)));
         assert!(poll_once(&mut connecting).await.is_pending());
-        let mut waiting = Box::pin(executor.send(&mut s2, &request, NAMED_TIMEOUT));
+        let mut waiting = Box::pin(executor.send(&mut s2, &request, within(NAMED_TIMEOUT)));
         assert!(poll_once(&mut waiting).await.is_pending());
         drop(connecting);
 
@@ -1577,7 +1605,9 @@ mod tests {
         );
         assert_eq!(waited.connection, None);
 
-        let later = executor.send(&mut s3, &request, NAMED_TIMEOUT).await;
+        let later = executor
+            .send(&mut s3, &request, within(NAMED_TIMEOUT))
+            .await;
         assert_eq!(
             later.outcome.as_ref().unwrap_err(),
             &Failure {
