@@ -1,6 +1,8 @@
 //! One request step: building its request, sending it with [`run_step`] and
 //! judging the result.
 
+use std::time::Instant;
+
 use crate::plan::{Body, JsonTemplate, RequestStep, RequestTarget, StatusMatch, Template};
 use crate::protocol::http::{HttpBody, HttpExecutor, HttpRequest, RequestUrl};
 use crate::protocol::{JsonValue, Outcome, StepRecord};
@@ -14,8 +16,11 @@ use super::step::{StepPolicy, StepResult, Timer, run_step};
 /// gives the step's record and why it failed, if it did. The response is
 /// dropped before it returns.
 ///
-/// `base` is the `base_url`'s text, which a `path` joins to, and
-/// `redirects` is the scenario's `http.redirects`.
+/// `base` is the `base_url`'s text, which a `path` joins to, `redirects` is
+/// the scenario's `http.redirects`, and `deadline` is the limit the whole
+/// step keeps to, or `None` for no limit. A failure of a step the limit cut
+/// short is `deadline`, whatever the judging found. A step that passed stays
+/// passed.
 pub(super) async fn run_request<E: HttpExecutor, T: Timer>(
     executor: &E,
     timer: &T,
@@ -23,19 +28,28 @@ pub(super) async fn run_request<E: HttpExecutor, T: Timer>(
     step: &RequestStep,
     base: Option<&str>,
     redirects: u32,
+    deadline: Option<Instant>,
 ) -> (StepRecord, Option<StepFailure>) {
     let policy = StepPolicy {
         timeout: step.timeout,
         redirects,
         retry: step.retry.clone(),
-        deadline: None,
+        deadline,
     };
     let request = build(step, base);
     let StepResult {
-        record, response, ..
+        record,
+        response,
+        cut_short,
     } = run_step(executor, timer, session, request, &policy).await;
     drop(response);
-    let failure = judge(&record, &step.expect.status);
+    let failure = judge(&record, &step.expect.status).map(|failure| {
+        if cut_short {
+            StepFailure::Deadline
+        } else {
+            failure
+        }
+    });
     (record, failure)
 }
 
