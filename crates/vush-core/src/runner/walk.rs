@@ -8,7 +8,7 @@
 
 use std::pin::Pin;
 use std::task::{Context, Poll};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use crate::plan::{MAX_DURATION, Step};
 use crate::protocol::http::HttpExecutor;
@@ -18,7 +18,7 @@ use super::failure::StepFailure;
 use super::report::{IterationEnd, StepId, StepReport, StepSink};
 use super::request::run_request;
 use super::scenario::ScenarioRunner;
-use super::step::{Timer, time_left};
+use super::step::Timer;
 
 /// The walk yields before starting a step when the steps it started so far,
 /// blocks included, are a positive multiple of this.
@@ -73,8 +73,13 @@ impl Frame<'_> {
 ///   overflow. Its steps keep to its limit: the earlier of its own deadline
 ///   and the limit around it. The scenario's `steps` keep to `outer`, which
 ///   is `None` for no limit.
-/// - A step doesn't start when its list's limit has no time left. At exactly
-///   the limit, none is.
+/// - Under a limit, the walk reads the clock once as a step is due. The step
+///   doesn't start when that reading is at or past the limit.
+/// - Under a limit, the walk also reads the clock once as a request or
+///   `wait` step ends: for a request step, before it is reported, so a sink
+///   that takes time can't change how the iteration ends, and for a `wait`,
+///   as it wakes. That one reading judges the step's end and names a limit's
+///   ending.
 /// - A request or `wait` step that ends after its list's limit ends the
 ///   iteration, a request step once it is reported, unless a `required`
 ///   failure of its own ended it first. One that ends exactly at the limit
@@ -83,13 +88,15 @@ impl Frame<'_> {
 /// - A request step's attempts and retry delays keep to the limit. A failure
 ///   the limit cut short is `deadline`, and ends the iteration whether the
 ///   step is `required` or not. A step that passed stays passed.
-/// - A `wait` sleeps no longer than the time left. When that cuts it short,
-///   it ends the iteration once it wakes.
+/// - A `wait` under a limit ends `duration` after the reading as it is due,
+///   or at the limit if that is earlier, and is armed at that instant with
+///   [`Timer::sleep_until`], so it ends by the limit even when armed late.
+///   When the limit cuts it short, it ends the iteration once it wakes.
 /// - A limit ends the iteration as `Failed` with `deadline`, naming the
-///   outermost `repeat` whose own deadline has passed. When none has, which
-///   only `outer` can cause, it names the step of the scenario's `steps`
-///   that was running, even one that just ended past the limit, or was due
-///   to start.
+///   outermost `repeat` whose own deadline has passed by the reading that
+///   ended it. When none has, which only `outer` can cause, it names the
+///   step of the scenario's `steps` that was running, even one that just
+///   ended past the limit, or was due to start.
 pub(super) async fn walk<E: HttpExecutor, T: Timer, S: StepSink>(
     runner: &ScenarioRunner,
     executor: &E,
@@ -134,13 +141,18 @@ pub(super) async fn walk<E: HttpExecutor, T: Timer, S: StepSink>(
             Yield::default().await;
         }
         let limit = frame.limit;
-        let left = time_left(limit, timer);
-        if left == Some(Duration::ZERO) {
-            return limit_ended(&frames, timer.now());
+        // Under a limit, one reading as the step is due: whether it may
+        // start, and when a `wait` starts.
+        let due = limit.map(|limit| (limit, timer.now()));
+        if let Some((limit, now)) = due
+            && now >= limit
+        {
+            return limit_ended(&frames, now);
         }
         started += 1;
         let id = frame.id;
-        match step {
+        // The one reading as the step ended, under a limit.
+        let ended = match step {
             Step::Request(request) => {
                 let (record, failure) = run_request(
                     executor,
@@ -152,13 +164,16 @@ pub(super) async fn walk<E: HttpExecutor, T: Timer, S: StepSink>(
                     limit,
                 )
                 .await;
+                // Read before the report, so the time the sink takes
+                // doesn't count.
+                let now = timer.now();
                 sink.report(StepReport {
                     step: StepId::new(id),
                     record: Some(record),
                     failure,
                 });
                 match failure {
-                    Some(StepFailure::Deadline) => return limit_ended(&frames, timer.now()),
+                    Some(StepFailure::Deadline) => return limit_ended(&frames, now),
                     Some(failure) if request.required => {
                         return IterationEnd::Failed {
                             step: StepId::new(id),
@@ -167,14 +182,26 @@ pub(super) async fn walk<E: HttpExecutor, T: Timer, S: StepSink>(
                     }
                     _ => {}
                 }
+                Some(now)
             }
-            Step::Wait(duration) => {
-                let sleep = left.map_or(*duration, |left| left.min(*duration));
-                timer.sleep(sleep).await;
-                if sleep < *duration {
-                    return limit_ended(&frames, timer.now());
+            Step::Wait(duration) => match due {
+                Some((limit, start)) => {
+                    // An end that overflows the clock is past the limit.
+                    let end = start.checked_add(*duration);
+                    timer
+                        .sleep_until(end.map_or(limit, |end| end.min(limit)))
+                        .await;
+                    let now = timer.now();
+                    if end.is_none_or(|end| limit < end) {
+                        return limit_ended(&frames, now);
+                    }
+                    Some(now)
                 }
-            }
+                None => {
+                    timer.sleep(*duration).await;
+                    None
+                }
+            },
             Step::Repeat(block) => {
                 // The `repeat` stays the running step of this list until its
                 // own list closes.
@@ -191,14 +218,13 @@ pub(super) async fn walk<E: HttpExecutor, T: Timer, S: StepSink>(
                 continue;
             }
             Step::If(_) => unreachable!("building a runner refuses every `if` step"),
-        }
+        };
         // A step that ended past its list's limit ends the walk through the
         // limit. One that ended exactly at it doesn't.
-        if let Some(limit) = limit {
-            let now = timer.now();
-            if now > limit {
-                return limit_ended(&frames, now);
-            }
+        if let (Some(limit), Some(now)) = (limit, ended)
+            && now > limit
+        {
+            return limit_ended(&frames, now);
         }
         frame.advance(table);
     }
@@ -257,6 +283,7 @@ mod tests {
     use std::pin::pin;
     use std::sync::{Arc, Mutex};
     use std::task::Waker;
+    use std::time::Duration;
 
     use super::*;
     use crate::plan::{
@@ -285,7 +312,7 @@ mod tests {
 
         fn new_session(&self) {}
 
-        async fn send(&self, _: &mut (), _: &HttpRequest, _: Duration) -> HttpHop {
+        async fn send(&self, _: &mut (), _: &HttpRequest, _: Option<Instant>) -> HttpHop {
             panic!("a plan of waits sends nothing")
         }
 
@@ -309,6 +336,11 @@ mod tests {
     impl Timer for Sleeps {
         async fn sleep(&self, duration: Duration) {
             self.sleeps.lock().unwrap().push(duration);
+        }
+
+        async fn sleep_until(&self, deadline: Instant) {
+            let wait = deadline.saturating_duration_since(self.now());
+            self.sleeps.lock().unwrap().push(wait);
         }
 
         fn now(&self) -> Instant {
