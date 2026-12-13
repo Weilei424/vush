@@ -18,7 +18,7 @@ use super::failure::StepFailure;
 use super::report::{IterationEnd, StepId, StepReport, StepSink};
 use super::request::run_request;
 use super::scenario::ScenarioRunner;
-use super::step::Timer;
+use super::step::{Timer, time_left};
 
 /// The walk yields before starting a step when the steps it started so far,
 /// blocks included, are a positive multiple of this.
@@ -191,12 +191,6 @@ pub(super) async fn walk<E: HttpExecutor, T: Timer, S: StepSink>(
     IterationEnd::Completed
 }
 
-/// The time left until `limit` on `timer`'s clock, zero once it has passed,
-/// or `None` for no limit.
-fn time_left<T: Timer>(limit: Option<Instant>, timer: &T) -> Option<Duration> {
-    limit.map(|limit| limit.saturating_duration_since(timer.now()))
-}
-
 /// How a limit ends the walk at `now`: `Failed` with `deadline`, naming the
 /// outermost `repeat` whose own deadline has passed. A `repeat` is the
 /// running step of the list below its own. When none has passed, it names
@@ -209,7 +203,12 @@ fn limit_ended(frames: &[Frame<'_>], now: Instant) -> IterationEnd {
             [below, frame] if frame.own.is_some_and(|own| own <= now) => Some(below.id),
             _ => None,
         })
-        .unwrap_or(frames[0].id);
+        .unwrap_or_else(|| {
+            frames
+                .first()
+                .expect("the scenario's own frame is never popped before the walk returns")
+                .id
+        });
     IterationEnd::Failed {
         step: StepId::new(step),
         failure: StepFailure::Deadline,
@@ -243,7 +242,6 @@ mod tests {
     use std::pin::pin;
     use std::sync::{Arc, Mutex};
     use std::task::Waker;
-    use std::time::{Duration, Instant};
 
     use super::*;
     use crate::plan::{
