@@ -38,7 +38,7 @@ A string can contain `${...}` references to variables. Vush splits each string i
 | `${scenario.x}` | read-only, one per scenario | `extract` in the scenario's `setup` or `teardown` |
 | `${global.x}` | read-only, shared by the whole run | `extract` in the file-level `setup` or `teardown` |
 | `${env.NAME}` | an environment variable, read once when the run starts | the environment |
-| `${vu.id}`, `${vu.iteration}` | the user's number and the user's iteration count | Vush |
+| `${vu.id}`, `${vu.iteration}` | the user's number, counted from 1, and how many iterations the user started before this one, counted from 0 | Vush |
 
 Rules:
 
@@ -189,7 +189,7 @@ With `decompress: false`, nothing is asked for and nothing is decoded. A request
 | `max_variables` | integer | `256` | Per user. A scenario's value overrides the file's | 3 |
 | `max_variable_size` | size | `64KiB` | Per variable value. A scenario's value overrides the file's | 3 |
 | `max_cookies` | integer, 0 to 3000 | `64` | Per user and per hook run. A scenario's value overrides the file's. `0` keeps none. A full jar drops expired cookies first, then the one least recently sent or set | 2 |
-| `hook_timeout` | duration | `60s` | For one whole hook run. Longer than zero. A scenario's value overrides the file's | 3 |
+| `hook_timeout` | duration | `60s` | For one whole hook run. A hard limit, as a `repeat`'s `deadline` is on a loop. Longer than zero. A scenario's value overrides the file's | 3 |
 
 These defaults are provisional. They can change as measurements come in.
 
@@ -328,7 +328,7 @@ A step list holds steps in order. A step is a map with exactly one key, which na
 
 Header names are HTTP tokens: letters, digits and any of `! # $ % & ' * + - . ^ _` the backtick, `|` and `~`. A header name is at most 65,535 bytes long, the most the HTTP library sends. The client sets `content-length`, `transfer-encoding`, `connection`, `keep-alive`, `proxy-connection`, `upgrade` and `te` itself, so a request can't set them, in any letter case. `Host`, `Authorization` and `Cookie` can be set, except on a `TRACE` request, which can't set `Authorization`, `Proxy-Authorization` or `Cookie`. `Host` is a host with an optional port, such as `api.test`, `10.0.0.1:8080` or `[::1]:8443`. The host is a name, an IPv4 address, or an IPv6 address in brackets, with no zone ID. A name uses ASCII letters, digits and any of `- . _ ~ ! $ & ' ( ) * + , ; =`, so it holds no user name or password, and no `%`. Unlike a URL's host, a `Host` name isn't converted to punycode, so write a non-ASCII name in its punycode form (`xn--…`). The port, if any, is `:` and a number from 0 to 65535. A request can set `Host` once, in any letter case. `Host` is checked after its leading and trailing spaces and tabs are dropped. `vush validate` checks a literal `Host` and a repeated `Host`. A `Host` value holding `${...}` is checked when the request is sent: one that breaks the rule fails as `invalid_request`, and nothing is sent. Under HTTP/2, `Host` is sent as the request's authority (`:authority`), not as a header, and the connection still goes to the URL's host. A header value can't hold control characters except tab. Leading and trailing spaces and tabs are dropped from a header value before it is sent, on every HTTP version, and inner ones are kept.
 
-A failed required step ends the current iteration. A failed optional step (`required: false`) lets the iteration continue, and leaves its extractions unset.
+A failed required step ends the current iteration at once, wherever it is. Nothing after it runs: not in its own list, not in any `repeat` around it, and not in `steps`. A failed optional step (`required: false`) lets the iteration continue, and leaves its extractions unset.
 
 #### `retry`
 
@@ -338,7 +338,7 @@ A failed required step ends the current iteration. A failed optional step (`requ
 | `backoff` | duration, can be `0s`. A fixed delay between attempts | no | `100ms` |
 | `allow_non_idempotent` | boolean. Must be `true` to retry any method other than `GET`, `HEAD`, `PUT`, `DELETE`, `OPTIONS` and `TRACE` | no | `false` |
 
-Retries are off unless you add a `retry` block. An attempt is retried when it ends with a `5xx` response or a status from 600 to 999, which RFC 9110 §15 treats as a server error, or fails for any reason except `invalid_request`, `invalid_redirect` and `too_many_redirects`. A status from 600 to 999 is kept as it arrived, never changed to a `5xx`. Each attempt gets the full `timeout`, starts again from the original request, and follows its redirects again. `backoff` is waited between attempts, never after the last one. Every attempt counts as a physical request attempt. Any method other than `CONNECT` is allowed, so a custom method is not retried unless `allow_non_idempotent` is `true`. The request's own method decides, even when a redirect changed it.
+Retries are off unless you add a `retry` block. An attempt is retried when it ends with a `5xx` response or a status from 600 to 999, which RFC 9110 §15 treats as a server error, or fails for any reason except `invalid_request`, `invalid_redirect` and `too_many_redirects`. A status from 600 to 999 is kept as it arrived, never changed to a `5xx`. Each attempt gets the full `timeout`, but no more than the time left before a `repeat`'s deadline, and a delay stops at that deadline. Each attempt starts again from the original request, and follows its redirects again. `backoff` is waited between attempts, never after the last one. Every attempt counts as a physical request attempt. Any method other than `CONNECT` is allowed, so a custom method is not retried unless `allow_non_idempotent` is `true`. The request's own method decides, even when a redirect changed it.
 
 #### `expect`
 
@@ -378,7 +378,7 @@ A comparison is exactly one of these keys. It is used in `expect.json` and in `w
 
 ### `wait`
 
-A duration to pause for. It can be `0s`.
+A duration to pause for. It can be `0s`. Inside a `repeat`, a `wait` stops at the loop's deadline.
 
 ```yaml
 - wait: 500ms
@@ -408,6 +408,8 @@ A condition is exactly one of:
 | `count` | integer, 1 or more | yes | |
 | `deadline` | duration, longer than zero. A time limit for the whole loop | no | `60s` |
 | `steps` | non-empty step list | yes | |
+
+`deadline` is a hard limit, timed from the loop's start. Every attempt, retry delay and `wait` inside the loop gets at most the time left. Nothing starts once it has run out: the step in progress fails, and the iteration ends. In nested loops, the earliest deadline applies.
 
 ## How requests are sent
 
