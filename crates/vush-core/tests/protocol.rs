@@ -654,7 +654,7 @@ impl HttpExecutor for ScriptedExecutor {
         &self,
         session: &mut FakeSession,
         _request: &HttpRequest,
-        _deadline: Option<Instant>,
+        _deadline: Instant,
     ) -> HttpHop {
         session.sends += 1;
         let mut script = self.script.lock().expect("the script lock is not poisoned");
@@ -697,7 +697,7 @@ fn send_once<E: HttpExecutor>(
     session: &mut E::Session,
     request: &HttpRequest,
 ) -> HttpHop {
-    block_on(executor.send(session, request, None))
+    block_on(executor.send(session, request, Instant::now()))
 }
 
 fn plain_request() -> HttpRequest {
@@ -820,7 +820,7 @@ fn send_future_is_send<E: HttpExecutor>(
     session: &mut E::Session,
     request: &HttpRequest,
 ) {
-    let future = executor.send(session, request, None);
+    let future = executor.send(session, request, Instant::now());
     assert_send(&future);
 }
 
