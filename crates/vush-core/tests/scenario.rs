@@ -1435,9 +1435,9 @@ fn a_retry_that_finds_the_limit_reached_leaves_a_passed_step_passed() {
     assert_eq!(end, IterationEnd::Completed);
 }
 
-/// Reporting a step doesn't change how the iteration ends: the walk reads
-/// the clock once as the step ends, before the report. Here each report
-/// takes 2 s. The loop's last request passes at 9 s of 10 s, and its report
+/// Reporting a step doesn't make that step end past its limit: the walk
+/// reads the clock once as the step ends, before the report. Here each
+/// report takes 2 s. The loop's last request passes at 9 s of 10 s, and its report
 /// is done at 11 s, but the loop finishes, and `/after` runs.
 #[test]
 fn a_slow_report_doesnt_end_the_loop() {
