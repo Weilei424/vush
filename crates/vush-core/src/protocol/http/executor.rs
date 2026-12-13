@@ -31,7 +31,10 @@ use crate::protocol::http::{HttpHop, HttpRequest, HttpResponse};
 ///    its own. The whole hop ends by the deadline: preparing the request,
 ///    connecting, sending, the response head and the body. The body is read
 ///    to the end by the deadline, whatever its length. A hop that runs out of
-///    time ends with a `timeout` failure. A `send` called at or past its
+///    time ends with a `timeout` failure. The checks that take no time come
+///    before the deadline's: a `send` with another executor's session fails
+///    with `invalid_request` in `prepare` and sends nothing, whatever its
+///    deadline (see point 6). Otherwise a `send` called at or past its
 ///    deadline fails with `timeout` in `prepare` before preparing, and sends
 ///    nothing. Only preparing can run past the deadline, because it is
 ///    synchronous and can't be cut short: a hop whose preparation reached the
