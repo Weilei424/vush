@@ -63,10 +63,10 @@ struct ScriptedExecutor {
     follow_times: Mutex<VecDeque<Duration>>,
     clock: Clock,
     /// The time left before each `send`'s deadline as it starts, on the
-    /// fake's clock, or `Duration::MAX` with no deadline.
+    /// fake's clock.
     timeouts: Mutex<Vec<Duration>>,
     /// The deadline each `send` got.
-    deadlines: Mutex<Vec<Option<Instant>>>,
+    deadlines: Mutex<Vec<Instant>>,
     /// When set, each `send` first lets this pass, as a thread paused before
     /// the executor reads its clock would see, and then checks its deadline
     /// there, as a real executor does: one at or past it fails as `timeout`
@@ -156,7 +156,7 @@ impl ScriptedExecutor {
         self.timeouts.lock().unwrap().clone()
     }
 
-    fn deadlines(&self) -> Vec<Option<Instant>> {
+    fn deadlines(&self) -> Vec<Instant> {
         self.deadlines.lock().unwrap().clone()
     }
 
@@ -190,12 +190,7 @@ impl HttpExecutor for ScriptedExecutor {
 
     fn new_session(&self) {}
 
-    async fn send(
-        &self,
-        _session: &mut (),
-        request: &HttpRequest,
-        deadline: Option<Instant>,
-    ) -> HttpHop {
+    async fn send(&self, _session: &mut (), request: &HttpRequest, deadline: Instant) -> HttpHop {
         self.urls.lock().unwrap().push(request.url.clone());
         self.url_addresses
             .lock()
@@ -206,11 +201,9 @@ impl HttpExecutor for ScriptedExecutor {
         }
         let entry = self.clock.now();
         self.deadlines.lock().unwrap().push(deadline);
-        let left = deadline.map_or(Duration::MAX, |deadline| {
-            deadline.saturating_duration_since(entry)
-        });
+        let left = deadline.saturating_duration_since(entry);
         self.timeouts.lock().unwrap().push(left);
-        if self.entry.is_some() && deadline.is_some_and(|deadline| entry >= deadline) {
+        if self.entry.is_some() && entry >= deadline {
             return failed(FailureKind::Timeout, FailureStage::Prepare, 0);
         }
         self.sent_at.lock().unwrap().push(entry);
@@ -1250,7 +1243,7 @@ fn a_send_gets_the_step_deadline_itself_on_a_moving_clock() {
         let mut policy = once();
         policy.deadline = Some(deadline);
         let result = step(&fake, &timer, request(), &policy);
-        assert_eq!(fake.deadlines(), [Some(deadline)], "{ahead} s");
+        assert_eq!(fake.deadlines(), [deadline], "{ahead} s");
         let sent_at = fake.sent_at();
         assert_eq!(sent_at.len(), sent, "{ahead} s");
         assert!(sent_at.iter().all(|at| *at < deadline), "{ahead} s");
