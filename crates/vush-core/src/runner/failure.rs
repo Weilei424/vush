@@ -1,0 +1,63 @@
+//! The categories a request step can fail in.
+
+use std::fmt;
+
+/// Why a step failed. The labels are stable: they become metric dimensions
+/// and JSON values later, so a category may be added but never renamed or
+/// removed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum StepFailure {
+    /// A `${...}` or a `when`'s `var` reads a name that has no value. Nothing
+    /// is sent.
+    UnsetVariable,
+    /// The step's last attempt ended without a complete response.
+    NoResponse,
+    /// The status isn't one `expect.status` allows.
+    Status,
+    /// The body doesn't contain the expected text.
+    BodyContains,
+    /// A JSON check failed: the body isn't JSON, the value is missing, or the
+    /// comparison doesn't hold.
+    Json,
+    /// A check or an extraction needed part of the body that was cut at
+    /// `max_response_size`.
+    Truncated,
+    /// An extraction found no value, or found one too large to keep.
+    Extract,
+    /// A limit cut the step short, or ended the iteration or hook run.
+    Deadline,
+}
+
+impl StepFailure {
+    /// Every category, in label order.
+    pub const ALL: [StepFailure; 8] = [
+        StepFailure::UnsetVariable,
+        StepFailure::NoResponse,
+        StepFailure::Status,
+        StepFailure::BodyContains,
+        StepFailure::Json,
+        StepFailure::Truncated,
+        StepFailure::Extract,
+        StepFailure::Deadline,
+    ];
+
+    /// The category's stable snake_case label.
+    pub fn label(self) -> &'static str {
+        match self {
+            StepFailure::UnsetVariable => "unset_variable",
+            StepFailure::NoResponse => "no_response",
+            StepFailure::Status => "status",
+            StepFailure::BodyContains => "body_contains",
+            StepFailure::Json => "json",
+            StepFailure::Truncated => "truncated",
+            StepFailure::Extract => "extract",
+            StepFailure::Deadline => "deadline",
+        }
+    }
+}
+
+impl fmt::Display for StepFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.label())
+    }
+}
