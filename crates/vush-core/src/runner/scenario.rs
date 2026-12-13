@@ -3,8 +3,13 @@
 use std::fmt;
 use std::sync::Arc;
 
-use super::build::{RunnerError, StepTable, build};
-use crate::plan::{Scenario, WorkloadPlan};
+use super::build::{RunnerError, StepTable, build, steps_path};
+use super::inputs::Iteration;
+use super::report::{IterationEnd, StepId, StepSink};
+use super::step::Timer;
+use super::walk::walk;
+use crate::plan::{PathSegment, PlanPath, Scenario, Step, WorkloadPlan};
+use crate::protocol::http::HttpExecutor;
 
 /// One scenario of a plan, with its steps numbered and checked, ready to
 /// run. It is read-only, so many users can share it.
@@ -41,6 +46,66 @@ impl ScenarioRunner {
             .scenarios()
             .get(self.index)
             .expect("`new` checked that the plan has this scenario")
+    }
+
+    /// The step numbered `id`, for a request's `name` and for diagnostics.
+    /// A number past the last gives `None`.
+    pub fn step(&self, id: StepId) -> Option<&Step> {
+        self.table.find(&self.scenario().steps, id.index(), |_| {})
+    }
+
+    /// The place of the step numbered `id` in its list, such as
+    /// `scenarios[0].steps[1].repeat.steps[0]`, without the step's kind. A
+    /// number past the last gives `None`.
+    pub fn path(&self, id: StepId) -> Option<PlanPath> {
+        let mut segments = steps_path(self.index);
+        let mut nested = false;
+        self.table
+            .find(&self.scenario().steps, id.index(), |position| {
+                if nested {
+                    segments.push(PathSegment::Key("repeat".to_owned()));
+                    segments.push(PathSegment::Key("steps".to_owned()));
+                }
+                nested = true;
+                segments.push(PathSegment::Index(position));
+            })?;
+        Some(PlanPath::new(segments))
+    }
+
+    /// Runs one iteration of the scenario's `steps`, and gives how it ended.
+    ///
+    /// - **The caller's part.** `executor` must be the scenario's executor,
+    ///   which for a plan is `vush_http::Executors::scenario(index)`, and
+    ///   `iteration.user.session` a session that executor made. The runner
+    ///   can't check either: a session from another executor fails `send` as
+    ///   `invalid_request`. P3.1 reads nothing else of `iteration`.
+    /// - **Reports.** `sink` is called synchronously, once for each request
+    ///   step that started, as soon as the step is judged and before the
+    ///   next step starts. `wait` and `repeat` aren't reported. A sink must
+    ///   not wait or block.
+    /// - **Endings.** The iteration is `Completed` when its `steps` ran to
+    ///   the end, even if optional steps failed. A failed required step ends
+    ///   it at once, wherever it is, as `Failed` naming that step and its
+    ///   category.
+    /// - **Cancelling.** Dropping the future cancels the iteration: the step
+    ///   in progress is dropped without a report, the executor and the
+    ///   session stay usable, and the reports already made stay with the
+    ///   sink.
+    /// - **Threads.** The future is `Send` when the executor's and the
+    ///   timer's futures are, and the sink is `Send`.
+    pub async fn run_iteration<E: HttpExecutor, T: Timer, S: StepSink>(
+        &self,
+        executor: &E,
+        timer: &T,
+        iteration: Iteration<'_, E::Session>,
+        sink: &mut S,
+    ) -> IterationEnd {
+        walk(self, executor, timer, &mut iteration.user.session, sink).await
+    }
+
+    /// The step table, for the walk.
+    pub(super) fn table(&self) -> &StepTable {
+        &self.table
     }
 }
 
