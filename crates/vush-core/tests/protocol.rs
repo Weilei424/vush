@@ -4,7 +4,7 @@ use std::collections::{HashSet, VecDeque};
 use std::pin::pin;
 use std::sync::Mutex;
 use std::task::{Context, Poll, Waker};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use vush_core::plan::{
     Expect, HttpMethod, HttpSettings, JsonNumber, RequestStep, RequestTarget, ResourceLimits,
@@ -414,7 +414,7 @@ fn every_plan_field_has_an_owner() {
         query: _,    // request: HttpRequest.query, resolved
         headers: _,  // request: HttpRequest.headers, resolved
         body: _,     // request: HttpBody::Json, Text or Form
-        timeout: _,  // driver (P2.2, P2.3): the attempt's limit; each hop gets what is left
+        timeout: _,  // driver (P2.2, P2.3): the attempt's limit; each hop gets its deadline
         required: _, // runner (Phase 3)
         retry: _,    // driver (P2.3): the attempt loop
         expect: _,   // runner (Phase 3): checked on the last hop's response
@@ -654,7 +654,7 @@ impl HttpExecutor for ScriptedExecutor {
         &self,
         session: &mut FakeSession,
         _request: &HttpRequest,
-        _timeout: Duration,
+        _deadline: Option<Instant>,
     ) -> HttpHop {
         session.sends += 1;
         let mut script = self.script.lock().expect("the script lock is not poisoned");
@@ -697,7 +697,7 @@ fn send_once<E: HttpExecutor>(
     session: &mut E::Session,
     request: &HttpRequest,
 ) -> HttpHop {
-    block_on(executor.send(session, request, Duration::from_secs(1)))
+    block_on(executor.send(session, request, None))
 }
 
 fn plain_request() -> HttpRequest {
@@ -820,7 +820,7 @@ fn send_future_is_send<E: HttpExecutor>(
     session: &mut E::Session,
     request: &HttpRequest,
 ) {
-    let future = executor.send(session, request, Duration::ZERO);
+    let future = executor.send(session, request, None);
     assert_send(&future);
 }
 
