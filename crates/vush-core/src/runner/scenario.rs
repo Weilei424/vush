@@ -101,9 +101,11 @@ impl ScenarioRunner {
     ///   the iteration the same way. So does a step that ends after the
     ///   limit, even a loop's last, unless a required step's own failure
     ///   ended the iteration first. A request step's end is read before its
-    ///   report, so the time the sink takes doesn't change how the iteration
-    ///   ends. A loop whose last step ends exactly at its limit finishes
-    ///   normally. The iteration's `steps` have no limit of their own.
+    ///   report, and that reading decides whether the step ended past the
+    ///   limit and which `repeat` the ending names. The time the sink takes
+    ///   counts against the step due next. A loop whose last step ends
+    ///   exactly at its limit finishes normally. The iteration's `steps` have
+    ///   no limit of their own.
     /// - **Cancelling.** Dropping the future cancels the iteration: the step
     ///   in progress is dropped without a report, the executor and the
     ///   session stay usable, and the reports already made stay with the
