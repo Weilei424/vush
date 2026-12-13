@@ -10,16 +10,17 @@
 //! starts the request. `send` never follows a redirect and never retries,
 //! because core's driver owns both loops.
 //! This crate owns the redirect rules (`follow`), connection pooling, per-hop
-//! timeouts, response bounds, and the per-user session, which holds the user's
-//! cookie jar. A body is read to the end with at most `max_response_size` kept,
-//! and `decompress` decodes gzip and br within the same limit. Decoding runs in
-//! steps, with a yield to the runtime after each, so the hop's timeout covers
-//! it and other tasks keep running. A step hands back at most 64 KiB of output,
-//! but a br step can decode up to the stream's window, at most 16 MiB, first,
-//! because brotli writes its ring buffer out only when it fills. Every failure
-//! text is a constant in one module. It must not schedule work or own global
-//! counters: scheduling belongs to `vush-core`, and aggregation to the metrics
-//! layer.
+//! deadlines, response bounds, and the per-user session, which holds the
+//! user's cookie jar. Each `send` gets its deadline from core as an instant on
+//! tokio's clock, and uses it as it is. A body is read to the end with at most
+//! `max_response_size` kept, and `decompress` decodes gzip and br within the
+//! same limit. Decoding runs in steps, with a yield to the runtime after each,
+//! so the hop's deadline covers it and other tasks keep running. A step hands
+//! back at most 64 KiB of output, but a br step can decode up to the stream's
+//! window, at most 16 MiB, first, because brotli writes its ring buffer out
+//! only when it fills. Every failure text is a constant in one module. It
+//! must not schedule work or own global counters: scheduling belongs to
+//! `vush-core`, and aggregation to the metrics layer.
 //!
 //! # Building executors
 //!
@@ -67,9 +68,10 @@
 //!     headers: vec![],
 //!     body: None,
 //! };
-//! let hop = executor
-//!     .send(&mut session, &request, Duration::from_secs(10))
-//!     .await;
+//! // The deadline is on tokio's clock, the one the executor reads.
+//! let now = tokio::time::Instant::now().into_std();
+//! let deadline = now + Duration::from_secs(10);
+//! let hop = executor.send(&mut session, &request, Some(deadline)).await;
 //! if let Ok(response) = &hop.outcome {
 //!     println!("{}", response.status);
 //! }
