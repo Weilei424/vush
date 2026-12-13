@@ -27,7 +27,7 @@ use crate::common::{
     pairs, poll_once, refused_port, response, send, send_within, spawn_auto, spawn_body_stall,
     spawn_h2_204_then_trailers, spawn_h2_204_with_open_data, spawn_h2_answers,
     spawn_h2_head_with_te, spawn_raw, spawn_silent_after_head, spawn_tls, stalled_body, trusting,
-    until,
+    until, within,
 };
 
 #[tokio::test(flavor = "multi_thread")]
@@ -544,7 +544,11 @@ fn h2_fields(parts: &http::request::Parts) -> H2Answer {
 /// The cookies `session` sends to the [`h2_fields`] server at `addr`.
 async fn seen_cookie(executor: &Executor, session: &mut Session, addr: SocketAddr) -> String {
     let hop = executor
-        .send(session, &get(format!("http://{addr}/seen")), TIMEOUT)
+        .send(
+            session,
+            &get(format!("http://{addr}/seen")),
+            within(TIMEOUT),
+        )
         .await;
     let values = header_values(response(&hop), "x-seen-cookie");
     String::from_utf8(values.concat()).unwrap()
@@ -574,7 +578,9 @@ async fn an_http2_head_with_malformed_fields_fails_and_sets_no_cookie() {
     for path in ["/trailing-space", "/leading-tab", "/te"] {
         let mut session = executor.new_session();
         let url = format!("http://{addr}{path}");
-        let hop = executor.send(&mut session, &get(url), TIMEOUT).await;
+        let hop = executor
+            .send(&mut session, &get(url), within(TIMEOUT))
+            .await;
         assert_eq!(
             hop.outcome.err(),
             Some(broke_rules(FailureStage::Headers)),
@@ -590,7 +596,9 @@ async fn an_http2_head_with_malformed_fields_fails_and_sets_no_cookie() {
 
     let mut session = executor.new_session();
     let url = format!("http://{addr}/inner");
-    let hop = executor.send(&mut session, &get(url), TIMEOUT).await;
+    let hop = executor
+        .send(&mut session, &get(url), within(TIMEOUT))
+        .await;
     assert_eq!(header_values(response(&hop), "x-v"), [b"a b\tc"]);
     assert_eq!(seen_cookie(&executor, &mut session, addr).await, "a=1");
 }
@@ -626,7 +634,9 @@ async fn an_http2_interim_head_with_malformed_fields_fails_the_hop() {
     let executor = executor(HttpVersion::Http2);
     let mut session = executor.new_session();
     let url = format!("http://{addr}/interim");
-    let hop = executor.send(&mut session, &get(url), TIMEOUT).await;
+    let hop = executor
+        .send(&mut session, &get(url), within(TIMEOUT))
+        .await;
     assert_eq!(hop.outcome.err(), Some(broke_rules(FailureStage::Headers)));
     assert_eq!(seen_cookie(&executor, &mut session, addr).await, "");
 }
@@ -643,7 +653,9 @@ async fn http2_trailers_with_malformed_fields_fail_the_body() {
     let executor = executor(HttpVersion::Http2);
     let mut session = executor.new_session();
     let url = format!("http://{addr}/trailers");
-    let hop = executor.send(&mut session, &get(url), TIMEOUT).await;
+    let hop = executor
+        .send(&mut session, &get(url), within(TIMEOUT))
+        .await;
     assert_eq!(hop.outcome.err(), Some(broke_rules(FailureStage::Body)));
     assert!(hop.timing.to_headers.is_some());
     assert_eq!(seen_cookie(&executor, &mut session, addr).await, "a=1");
@@ -729,7 +741,9 @@ async fn an_http2_head_with_a_request_pseudo_header_passes_and_sets_its_cookie()
     let mut session = executor.new_session();
     let raw = spawn_raw(h2_200_with_a_path_and_a_cookie).await;
     let url = format!("http://{raw}/");
-    let hop = executor.send(&mut session, &get(url), TIMEOUT).await;
+    let hop = executor
+        .send(&mut session, &get(url), within(TIMEOUT))
+        .await;
     assert_eq!(response(&hop).status, 200);
     let fields = spawn_h2_answers(h2_fields).await;
     assert_eq!(seen_cookie(&executor, &mut session, fields).await, "a=1");
@@ -1030,7 +1044,9 @@ async fn a_request_with_too_many_headers_fails_in_prepare() {
 }
 
 /// `prepare` can't be cut short, so its time is charged once it is done.
-/// Copying a 4 MiB body takes far longer than the microsecond allowed.
+/// Copying a 4 MiB body takes far longer than the microsecond allowed. The
+/// microsecond counts from before `send` starts, so it may be up by then,
+/// and the hop fails the same way, before preparing.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_prepare_that_uses_up_the_timeout_fails_in_prepare() {
     let listener = CountingListener::bind().await;
@@ -1044,14 +1060,18 @@ async fn a_prepare_that_uses_up_the_timeout_fails_in_prepare() {
 
     // A request that fails its checks says so, however long they took. The
     // JSON body's NaN is found only after its 4 MiB string is encoded, so
-    // its check fails only once the microsecond allowed is used up.
+    // its check fails only once the 10 ms allowed are used up. A request
+    // whose deadline is up as `send` starts fails as `timeout` before its
+    // checks, so these get 10 ms rather than a microsecond: enough that
+    // `send` starts well before the deadline.
+    let allowed = Duration::from_millis(10);
     let mut late = get(format!("http://{}/", listener.addr));
     late.method = method("POST");
     late.body = Some(HttpBody::Json(JsonValue::Array(vec![
         JsonValue::String("x".repeat(4 * MIB as usize)),
         JsonValue::Number(JsonNumber::Float(f64::NAN)),
     ])));
-    let hop = send_within(&executor, &late, Duration::from_micros(1)).await;
+    let hop = send_within(&executor, &late, allowed).await;
     assert_eq!(
         failure(&hop),
         (FailureKind::InvalidRequest, FailureStage::Prepare)
@@ -1061,16 +1081,12 @@ async fn a_prepare_that_uses_up_the_timeout_fails_in_prepare() {
         message,
         Some("the JSON body holds a number that isn't finite")
     );
-    assert!(
-        hop.timing.total >= Duration::from_micros(1),
-        "{:?}",
-        hop.timing.total
-    );
+    assert!(hop.timing.total >= allowed, "{:?}", hop.timing.total);
     assert_eq!(hop.sizes.sent, 0);
 
     // So does one whose checks fail at once.
     let ftp = get(format!("ftp://{}/", listener.addr));
-    let hop = send_within(&executor, &ftp, Duration::from_micros(1)).await;
+    let hop = send_within(&executor, &ftp, allowed).await;
     assert_eq!(
         failure(&hop),
         (FailureKind::InvalidRequest, FailureStage::Prepare)
