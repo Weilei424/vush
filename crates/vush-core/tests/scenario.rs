@@ -1305,3 +1305,37 @@ fn a_passed_step_stays_passed_when_its_retries_are_cut() {
     assert_eq!(failures(&reports), [None]);
     assert_eq!(end, IterationEnd::Completed);
 }
+
+/// A loop's last step that ends after the loop's deadline ends the
+/// iteration through the limit, though nothing cut it short. Here a late
+/// timer wakes a 9 s `wait` at 11 s, past a 10 s deadline.
+#[test]
+fn a_last_wait_that_ends_past_the_limit_ends_the_iteration() {
+    let s = Duration::from_secs;
+    let fake = Fake::new(vec![ok(200, Duration::ZERO)]);
+    let timer = fake.costly_timer(s(2));
+    let steps = vec![repeat(1, s(10), vec![wait(s(9))]), get("/after")];
+    let (end, reports) = run(&runner(steps), &fake, &timer);
+    assert_eq!(timer.sleeps(), [s(9)]);
+    assert!(fake.requests().is_empty());
+    assert!(reports.is_empty());
+    assert_eq!(ending(end), Some((0, StepFailure::Deadline)));
+}
+
+/// An optional request whose own error comes back past the loop's deadline,
+/// as the loop's last step, keeps its own category, and the limit then ends
+/// the iteration.
+#[test]
+fn a_last_optional_request_that_ends_past_the_limit_ends_the_iteration() {
+    let s = Duration::from_secs;
+    let fake = Fake::new(vec![
+        fail(FailureKind::InvalidRequest, FailureStage::Prepare, s(12)),
+        ok(200, Duration::ZERO),
+    ]);
+    let optional = with(get("/a"), |r| r.required = false);
+    let steps = vec![repeat(1, s(10), vec![optional]), get("/after")];
+    let (end, reports) = run(&runner(steps), &fake, &fake.timer());
+    assert_eq!(fake.paths(), ["/a"]);
+    assert_eq!(failures(&reports), [Some(StepFailure::NoResponse)]);
+    assert_eq!(ending(end), Some((0, StepFailure::Deadline)));
+}
