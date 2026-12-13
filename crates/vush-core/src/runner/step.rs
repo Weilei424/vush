@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use crate::plan::{MAX_DURATION, MAX_RETRY_ATTEMPTS, RetryPolicy};
 use crate::protocol::http::{HttpExecutor, HttpRequest, HttpResponse};
-use crate::protocol::{AttemptRecord, FailureKind, FailureStage, Outcome, StepRecord};
+use crate::protocol::{AttemptRecord, FailureKind, Outcome, StepRecord};
 
 use super::attempt::run_attempt_until;
 
@@ -56,7 +56,7 @@ pub struct StepResult {
     /// The last attempt's response, present only when it ended in one. One
     /// case has none though the last attempt ended in a response: the step
     /// dropped it for a retry, then found no time left, once the drop was
-    /// done, as its delay woke, or as the retry's `send` started.
+    /// done or as its delay woke.
     pub response: Option<HttpResponse>,
     /// Whether the deadline cut the step short: no time is left as the step
     /// ends, and either the last attempt failed as `timeout`, or its outcome
@@ -114,12 +114,12 @@ pub struct StepResult {
 ///   one armed late still ends by the deadline.
 /// - A retry is made only when time is left at the reading before it.
 ///   Otherwise the step ends with no response.
-/// - A retry whose one hop failed as `timeout` in `prepare` isn't kept once
-///   the deadline has been reached: it sent nothing, because its time ran
-///   out before it could, as its `send` started or while its request was
-///   prepared. The step ends with the attempt before it as its last, no
-///   response, and cut short. A step's first attempt is always kept, so a
-///   step always records one.
+/// - Every attempt the step makes is recorded, and none is dropped. One gap
+///   is accepted: the time can run out between the reading before a retry
+///   and the executor's own check of the deadline as `send` starts. The
+///   retry is then recorded as `timeout` in `prepare`, and it is the step's
+///   last attempt, even when the step's checks would have passed the
+///   attempt before it.
 /// - [`StepResult::cut_short`] says whether no time was left as the step
 ///   ended, with a last attempt that timed out or would have been retried.
 ///
@@ -295,11 +295,6 @@ async fn repeat<A: Attempt, T: Timer>(
             return (record, None, true);
         }
         let (next, next_response) = attempt.attempt(until(now)).await;
-        if sent_nothing(&next) && time_left(deadline, timer) == Some(Duration::ZERO) {
-            // It sent nothing, because its time ran out before it could, so
-            // the attempt before it stays the last.
-            return (record, None, true);
-        }
         record.push(next);
         response = next_response;
         made += 1;
@@ -310,22 +305,6 @@ async fn repeat<A: Attempt, T: Timer>(
 /// or `None` for no limit.
 fn time_left<T: Timer>(limit: Option<Instant>, timer: &T) -> Option<Duration> {
     limit.map(|limit| limit.saturating_duration_since(timer.now()))
-}
-
-/// Whether `attempt` had one hop, which failed as `timeout` in `prepare`, so
-/// it sent nothing: its time was up as its `send` started, or before its
-/// request was ready. An attempt that took a response and then ran out of
-/// time ends as `timeout` in `prepare` too, but its hop's own outcome is the
-/// response, so it doesn't count.
-fn sent_nothing(attempt: &AttemptRecord) -> bool {
-    matches!(
-        attempt.hops(),
-        [hop] if hop.outcome
-            == Outcome::Failed {
-                kind: FailureKind::Timeout,
-                stage: FailureStage::Prepare,
-            }
-    )
 }
 
 fn is_retryable(outcome: Option<Outcome>) -> bool {
