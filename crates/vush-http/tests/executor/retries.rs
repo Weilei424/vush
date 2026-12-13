@@ -25,6 +25,7 @@ fn policy(backoff: Duration) -> StepPolicy {
             backoff,
             allow_non_idempotent: false,
         }),
+        deadline: None,
     }
 }
 
