@@ -12,7 +12,7 @@ use rustls::RootCertStore;
 use vush_core::plan::{HttpSettings, HttpVersion, PoolScope, ResourceLimits};
 use vush_core::protocol::http::{HttpBody, HttpExecutor, HttpHop};
 use vush_core::protocol::{Failure, FailureKind, FailureStage, Outcome};
-use vush_core::runner::run_attempt;
+use vush_core::runner::{Timer, run_attempt};
 use vush_http::Executor;
 
 use crate::common::{
@@ -27,7 +27,7 @@ use crate::common::{
     spawn_h2_103s_alone, spawn_h2_dropper, spawn_h2_mover, spawn_h2_mover_tls,
     spawn_h2_silent_on_stream_3, spawn_raw, spawn_silent_after_head, spawn_slow_reply, spawn_tls,
     spawn_upload_staller, switching_protocols, switching_protocols_bare, trusting,
-    two_content_lengths, until,
+    two_content_lengths, until, within,
 };
 
 // ---- Point 1: one hop per call ----
@@ -166,7 +166,7 @@ async fn past_the_http2_interim_cap_an_ended_stream_gets_no_reset() {
     let executor = executor(HttpVersion::Http2);
     let request = get(format!("http://{}/", server.addr));
     let mut session = executor.new_session();
-    let mut first = Box::pin(executor.send(&mut session, &request, TIMEOUT));
+    let mut first = Box::pin(executor.send(&mut session, &request, within(TIMEOUT)));
     // Biased: a hop that has ended always wins, so it fails the test even
     // when the server's signal is ready too.
     tokio::select! {
@@ -219,7 +219,11 @@ async fn an_unasked_switch_of_protocols_fails_in_headers() {
             let executor = executor(version);
             let mut session = executor.new_session();
             let switched = executor
-                .send(&mut session, &get(format!("http://{addr}/switch")), TIMEOUT)
+                .send(
+                    &mut session,
+                    &get(format!("http://{addr}/switch")),
+                    within(TIMEOUT),
+                )
                 .await;
             assert_eq!(
                 failed(&switched),
@@ -233,7 +237,11 @@ async fn an_unasked_switch_of_protocols_fails_in_headers() {
             assert!(switched.connection.is_some(), "{version:?} {name}");
 
             let next = executor
-                .send(&mut session, &get(format!("http://{addr}/")), TIMEOUT)
+                .send(
+                    &mut session,
+                    &get(format!("http://{addr}/")),
+                    within(TIMEOUT),
+                )
                 .await;
             let got = response(&next);
             assert_eq!(got.status, 200, "{version:?} {name}");
@@ -241,7 +249,11 @@ async fn an_unasked_switch_of_protocols_fails_in_headers() {
             assert_ne!(next.connection, switched.connection, "{version:?} {name}");
 
             let seen = executor
-                .send(&mut session, &get(format!("http://{cookies}/")), TIMEOUT)
+                .send(
+                    &mut session,
+                    &get(format!("http://{cookies}/")),
+                    within(TIMEOUT),
+                )
                 .await;
             assert_eq!(
                 Echo::of(&seen).values("cookie"),
@@ -295,6 +307,37 @@ async fn an_http2_101_is_never_the_hops_response() {
 // ---- Point 2: finite time ----
 //
 // See also the stage timeouts in `failures.rs`.
+
+/// `send` takes its deadline as it is given, on tokio's clock, and adds no
+/// time of its own. The clock is frozen, and moves on between the caller's
+/// reading of the deadline and its call to `send`, as a caller paused there
+/// would see. A `send` called past its deadline fails as `timeout` in
+/// `prepare`, and the server sees nothing. One called before its deadline
+/// ends at it, however late it was called.
+#[tokio::test(start_paused = true)]
+async fn a_send_keeps_to_the_deadline_it_is_given() {
+    let _frozen = Frozen::new();
+    let server = CountingServer::spawn().await;
+    let executor = executor(HttpVersion::Http1);
+    let mut session = executor.new_session();
+    let deadline = RealClock.now() + Duration::from_secs(1);
+    tokio::time::advance(Duration::from_secs(2)).await;
+    let late = get(format!("http://{}/late", server.addr));
+    let hop = executor.send(&mut session, &late, Some(deadline)).await;
+    assert_eq!(failure(&hop), (FailureKind::Timeout, FailureStage::Prepare));
+    assert_eq!(hop.connection, None);
+    assert_eq!(hop.sizes.sent, 0);
+    assert_eq!(server.hits("/late"), 0);
+
+    let mut silent = spawn_silent_after_head().await;
+    let request = get(format!("http://{}/", silent.addr));
+    let deadline = RealClock.now() + Duration::from_millis(300);
+    tokio::time::advance(Duration::from_millis(100)).await;
+    let mut hop = pin!(executor.send(&mut session, &request, Some(deadline)));
+    until(&mut hop, silent.head_read()).await;
+    let hop = expire(hop, Duration::from_millis(200)).await;
+    assert_eq!(failure(&hop), (FailureKind::Timeout, FailureStage::Headers));
+}
 
 /// The server's two waits are on a frozen clock, and the test moves it past
 /// each once the server has started it. The server starts its second wait
@@ -829,7 +872,7 @@ async fn drop_hop_when_reached(
     dropper: &mut Dropper,
 ) {
     let request = get(url.to_owned());
-    let hop = executor.send(session, &request, TIMEOUT);
+    let hop = executor.send(session, &request, within(TIMEOUT));
     // Biased: a hop that has finished always wins, so it fails the test
     // even when the dropper's signal is ready too.
     tokio::select! {
@@ -869,7 +912,9 @@ async fn dropping_an_http1_hop_closes_its_connection() {
             tokio::time::timeout(TIMEOUT, dropper.closed())
                 .await
                 .unwrap_or_else(|_| panic!("the connection stayed open: {label}"));
-            let next = executor.send(&mut session, &get(url), TIMEOUT).await;
+            let next = executor
+                .send(&mut session, &get(url), within(TIMEOUT))
+                .await;
             assert_eq!(response(&next).status, 200, "{label}");
             assert!(next.timing.setup.is_some(), "{label}");
             assert_eq!(dropper.accepted(), 2, "{label}");
@@ -897,7 +942,9 @@ async fn dropping_an_http2_hop_resets_only_its_stream() {
 
         // The server answers one handshake, so a second connection can't
         // serve this hop: it ran on the same connection.
-        let next = executor.send(&mut session, &get(url), TIMEOUT).await;
+        let next = executor
+            .send(&mut session, &get(url), within(TIMEOUT))
+            .await;
         assert_eq!(response(&next).status, 200, "{at:?}");
         // The dropped hop took the setup of the connection it opened when it
         // got the connection, so the next hop that uses it has none.
@@ -919,9 +966,9 @@ async fn dropping_a_waiting_http2_hop_leaves_the_shared_connect_alone() {
     let mut first = executor.new_session();
     let mut second = executor.new_session();
 
-    let mut connecting = Box::pin(executor.send(&mut first, &request, TIMEOUT));
+    let mut connecting = Box::pin(executor.send(&mut first, &request, within(TIMEOUT)));
     assert!(matches!(poll_once(&mut connecting).await, Poll::Pending));
-    let mut waiting = Box::pin(executor.send(&mut second, &request, TIMEOUT));
+    let mut waiting = Box::pin(executor.send(&mut second, &request, within(TIMEOUT)));
     assert!(matches!(poll_once(&mut waiting).await, Poll::Pending));
     drop(waiting);
 
@@ -953,15 +1000,15 @@ async fn a_dropped_hop_takes_the_setup_of_the_connection_it_was_moved_to() {
         executor.new_session(),
         executor.new_session(),
     );
-    let mut holding = Box::pin(executor.send(&mut one, &request, TIMEOUT));
+    let mut holding = Box::pin(executor.send(&mut one, &request, within(TIMEOUT)));
     tokio::select! {
         biased;
         _ = &mut holding => panic!("the first hop finished before the server held it"),
         () = mover.held() => {}
     }
-    let mut pending = Box::pin(executor.send(&mut two, &request, TIMEOUT));
+    let mut pending = Box::pin(executor.send(&mut two, &request, within(TIMEOUT)));
     assert!(matches!(poll_once(&mut pending).await, Poll::Pending));
-    let mut moved = Box::pin(executor.send(&mut three, &request, TIMEOUT));
+    let mut moved = Box::pin(executor.send(&mut three, &request, within(TIMEOUT)));
     assert!(matches!(poll_once(&mut moved).await, Poll::Pending));
     mover.cut();
     tokio::select! {
@@ -996,16 +1043,16 @@ async fn a_moved_hop_that_times_out_while_connecting_again_is_in_connect() {
         executor.new_session(),
         executor.new_session(),
     );
-    let mut holding = Box::pin(executor.send(&mut one, &request, TIMEOUT));
+    let mut holding = Box::pin(executor.send(&mut one, &request, within(TIMEOUT)));
     tokio::select! {
         biased;
         _ = &mut holding => panic!("the first hop finished before the server held it"),
         () = mover.held() => {}
     }
-    let mut pending = Box::pin(executor.send(&mut two, &request, TIMEOUT));
+    let mut pending = Box::pin(executor.send(&mut two, &request, within(TIMEOUT)));
     assert!(matches!(poll_once(&mut pending).await, Poll::Pending));
     let timeout = Duration::from_secs(1);
-    let mut moved = Box::pin(executor.send(&mut three, &request, timeout));
+    let mut moved = Box::pin(executor.send(&mut three, &request, within(timeout)));
     assert!(matches!(poll_once(&mut moved).await, Poll::Pending));
     mover.cut();
 
@@ -1037,7 +1084,7 @@ async fn hops_waiting_for_a_free_stream_are_in_connect() {
         executor.new_session(),
         executor.new_session(),
     );
-    let mut holding = Box::pin(executor.send(&mut one, &request, TIMEOUT));
+    let mut holding = Box::pin(executor.send(&mut one, &request, within(TIMEOUT)));
     tokio::select! {
         biased;
         _ = &mut holding => panic!("the first hop finished before the server held it"),
@@ -1047,9 +1094,9 @@ async fn hops_waiting_for_a_free_stream_are_in_connect() {
     // Both wait at the connection's gate, so neither request was handed to
     // h2.
     let timeout = Duration::from_millis(500);
-    let mut given = Box::pin(executor.send(&mut two, &request, timeout));
+    let mut given = Box::pin(executor.send(&mut two, &request, within(timeout)));
     assert!(matches!(poll_once(&mut given).await, Poll::Pending));
-    let mut queued = Box::pin(executor.send(&mut three, &request, timeout));
+    let mut queued = Box::pin(executor.send(&mut three, &request, within(timeout)));
     assert!(matches!(poll_once(&mut queued).await, Poll::Pending));
     let both = pin!(async { tokio::join!(given, queued) });
     let (given, queued) = expire(both, timeout).await;
@@ -1079,16 +1126,16 @@ async fn a_hop_handed_back_by_a_goaway_times_out_in_connect() {
         executor.new_session(),
         executor.new_session(),
     );
-    let mut holding = Box::pin(executor.send(&mut one, &request, TIMEOUT));
+    let mut holding = Box::pin(executor.send(&mut one, &request, within(TIMEOUT)));
     tokio::select! {
         biased;
         _ = &mut holding => panic!("the first hop finished before the server held it"),
         () = mover.held() => {}
     }
-    let mut pending = Box::pin(executor.send(&mut two, &request, TIMEOUT));
+    let mut pending = Box::pin(executor.send(&mut two, &request, within(TIMEOUT)));
     assert!(matches!(poll_once(&mut pending).await, Poll::Pending));
     let timeout = Duration::from_secs(1);
-    let mut moved = Box::pin(executor.send(&mut three, &request, timeout));
+    let mut moved = Box::pin(executor.send(&mut three, &request, within(timeout)));
     assert!(matches!(poll_once(&mut moved).await, Poll::Pending));
     mover.goaway();
 
@@ -1124,16 +1171,16 @@ async fn a_late_replacement_failure_is_a_timeout_in_connect() {
         executor.new_session(),
         executor.new_session(),
     );
-    let mut holding = Box::pin(executor.send(&mut one, &request, TIMEOUT));
+    let mut holding = Box::pin(executor.send(&mut one, &request, within(TIMEOUT)));
     tokio::select! {
         biased;
         _ = &mut holding => panic!("the first hop finished before the server held it"),
         () = mover.held() => {}
     }
-    let mut pending = Box::pin(executor.send(&mut two, &request, TIMEOUT));
+    let mut pending = Box::pin(executor.send(&mut two, &request, within(TIMEOUT)));
     assert!(matches!(poll_once(&mut pending).await, Poll::Pending));
     let timeout = Duration::from_secs(1);
-    let mut moved = Box::pin(executor.send(&mut three, &request, timeout));
+    let mut moved = Box::pin(executor.send(&mut three, &request, within(timeout)));
     assert!(matches!(poll_once(&mut moved).await, Poll::Pending));
     mover.cut();
     tokio::select! {
@@ -1229,7 +1276,7 @@ async fn both_at_once(
     let start = |executor: Arc<Executor>, request| {
         tokio::spawn(async move {
             let mut session = executor.new_session();
-            executor.send(&mut session, &request, TIMEOUT).await
+            executor.send(&mut session, &request, within(TIMEOUT)).await
         })
     };
     let one = start(executor.clone(), request.clone());
