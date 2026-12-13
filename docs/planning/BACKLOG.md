@@ -531,7 +531,7 @@
     - **Reports.** Each request step's report goes to the caller's sink as the step ends: its number, its attempts and its failure category. The iteration returns only `Completed` or `Failed { step, failure }`. Pass or fail lives in the report, not in `StepRecord`.
     - **Categories.** Eight stable labels: `unset_variable`, `no_response`, `status`, `body_contains`, `json`, `truncated`, `extract` and `deadline`. A request step's checks run in the order no response, status, `body_contains`, each `json` check, each extraction.
     - **Hard limits.** A `repeat`'s `deadline`, and P3.5's `hook_timeout`, cap every attempt, retry delay and `wait` inside them. Limits nest, and the earliest applies. Once one runs out nothing more starts, the step in progress fails as `deadline`, and the iteration ends naming the outermost `repeat` whose deadline passed. `run_step` gains the outer deadline this needs.
-  - [ ] `run_step` keeps to an outer deadline (plan Task 1).
+  - [x] `run_step` keeps to an outer deadline (plan Task 1).
   - [ ] Step-failure categories and an iteration's inputs (plan Task 2).
   - [ ] Building a runner: step numbers and refusals (plan Task 3).
   - [ ] Running an iteration: requests, the status check, `wait`, `repeat`, fail-fast and reports (plan Task 4).
