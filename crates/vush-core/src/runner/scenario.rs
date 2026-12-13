@@ -86,15 +86,17 @@ impl ScenarioRunner {
     /// - **Endings.** The iteration is `Completed` when its `steps` ran to
     ///   the end, even if optional steps failed. A failed required step ends
     ///   it at once, wherever it is, as `Failed` naming that step and its
-    ///   category.
+    ///   category (unless it fails as `deadline`; see Limits).
     /// - **Limits.** A `repeat`'s `deadline` is a hard limit on everything
     ///   inside it, timed on `timer`'s clock from when the `repeat` starts:
     ///   attempts, retry delays and `wait`s get at most the time left. A
-    ///   request step it cuts short fails as `deadline`, required or not.
-    ///   When it cuts a step short, or a step is due with no time left, the
-    ///   iteration ends as `Failed` with `deadline`, naming the outermost
-    ///   `repeat` whose deadline passed. The iteration's `steps` have no
-    ///   limit of their own.
+    ///   request step it cuts short that would fail fails as `deadline`,
+    ///   required or not, and ends the iteration as `Failed`, naming the
+    ///   outermost `repeat` whose deadline passed. A step that passed stays
+    ///   passed. A `wait` it shortens, or a step due with no time left, ends
+    ///   the iteration the same way. A loop whose last step ends at its limit
+    ///   finishes normally. The iteration's `steps` have no limit of their
+    ///   own.
     /// - **Cancelling.** Dropping the future cancels the iteration: the step
     ///   in progress is dropped without a report, the executor and the
     ///   session stay usable, and the reports already made stay with the
