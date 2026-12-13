@@ -63,15 +63,11 @@ impl std::error::Error for RunnerError {}
 /// The numbered steps of one scenario. Steps are numbered from 0 in
 /// pre-order, and entry `i` of `sizes` is how many steps sit inside step
 /// `i`, at any depth.
-///
-/// It has no `Debug`, because `base` is a URL.
 pub(super) struct StepTable {
     sizes: Vec<usize>,
     /// How many step lists can be open at once: 1, plus the deepest
     /// `repeat` nesting.
     depth: usize,
-    /// The `base_url`'s text, when it holds no reference.
-    base: Option<String>,
 }
 
 impl StepTable {
@@ -89,13 +85,6 @@ impl StepTable {
     /// `repeat` nesting.
     pub(super) fn depth(&self) -> usize {
         self.depth
-    }
-
-    /// The `base_url`'s text, when it holds no reference. Building refuses
-    /// a `base_url` with one when a request uses `path`, and the plan
-    /// requires a `base_url` for a `path`, so every `path` has this.
-    pub(super) fn base(&self) -> Option<&str> {
-        self.base.as_deref()
     }
 
     /// Finds step `id` in `steps`, the scenario's own list, by descending
@@ -160,7 +149,6 @@ pub(super) fn build(
     let mut table = StepTable {
         sizes: Vec::new(),
         depth: 1,
-        base: base_url.filter(|url| !has_reference(url)).map(text),
     };
     let mut path = steps_path(index);
     number(&scenario.steps, &mut path, &mut table, 1)?;
