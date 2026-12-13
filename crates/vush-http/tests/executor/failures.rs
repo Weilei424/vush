@@ -5,9 +5,11 @@ use std::net::SocketAddr;
 use std::path::Path;
 use std::pin::pin;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use vush_core::plan::{HttpSettings, HttpVersion, JsonNumber, MAX_REQUEST_HEADERS, ResourceLimits};
+use vush_core::plan::{
+    HttpSettings, HttpVersion, JsonNumber, MAX_DURATION, MAX_REQUEST_HEADERS, ResourceLimits,
+};
 use vush_core::protocol::http::{HttpBody, HttpExecutor, HttpRequest};
 use vush_core::protocol::{Failure, FailureKind, FailureStage, JsonValue};
 use vush_http::{Executor, Session};
@@ -183,6 +185,38 @@ async fn a_dropped_hops_shared_connect_still_serves_its_waiter() {
     crate::common::response(&hop);
     assert!(hop.connection.is_some());
     assert!(hop.timing.setup.is_some());
+}
+
+/// The latest instant std's clock can hold, found by halving a step until
+/// adding it fails at every size.
+fn latest_instant() -> Instant {
+    let mut latest = Instant::now();
+    let mut step = Duration::MAX;
+    while !step.is_zero() {
+        match latest.checked_add(step) {
+            Some(next) => latest = next,
+            None => step /= 2,
+        }
+    }
+    latest
+}
+
+/// A deadline at the latest instant the clock can hold doesn't panic: the
+/// hop's timer is armed no later than `MAX_DURATION` after the hop starts,
+/// so it acts as that cap. The clock is frozen, and moves on 30 days once
+/// the server has read the request, and the hop times out in `headers`.
+#[tokio::test(start_paused = true)]
+async fn a_deadline_at_the_clocks_end_times_out_at_the_cap() {
+    let _frozen = Frozen::new();
+    let mut server = spawn_silent_after_head().await;
+    let executor = executor(HttpVersion::Auto);
+    let request = get(format!("http://{}/", server.addr));
+    let mut session = executor.new_session();
+    let mut hop = pin!(executor.send(&mut session, &request, latest_instant()));
+    until(&mut hop, server.head_read()).await;
+    let hop = expire(hop, MAX_DURATION).await;
+    assert_eq!(failure(&hop), (FailureKind::Timeout, FailureStage::Headers));
+    assert_eq!(hop.timing.total, MAX_DURATION);
 }
 
 /// The clock is frozen, and moves to the hop's deadline once the server has
