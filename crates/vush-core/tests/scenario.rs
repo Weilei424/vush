@@ -533,7 +533,7 @@ struct Fake {
     clock: Clock,
     requests: Mutex<Vec<HttpRequest>>,
     /// The time left before each `send`'s deadline as it was called, on the
-    /// fake's clock, or `Duration::MAX` with no deadline.
+    /// fake's clock.
     timeouts: Mutex<Vec<Duration>>,
     follow_calls: AtomicUsize,
     /// When set, each `send` first lets this pass, as a thread paused before
@@ -623,20 +623,13 @@ impl HttpExecutor for Fake {
 
     fn new_session(&self) {}
 
-    async fn send(
-        &self,
-        _session: &mut (),
-        request: &HttpRequest,
-        deadline: Option<Instant>,
-    ) -> HttpHop {
+    async fn send(&self, _session: &mut (), request: &HttpRequest, deadline: Instant) -> HttpHop {
         self.requests.lock().unwrap().push(request.clone());
-        let left = deadline.map_or(Duration::MAX, |deadline| {
-            deadline.saturating_duration_since(self.clock.now())
-        });
+        let left = deadline.saturating_duration_since(self.clock.now());
         self.timeouts.lock().unwrap().push(left);
         if let Some(pause) = self.entry {
             self.clock.advance(pause);
-            if deadline.is_some_and(|deadline| self.clock.now() >= deadline) {
+            if self.clock.now() >= deadline {
                 return failed_hop(FailureKind::Timeout, FailureStage::Prepare, Duration::ZERO);
             }
         }
