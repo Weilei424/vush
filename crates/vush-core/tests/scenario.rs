@@ -22,17 +22,30 @@ fn step_failure_labels_are_stable() {
     }
 }
 
+use std::collections::VecDeque;
 use std::num::{NonZeroU32, NonZeroU64};
-use std::sync::Arc;
-use std::time::Duration;
+use std::pin::pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll, Waker};
+use std::time::{Duration, Instant};
 
 use vush_core::plan::{
     Body, ClosedStop, ClosedVusLoad, Comparison, Condition, Expect, ExtractSource, Extraction,
-    HttpSettings, IfStep, JsonAssertion, JsonTemplate, LoadModel, PlanDraft, RepeatStep,
-    RequestStep, RequestTarget, ResourceLimits, Scenario, StatePolicy, Step, Template, VarRef,
-    WorkloadPlan,
+    HttpSettings, IfStep, JsonAssertion, JsonNumber, JsonTemplate, LoadModel, PlanDraft,
+    RepeatStep, RequestStep, RequestTarget, ResourceLimits, Scenario, StatePolicy, StatusMatch,
+    Step, Template, VarRef, WorkloadPlan,
 };
-use vush_core::runner::{RunnerError, ScenarioRunner, Unsupported};
+use vush_core::protocol::http::{
+    HttpBody, HttpExecutor, HttpHop, HttpRequest, HttpResponse, RequestUrl, WireVersion,
+};
+use vush_core::protocol::{
+    BodySizes, Failure, FailureKind, FailureStage, HopTiming, JsonValue, Outcome,
+};
+use vush_core::runner::{
+    Iteration, IterationEnd, RunnerError, ScenarioRunner, Scopes, StepReport, Timer, Unsupported,
+    UserState, Variables, Vu,
+};
 
 fn tpl(text: &str) -> Template {
     text.parse().unwrap()
@@ -399,4 +412,655 @@ fn the_runner_is_send_and_sync_and_its_debug_hides_the_plan() {
     });
     let text = format!("{:?}", runner(vec![step]));
     assert!(!text.contains("CANARY"), "{text}");
+}
+
+/// Polls a future until it is ready. The fakes never wait, so only the
+/// walk's yields return `Pending`. It panics after 100,000 of them in a row,
+/// as a hang guard.
+fn block_on<F: Future>(future: F) -> F::Output {
+    let mut future = pin!(future);
+    let mut context = Context::from_waker(Waker::noop());
+    for _ in 0..100_000 {
+        if let Poll::Ready(output) = future.as_mut().poll(&mut context) {
+            return output;
+        }
+    }
+    panic!("100,000 polls in a row were pending");
+}
+
+/// A simulated clock: a fixed start, plus the time the fakes let pass.
+#[derive(Clone)]
+struct Clock {
+    start: Instant,
+    passed: Arc<Mutex<Duration>>,
+}
+
+impl Clock {
+    fn new() -> Self {
+        Self {
+            start: Instant::now(),
+            passed: Arc::default(),
+        }
+    }
+
+    fn now(&self) -> Instant {
+        self.start + *self.passed.lock().unwrap()
+    }
+
+    fn advance(&self, by: Duration) {
+        *self.passed.lock().unwrap() += by;
+    }
+}
+
+/// How the fake answers one `send`.
+enum Reply {
+    /// Moves the clock by the hop's `timing.total`, and returns the hop.
+    Hop(HttpHop),
+    /// Never ends.
+    Stall,
+}
+
+/// A hop that took `took` and ended with a `status` response.
+fn ok(status: u16, took: Duration) -> Reply {
+    Reply::Hop(HttpHop {
+        timing: HopTiming {
+            to_headers: None,
+            total: took,
+            setup: None,
+        },
+        connection: None,
+        sizes: BodySizes::default(),
+        outcome: Ok(HttpResponse {
+            status,
+            version: WireVersion::Http11,
+            headers: Vec::new(),
+            body: Vec::new(),
+            truncated: false,
+        }),
+    })
+}
+
+/// A hop that took `took` and failed as `kind` in `stage`.
+fn fail(kind: FailureKind, stage: FailureStage, took: Duration) -> Reply {
+    Reply::Hop(HttpHop {
+        timing: HopTiming {
+            to_headers: None,
+            total: took,
+            setup: None,
+        },
+        connection: None,
+        sizes: BodySizes::default(),
+        outcome: Err(Failure {
+            kind,
+            stage,
+            message: "scripted",
+        }),
+    })
+}
+
+/// An executor that answers each `send` with its next reply, and each
+/// `follow` with no redirect. Its clock moves only by its hops' times and by
+/// the sleeps of a timer from [`Fake::timer`].
+struct Fake {
+    replies: Mutex<VecDeque<Reply>>,
+    clock: Clock,
+    requests: Mutex<Vec<HttpRequest>>,
+    timeouts: Mutex<Vec<Duration>>,
+    follow_calls: AtomicUsize,
+}
+
+impl Fake {
+    fn new(replies: Vec<Reply>) -> Self {
+        Self {
+            replies: Mutex::new(replies.into()),
+            clock: Clock::new(),
+            requests: Mutex::new(Vec::new()),
+            timeouts: Mutex::new(Vec::new()),
+            follow_calls: AtomicUsize::new(0),
+        }
+    }
+
+    /// A timer on this fake's clock.
+    fn timer(&self) -> FakeTimer {
+        FakeTimer {
+            clock: self.clock.clone(),
+            sleeps: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn requests(&self) -> Vec<HttpRequest> {
+        self.requests.lock().unwrap().clone()
+    }
+
+    fn timeouts(&self) -> Vec<Duration> {
+        self.timeouts.lock().unwrap().clone()
+    }
+
+    fn follow_calls(&self) -> usize {
+        self.follow_calls.load(Ordering::SeqCst)
+    }
+
+    /// Each request's path: an `Absolute` URL without `http://127.0.0.1`, or
+    /// a `Joined` path.
+    fn paths(&self) -> Vec<String> {
+        self.requests()
+            .into_iter()
+            .map(|request| match request.url {
+                RequestUrl::Absolute(url) => url
+                    .strip_prefix("http://127.0.0.1")
+                    .expect("the tests send to 127.0.0.1")
+                    .to_owned(),
+                RequestUrl::Joined { path, .. } => path,
+            })
+            .collect()
+    }
+}
+
+impl HttpExecutor for Fake {
+    type Session = ();
+
+    fn new_session(&self) {}
+
+    async fn send(&self, _session: &mut (), request: &HttpRequest, timeout: Duration) -> HttpHop {
+        self.requests.lock().unwrap().push(request.clone());
+        self.timeouts.lock().unwrap().push(timeout);
+        let reply = self
+            .replies
+            .lock()
+            .unwrap()
+            .pop_front()
+            .expect("a reply is scripted for every send");
+        match reply {
+            Reply::Hop(hop) => {
+                self.clock.advance(hop.timing.total);
+                hop
+            }
+            Reply::Stall => std::future::pending().await,
+        }
+    }
+
+    fn follow(
+        &self,
+        _request: &HttpRequest,
+        _response: &HttpResponse,
+    ) -> Result<Option<HttpRequest>, Failure> {
+        self.follow_calls.fetch_add(1, Ordering::SeqCst);
+        Ok(None)
+    }
+}
+
+/// A timer on a fake's clock: each sleep records its duration and moves the
+/// clock by it.
+struct FakeTimer {
+    clock: Clock,
+    sleeps: Mutex<Vec<Duration>>,
+}
+
+impl FakeTimer {
+    fn sleeps(&self) -> Vec<Duration> {
+        self.sleeps.lock().unwrap().clone()
+    }
+}
+
+impl Timer for FakeTimer {
+    async fn sleep(&self, duration: Duration) {
+        self.sleeps.lock().unwrap().push(duration);
+        self.clock.advance(duration);
+    }
+
+    fn now(&self) -> Instant {
+        self.clock.now()
+    }
+}
+
+/// Runs one iteration of `runner` on `fake` and `timer`: user 1's first,
+/// with a new user and empty scopes. A closure keeps each report.
+fn run(runner: &ScenarioRunner, fake: &Fake, timer: &FakeTimer) -> (IterationEnd, Vec<StepReport>) {
+    let mut user = UserState::new(());
+    let empty = Variables::new();
+    let iteration = Iteration {
+        vu: Vu {
+            id: NonZeroU32::MIN,
+            iteration: 0,
+        },
+        user: &mut user,
+        scopes: Scopes {
+            env: &empty,
+            global: &empty,
+            scenario: &empty,
+        },
+    };
+    let mut reports = Vec::new();
+    let end = block_on(
+        runner.run_iteration(fake, timer, iteration, &mut |report: StepReport| {
+            reports.push(report)
+        }),
+    );
+    (end, reports)
+}
+
+/// The step an iteration failed at and why, or `None` when it completed.
+fn ending(end: IterationEnd) -> Option<(usize, StepFailure)> {
+    match end {
+        IterationEnd::Completed => None,
+        IterationEnd::Failed { step, failure } => Some((step.index(), failure)),
+    }
+}
+
+fn ids(reports: &[StepReport]) -> Vec<usize> {
+    reports.iter().map(|report| report.step.index()).collect()
+}
+
+fn failures(reports: &[StepReport]) -> Vec<Option<StepFailure>> {
+    reports.iter().map(|report| report.failure).collect()
+}
+
+#[test]
+fn steps_run_in_order_and_each_request_is_reported() {
+    let second = Duration::from_secs(1);
+    let fake = Fake::new(vec![ok(200, second), ok(200, second), ok(200, second)]);
+    let steps = vec![get("/a"), get("/b"), get("/c")];
+    let (end, reports) = run(&runner(steps), &fake, &fake.timer());
+    assert_eq!(fake.paths(), ["/a", "/b", "/c"]);
+    assert_eq!(ids(&reports), [0, 1, 2]);
+    assert_eq!(failures(&reports), [None, None, None]);
+    for report in &reports {
+        let record = report.record.as_ref().expect("the step made an attempt");
+        assert_eq!(record.attempts().len(), 1);
+    }
+    assert_eq!(end, IterationEnd::Completed);
+}
+
+#[test]
+fn a_request_is_built_from_its_step() {
+    let post = |step: Step| with(step, |r| r.method = "POST".parse().unwrap());
+    let json = JsonTemplate::Object(vec![(
+        "a".to_owned(),
+        JsonTemplate::Array(vec![
+            JsonTemplate::Number(JsonNumber::Int(1)),
+            JsonTemplate::String(tpl("s")),
+            JsonTemplate::Null,
+            JsonTemplate::Bool(true),
+        ]),
+    )]);
+    let step = with(post(get("/p")), |r| {
+        r.query = vec![("q".to_owned(), tpl("1"))];
+        r.headers = vec![("X-A".to_owned(), tpl("b"))];
+        r.body = Some(Body::Json(json));
+        r.timeout = Duration::from_secs(7);
+    });
+    let fake = Fake::new(vec![ok(200, Duration::ZERO)]);
+    let (end, _) = run(&runner(vec![step]), &fake, &fake.timer());
+    assert_eq!(end, IterationEnd::Completed);
+    let want = HttpRequest {
+        method: "POST".parse().unwrap(),
+        url: RequestUrl::Absolute("http://127.0.0.1/p".to_owned()),
+        query: vec![("q".to_owned(), "1".to_owned())],
+        headers: vec![("X-A".to_owned(), "b".to_owned())],
+        body: Some(HttpBody::Json(JsonValue::Object(vec![(
+            "a".to_owned(),
+            JsonValue::Array(vec![
+                JsonValue::Number(JsonNumber::Int(1)),
+                JsonValue::String("s".to_owned()),
+                JsonValue::Null,
+                JsonValue::Bool(true),
+            ]),
+        )]))),
+    };
+    assert_eq!(fake.requests(), [want]);
+    assert_eq!(fake.timeouts(), [Duration::from_secs(7)]);
+
+    let step = with(post(get_path("/p")), |r| {
+        r.body = Some(Body::Form(vec![("u".to_owned(), tpl("v"))]));
+    });
+    let joined = plan(Some("http://127.0.0.1"), vec![scenario(vec![step])]);
+    let fake = Fake::new(vec![ok(200, Duration::ZERO)]);
+    let (end, _) = run(
+        &ScenarioRunner::new(joined, 0).unwrap(),
+        &fake,
+        &fake.timer(),
+    );
+    assert_eq!(end, IterationEnd::Completed);
+    let requests = fake.requests();
+    assert_eq!(
+        requests[0].url,
+        RequestUrl::Joined {
+            base: "http://127.0.0.1".to_owned(),
+            path: "/p".to_owned(),
+        }
+    );
+    assert_eq!(
+        requests[0].body,
+        Some(HttpBody::Form(vec![("u".to_owned(), "v".to_owned())]))
+    );
+
+    let step = with(post(get("/p")), |r| r.body = Some(Body::Text(tpl("hi"))));
+    let fake = Fake::new(vec![ok(200, Duration::ZERO)]);
+    let (end, _) = run(&runner(vec![step]), &fake, &fake.timer());
+    assert_eq!(end, IterationEnd::Completed);
+    assert_eq!(
+        fake.requests()[0].body,
+        Some(HttpBody::Text("hi".to_owned()))
+    );
+}
+
+#[test]
+fn step_numbers_are_pre_order_and_rounds_reuse_them() {
+    let minute = Duration::from_secs(60);
+    let numbered = runner(vec![
+        get("/a"),
+        repeat(
+            2,
+            minute,
+            vec![
+                get("/b"),
+                repeat(1, minute, vec![wait(Duration::ZERO), get("/c")]),
+                get("/d"),
+            ],
+        ),
+        get("/e"),
+    ]);
+    let fake = Fake::new((0..8).map(|_| ok(200, Duration::ZERO)).collect());
+    let (end, reports) = run(&numbered, &fake, &fake.timer());
+    assert_eq!(end, IterationEnd::Completed);
+    assert_eq!(ids(&reports), [0, 2, 5, 6, 2, 5, 6, 7]);
+    let c = reports[2].step;
+    assert_eq!(
+        numbered.path(c).map(|path| path.to_string()).as_deref(),
+        Some("scenarios[0].steps[1].repeat.steps[1].repeat.steps[1]")
+    );
+    assert_eq!(numbered.step(c), Some(&get("/c")));
+    assert_eq!(
+        numbered
+            .path(reports[0].step)
+            .map(|path| path.to_string())
+            .as_deref(),
+        Some("scenarios[0].steps[0]")
+    );
+    let last = reports[7].step;
+    let one = runner(vec![get("/a")]);
+    assert_eq!(one.step(last), None);
+    assert_eq!(one.path(last), None);
+    assert_eq!(
+        format!("{numbered:?}"),
+        "ScenarioRunner { scenario: 0, steps: 8 }"
+    );
+}
+
+#[test]
+fn without_expect_status_2xx_and_3xx_pass() {
+    let statuses = [200, 204, 304, 399];
+    let fake = Fake::new(statuses.map(|status| ok(status, Duration::ZERO)).into());
+    let steps = statuses.map(|_| get("/a")).into();
+    let (end, reports) = run(&runner(steps), &fake, &fake.timer());
+    assert_eq!(failures(&reports), [None; 4]);
+    assert_eq!(end, IterationEnd::Completed);
+}
+
+#[test]
+fn without_expect_status_other_statuses_fail() {
+    for status in [199, 400, 404, 500, 599, 600, 999] {
+        let fake = Fake::new(vec![ok(status, Duration::ZERO)]);
+        let (end, reports) = run(&runner(vec![get("/a")]), &fake, &fake.timer());
+        assert_eq!(failures(&reports), [Some(StepFailure::Status)], "{status}");
+        assert_eq!(ending(end), Some((0, StepFailure::Status)), "{status}");
+    }
+}
+
+#[test]
+fn a_status_list_allows_only_its_codes() {
+    let only_200 = with(get("/a"), |r| {
+        r.expect.status = StatusMatch::OneOf(vec![200])
+    });
+    for (redirects, follows) in [(0, 0), (5, 1)] {
+        let mut found = scenario(vec![only_200.clone()]);
+        found.http.redirects = redirects;
+        let limited = ScenarioRunner::new(plan(None, vec![found]), 0).unwrap();
+        let fake = Fake::new(vec![ok(302, Duration::ZERO)]);
+        let (end, reports) = run(&limited, &fake, &fake.timer());
+        assert_eq!(
+            failures(&reports),
+            [Some(StepFailure::Status)],
+            "{redirects}"
+        );
+        assert_eq!(ending(end), Some((0, StepFailure::Status)), "{redirects}");
+        assert_eq!(fake.follow_calls(), follows, "{redirects}");
+    }
+    let step = with(get("/a"), |r| {
+        r.expect.status = StatusMatch::OneOf(vec![200, 404]);
+    });
+    let fake = Fake::new(vec![ok(404, Duration::ZERO)]);
+    let (end, reports) = run(&runner(vec![step]), &fake, &fake.timer());
+    assert_eq!(failures(&reports), [None]);
+    assert_eq!(end, IterationEnd::Completed);
+}
+
+#[test]
+fn a_failed_attempt_is_no_response() {
+    let fake = Fake::new(vec![fail(
+        FailureKind::ConnectionClosed,
+        FailureStage::Body,
+        Duration::from_secs(1),
+    )]);
+    let (end, reports) = run(&runner(vec![get("/a")]), &fake, &fake.timer());
+    assert_eq!(failures(&reports), [Some(StepFailure::NoResponse)]);
+    let record = reports[0]
+        .record
+        .as_ref()
+        .expect("the step made an attempt");
+    assert_eq!(
+        record.attempts().last().map(|attempt| attempt.outcome()),
+        Some(Outcome::Failed {
+            kind: FailureKind::ConnectionClosed,
+            stage: FailureStage::Body,
+        })
+    );
+    assert_eq!(ending(end), Some((0, StepFailure::NoResponse)));
+}
+
+#[test]
+fn a_failed_required_step_ends_the_iteration() {
+    let fake = Fake::new(vec![ok(500, Duration::ZERO)]);
+    let (end, reports) = run(&runner(vec![get("/a"), get("/b")]), &fake, &fake.timer());
+    assert_eq!(fake.paths(), ["/a"]);
+    assert_eq!(reports.len(), 1);
+    assert_eq!(ending(end), Some((0, StepFailure::Status)));
+}
+
+#[test]
+fn a_required_failure_deep_in_repeats_ends_everything() {
+    let minute = Duration::from_secs(60);
+    let steps = vec![
+        repeat(3, minute, vec![repeat(3, minute, vec![get("/x")])]),
+        get("/after"),
+    ];
+    let fake = Fake::new(vec![
+        ok(200, Duration::ZERO),
+        ok(200, Duration::ZERO),
+        ok(500, Duration::ZERO),
+    ]);
+    let (end, reports) = run(&runner(steps), &fake, &fake.timer());
+    assert_eq!(fake.paths(), ["/x"; 3]);
+    assert_eq!(ids(&reports), [2, 2, 2]);
+    assert_eq!(ending(end), Some((2, StepFailure::Status)));
+}
+
+#[test]
+fn an_optional_failure_is_reported_and_the_walk_goes_on() {
+    let optional = || with(get("/a"), |r| r.required = false);
+    let fake = Fake::new(vec![ok(500, Duration::ZERO), ok(200, Duration::ZERO)]);
+    let (end, reports) = run(&runner(vec![optional(), get("/b")]), &fake, &fake.timer());
+    assert_eq!(failures(&reports), [Some(StepFailure::Status), None]);
+    assert_eq!(end, IterationEnd::Completed);
+
+    let looped = runner(vec![repeat(2, Duration::from_secs(60), vec![optional()])]);
+    let fake = Fake::new(vec![ok(500, Duration::ZERO), ok(500, Duration::ZERO)]);
+    let (end, reports) = run(&looped, &fake, &fake.timer());
+    assert_eq!(
+        failures(&reports),
+        [Some(StepFailure::Status), Some(StepFailure::Status)]
+    );
+    assert_eq!(end, IterationEnd::Completed);
+}
+
+#[test]
+fn a_wait_sleeps_through_the_timer() {
+    let fake = Fake::new(vec![]);
+    let timer = fake.timer();
+    let steps = vec![wait(Duration::from_millis(250)), wait(Duration::ZERO)];
+    let (end, reports) = run(&runner(steps), &fake, &timer);
+    assert_eq!(timer.sleeps(), [Duration::from_millis(250), Duration::ZERO]);
+    assert!(reports.is_empty());
+    assert_eq!(end, IterationEnd::Completed);
+}
+
+#[test]
+fn a_repeat_runs_its_steps_count_times() {
+    let fake = Fake::new((0..6).map(|_| ok(200, Duration::ZERO)).collect());
+    let steps = vec![repeat(
+        3,
+        Duration::from_secs(60),
+        vec![get("/a"), get("/b")],
+    )];
+    let (end, _) = run(&runner(steps), &fake, &fake.timer());
+    assert_eq!(fake.paths(), ["/a", "/b", "/a", "/b", "/a", "/b"]);
+    assert_eq!(end, IterationEnd::Completed);
+}
+
+#[test]
+fn a_long_loop_yields_every_16_steps() {
+    let looped = runner(vec![repeat(
+        100,
+        Duration::from_secs(60),
+        vec![wait(Duration::ZERO)],
+    )]);
+    let fake = Fake::new(vec![]);
+    let timer = fake.timer();
+    let mut user = UserState::new(());
+    let empty = Variables::new();
+    let iteration = Iteration {
+        vu: Vu {
+            id: NonZeroU32::MIN,
+            iteration: 0,
+        },
+        user: &mut user,
+        scopes: Scopes {
+            env: &empty,
+            global: &empty,
+            scenario: &empty,
+        },
+    };
+    let mut sink = |_: StepReport| {};
+    let mut future = pin!(looped.run_iteration(&fake, &timer, iteration, &mut sink));
+    let mut context = Context::from_waker(Waker::noop());
+    let mut notes = Vec::new();
+    let end = loop {
+        if let Poll::Ready(end) = future.as_mut().poll(&mut context) {
+            break end;
+        }
+        notes.push(timer.sleeps().len());
+        assert!(notes.len() <= 100, "the walk yields without end");
+    };
+    assert_eq!(notes, [15, 31, 47, 63, 79, 95]);
+    assert_eq!(timer.sleeps().len(), 100);
+    assert_eq!(end, IterationEnd::Completed);
+}
+
+#[test]
+fn dropping_an_iteration_keeps_its_reports_and_the_user() {
+    let two = runner(vec![get("/a"), get("/b")]);
+    let fake = Fake::new(vec![ok(200, Duration::ZERO), Reply::Stall]);
+    let timer = fake.timer();
+    let mut user = UserState::new(());
+    let empty = Variables::new();
+    let scopes = Scopes {
+        env: &empty,
+        global: &empty,
+        scenario: &empty,
+    };
+    let first = Iteration {
+        vu: Vu {
+            id: NonZeroU32::MIN,
+            iteration: 0,
+        },
+        user: &mut user,
+        scopes,
+    };
+    let mut reports = Vec::new();
+    let mut sink = |report: StepReport| reports.push(report);
+    let mut future = Box::pin(two.run_iteration(&fake, &timer, first, &mut sink));
+    let poll = future
+        .as_mut()
+        .poll(&mut Context::from_waker(Waker::noop()));
+    assert!(poll.is_pending());
+    drop(future);
+    assert_eq!(ids(&reports), [0]);
+    assert_eq!(failures(&reports), [None]);
+
+    let fresh = Fake::new(vec![ok(200, Duration::ZERO), ok(200, Duration::ZERO)]);
+    let next = Iteration {
+        vu: Vu {
+            id: NonZeroU32::MIN,
+            iteration: 1,
+        },
+        user: &mut user,
+        scopes,
+    };
+    let end = block_on(two.run_iteration(&fresh, &fresh.timer(), next, &mut |_: StepReport| {}));
+    assert_eq!(fresh.paths(), ["/a", "/b"]);
+    assert_eq!(end, IterationEnd::Completed);
+}
+
+#[test]
+fn the_iteration_future_is_send() {
+    fn assert_send<T: Send>(_: &T) {}
+    let one = runner(vec![get("/a")]);
+    let fake = Fake::new(vec![ok(200, Duration::ZERO)]);
+    let timer = fake.timer();
+    let mut user = UserState::new(());
+    let empty = Variables::new();
+    let iteration = Iteration {
+        vu: Vu {
+            id: NonZeroU32::MIN,
+            iteration: 0,
+        },
+        user: &mut user,
+        scopes: Scopes {
+            env: &empty,
+            global: &empty,
+            scenario: &empty,
+        },
+    };
+    let mut reports = Vec::new();
+    let mut sink = |report: StepReport| reports.push(report);
+    let future = one.run_iteration(&fake, &timer, iteration, &mut sink);
+    assert_send(&future);
+    assert_eq!(block_on(future), IterationEnd::Completed);
+    assert_eq!(reports.len(), 1);
+}
+
+#[test]
+fn a_plan_nested_1000_deep_runs_on_a_small_stack() {
+    let (end, reported, segments) = std::thread::Builder::new()
+        .stack_size(2 * 1024 * 1024)
+        .spawn(|| {
+            let mut steps = vec![get("/deep")];
+            for _ in 0..1000 {
+                steps = vec![repeat(1, Duration::from_secs(60), steps)];
+            }
+            let deep = runner(steps);
+            let fake = Fake::new(vec![ok(200, Duration::ZERO)]);
+            let (end, reports) = run(&deep, &fake, &fake.timer());
+            let segments = reports
+                .first()
+                .and_then(|report| deep.path(report.step))
+                .map(|path| path.segments().len());
+            (end, ids(&reports), segments)
+        })
+        .expect("the thread starts")
+        .join()
+        .expect("no stack overflow");
+    assert_eq!(end, IterationEnd::Completed);
+    assert_eq!(reported, [1000]);
+    assert_eq!(segments, Some(3004));
 }
