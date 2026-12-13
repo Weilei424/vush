@@ -1301,12 +1301,12 @@ fn a_retry_that_spends_its_time_preparing_is_kept() {
     assert!(result.cut_short);
 }
 
-/// A retry that took a response is kept, even when its time ran out before
-/// the response could be taken. Its attempt ends as `timeout` in `prepare`,
-/// but its hop's own outcome is the response, so it sent something. The
-/// deadline is at 5 s. The first attempt's `503` comes back at 1 s, and the
-/// retry has no backoff. The retry's `200` comes back at 4 s, but the
-/// `follow` after it takes 2 s, so the response is checked at 6 s.
+/// A retry whose hop got a response, but whose time ran out before the
+/// attempt could accept it, is recorded with `timeout` in `prepare`, and
+/// its hop keeps the response as its own outcome. The deadline is at 5 s.
+/// The first attempt's `503` comes back at 1 s, and the retry has no
+/// backoff. The retry's `200` comes back at 4 s, but the `follow` after it
+/// takes 2 s, so the response is checked at 6 s.
 #[test]
 fn a_retry_that_took_a_response_past_the_deadline_is_kept() {
     let fake = ScriptedExecutor::new(vec![answered(503, 1), answered(200, 3)], vec![Ok(None); 2])
