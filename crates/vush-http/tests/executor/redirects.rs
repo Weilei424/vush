@@ -116,6 +116,10 @@ impl Timer for Ahead {
         unreachable!("run_attempt never waits")
     }
 
+    async fn sleep_until(&self, _deadline: Instant) {
+        unreachable!("run_attempt never waits")
+    }
+
     fn now(&self) -> Instant {
         Instant::now() + Duration::from_secs(self.ahead_secs.load(Ordering::SeqCst))
     }
