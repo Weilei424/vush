@@ -20,7 +20,7 @@ use crate::common::{
     CountingListener, Echo, LOCALHOST, MIB, NO_DIR, RealClock, ReplyFuture, TIMEOUT, TestCa,
     cookie_then_cut_body, echo, executor, failure, get, header_values, method, pairs, raw_cookie,
     reply, response, settings, spawn_auto, spawn_gated_h1, spawn_h1, spawn_raw, spawn_tls,
-    trusting,
+    trusting, within,
 };
 
 const H2_AND_H1: &[&[u8]] = &[b"h2", b"http/1.1"];
@@ -72,7 +72,7 @@ fn seen(hop: &HttpHop) -> Vec<String> {
 }
 
 async fn go(executor: &Executor, session: &mut Session, url: String) -> HttpHop {
-    executor.send(session, &get(url), TIMEOUT).await
+    executor.send(session, &get(url), within(TIMEOUT)).await
 }
 
 fn lone(settings: &HttpSettings, limits: &ResourceLimits) -> Executor {
@@ -135,8 +135,8 @@ async fn users_on_one_http2_connection_never_see_each_other() {
     let mut request_b: HttpRequest = get(format!("http://{addr}/echo"));
     request_b.headers = pairs(&[("Authorization", "Bearer b")]);
     let (hop_a, hop_b) = tokio::join!(
-        executor.send(&mut a, &request_a, TIMEOUT),
-        executor.send(&mut b, &request_b, TIMEOUT),
+        executor.send(&mut a, &request_a, within(TIMEOUT)),
+        executor.send(&mut b, &request_b, within(TIMEOUT)),
     );
 
     assert!(hop_a.connection.is_some());
@@ -169,8 +169,8 @@ async fn users_on_one_http1_pool_never_see_each_other() {
     request_a.headers = pairs(&[("Authorization", "Bearer a")]);
     let mut request_b = get(format!("https://{addr}/echo"));
     request_b.headers = pairs(&[("Authorization", "Bearer b")]);
-    let hop_a = executor.send(&mut a, &request_a, TIMEOUT).await;
-    let hop_b = executor.send(&mut b, &request_b, TIMEOUT).await;
+    let hop_a = executor.send(&mut a, &request_a, within(TIMEOUT)).await;
+    let hop_b = executor.send(&mut b, &request_b, within(TIMEOUT)).await;
 
     assert!(hop_a.connection.is_some());
     assert_eq!(hop_a.connection, hop_b.connection);
@@ -221,7 +221,7 @@ async fn no_jar_under_cookies_false_or_zero_max_cookies() {
         go(&executor, &mut session, format!("http://{addr}/set")).await;
         let mut request = get(format!("http://{addr}/echo"));
         request.headers = pairs(&[("Cookie", "mine=1")]);
-        let hop = executor.send(&mut session, &request, TIMEOUT).await;
+        let hop = executor.send(&mut session, &request, within(TIMEOUT)).await;
         assert_eq!(seen(&hop), ["mine=1"]);
         let bare = go(&executor, &mut session, format!("http://{addr}/echo")).await;
         assert!(seen(&bare).is_empty());
@@ -306,7 +306,7 @@ async fn the_requests_own_cookie_wins_on_names() {
     go(&executor, &mut session, format!("http://{addr}/set")).await;
     let mut request = get(format!("http://{addr}/echo"));
     request.headers = pairs(&[("Cookie", "a=req")]);
-    let hop = executor.send(&mut session, &request, TIMEOUT).await;
+    let hop = executor.send(&mut session, &request, within(TIMEOUT)).await;
     assert_eq!(seen(&hop), ["a=req; b=jar"]);
 }
 
@@ -342,7 +342,11 @@ async fn a_trace_request_never_gets_the_jars_cookies() {
         go(&executor, &mut session, format!("http://{addr}/set")).await;
 
         let traced = executor
-            .send(&mut session, &trace(format!("http://{addr}/echo")), TIMEOUT)
+            .send(
+                &mut session,
+                &trace(format!("http://{addr}/echo")),
+                within(TIMEOUT),
+            )
             .await;
         assert_eq!(Echo::of(&traced).method, "TRACE", "{version:?}");
         assert!(seen(&traced).is_empty(), "{version:?}");
@@ -354,7 +358,7 @@ async fn a_trace_request_never_gets_the_jars_cookies() {
             .send(
                 &mut session,
                 &trace(format!("http://{addr}/trace-set")),
-                TIMEOUT,
+                within(TIMEOUT),
             )
             .await;
         assert_eq!(header_values(response(&stored), "set-cookie"), [b"t=1"]);
@@ -484,7 +488,7 @@ async fn a_request_past_the_header_cap_sends_nothing() {
         .map(|n| (format!("x-{n}"), "v".into()))
         .collect();
     let hop = executor
-        .send(&mut session, &request, Duration::from_secs(5))
+        .send(&mut session, &request, within(Duration::from_secs(5)))
         .await;
 
     assert_eq!(
