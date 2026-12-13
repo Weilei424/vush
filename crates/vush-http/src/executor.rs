@@ -835,8 +835,9 @@ mod tests {
     use rustls::pki_types::PrivatePkcs8KeyDer;
     use tokio::net::TcpListener;
     use tokio_rustls::TlsAcceptor;
-    use vush_core::plan::{ByteSize, PoolScope};
-    use vush_core::protocol::http::RequestUrl;
+    use vush_core::plan::{ByteSize, JsonNumber, PoolScope};
+    use vush_core::protocol::JsonValue;
+    use vush_core::protocol::http::{HttpBody, RequestUrl};
     use vush_core::runner::{Timer, run_attempt};
 
     use super::*;
@@ -1422,6 +1423,54 @@ mod tests {
             .map(HeaderValue::as_bytes)
             .collect();
         assert_eq!(values, [b"a=1".as_slice(), b"b=2".as_slice()]);
+    }
+
+    /// A request that fails its own checks says so, even when its deadline
+    /// passed while it was prepared: the deadline is checked only once
+    /// preparing is done. Here the deadline is up before `ready` starts,
+    /// which no timing through `send` can promise.
+    #[test]
+    fn a_failed_check_wins_over_a_deadline_that_passed_in_prepare() {
+        let passed = Some(crate::clock::now());
+        let failed = |request: &HttpRequest| match ready(request, None, passed, false) {
+            Ok(_) => panic!("the request should fail"),
+            Err(failure) => (failure.kind, failure.stage, failure.message),
+        };
+        // A request that passes its checks fails on the deadline.
+        let fine = get("http://h.test/".to_owned(), &[]);
+        assert_eq!(
+            failed(&fine),
+            (
+                FailureKind::Timeout,
+                FailureStage::Prepare,
+                text::HOP_TIMED_OUT
+            )
+        );
+        // The JSON body's NaN is found only as it is encoded.
+        let mut late = get("http://h.test/".to_owned(), &[]);
+        late.method = "POST".parse().unwrap();
+        late.body = Some(HttpBody::Json(JsonValue::Array(vec![
+            JsonValue::String("x".to_owned()),
+            JsonValue::Number(JsonNumber::Float(f64::NAN)),
+        ])));
+        assert_eq!(
+            failed(&late),
+            (
+                FailureKind::InvalidRequest,
+                FailureStage::Prepare,
+                text::JSON_NOT_FINITE
+            )
+        );
+        // The URL's scheme is checked first.
+        let ftp = get("ftp://h.test/".to_owned(), &[]);
+        assert_eq!(
+            failed(&ftp),
+            (
+                FailureKind::InvalidRequest,
+                FailureStage::Prepare,
+                text::URL_UNSUPPORTED_SCHEME
+            )
+        );
     }
 
     /// A lookup that fails fails the hop as `dns` at connect, before any
