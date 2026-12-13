@@ -151,18 +151,17 @@ pub(crate) struct Hop<'a> {
     pub sent: &'a Arc<AtomicU64>,
     /// The connection the request is handed to, set by the pool.
     pub handed: &'a mut Option<Handed>,
-    /// The hop's deadline, if it has one: the std `Instant` the executor
-    /// times the hop against. The pool checks it just before it hands the
-    /// request over, and a hop past it hands nothing over and fails as
-    /// `timeout` in `connect`.
-    pub deadline: Option<Instant>,
+    /// The hop's deadline: the std `Instant` the executor times the hop
+    /// against. The pool checks it just before it hands the request over,
+    /// and a hop past it hands nothing over and fails as `timeout` in
+    /// `connect`.
+    pub deadline: Instant,
 }
 
 impl Hop<'_> {
     /// Whether the hop's deadline has passed, so it must hand nothing over.
     fn expired(&self) -> bool {
-        self.deadline
-            .is_some_and(|deadline| crate::clock::now() >= deadline)
+        crate::clock::now() >= self.deadline
     }
 }
 
@@ -708,6 +707,12 @@ mod tests {
         addr
     }
 
+    /// A deadline an hour from now on the clock the pool reads: far past
+    /// any time a test moves its clock on, so the hop never reaches it.
+    pub(super) fn far_off() -> Instant {
+        crate::clock::now() + Duration::from_secs(3600)
+    }
+
     /// A `version` pool for plaintext servers.
     pub(super) fn pool(version: HttpVersion) -> Pool {
         let tls = client_config(Verification::Roots(RootCertStore::empty()), version);
@@ -756,7 +761,7 @@ mod tests {
     pub(super) async fn try_hop(
         pool: &Pool,
         url: &str,
-        deadline: Option<Instant>,
+        deadline: Instant,
     ) -> (Result<(), Failure>, Option<Handed>) {
         let marker = StageMarker::new();
         marker.set(FailureStage::Connect);
@@ -768,7 +773,7 @@ mod tests {
     async fn try_hop_marked(
         pool: &Pool,
         url: &str,
-        deadline: Option<Instant>,
+        deadline: Instant,
         marker: &StageMarker,
     ) -> (Result<(), Failure>, Option<Handed>) {
         let request = Request::get(url).body(Bytes::new()).unwrap();
@@ -779,7 +784,7 @@ mod tests {
     async fn try_request(
         pool: &Pool,
         request: Request<Bytes>,
-        deadline: Option<Instant>,
+        deadline: Instant,
         marker: &StageMarker,
     ) -> (Result<(), Failure>, Option<Handed>) {
         let sent = Arc::new(AtomicU64::new(0));
@@ -807,7 +812,7 @@ mod tests {
     /// which gives the connection back. It gives what the request was
     /// handed to.
     pub(super) async fn hop(pool: &Pool, addr: SocketAddr) -> Handed {
-        let (outcome, handed) = try_hop(pool, &format!("http://{addr}/"), None).await;
+        let (outcome, handed) = try_hop(pool, &format!("http://{addr}/"), far_off()).await;
         outcome.expect("the hop succeeds");
         handed.expect("the request was handed to a connection")
     }
@@ -828,7 +833,7 @@ mod tests {
         // Passed by the time the pool checks it.
         let marker = StageMarker::new();
         marker.set(FailureStage::Connect);
-        let (outcome, handed) = try_hop_marked(&pool, &url, Some(Instant::now()), &marker).await;
+        let (outcome, handed) = try_hop_marked(&pool, &url, Instant::now(), &marker).await;
         assert_eq!(
             outcome,
             Err(Failure {
@@ -928,7 +933,7 @@ mod tests {
             marker: &marker,
             sent: &sent,
             handed: &mut handed,
-            deadline: None,
+            deadline: far_off(),
         };
         let request = Request::get(&url).body(Bytes::new()).unwrap();
         let mut sending = Box::pin(pool.send(request, hop));
@@ -979,7 +984,7 @@ mod tests {
                 marker: &marker,
                 sent: &sent,
                 handed: &mut handed,
-                deadline: None,
+                deadline: far_off(),
             };
             let mut sending = Box::pin(pool.try_h1(&key, conn, fresh, &request, &mut hop));
             assert!(poll_once(&mut sending).await.is_pending(), "{fresh}");
@@ -1109,7 +1114,7 @@ mod tests {
         let marker = StageMarker::new();
         marker.set(FailureStage::Connect);
         let deadline = Instant::now() + copy / 4;
-        let (outcome, handed) = try_request(&pool, request, Some(deadline), &marker).await;
+        let (outcome, handed) = try_request(&pool, request, deadline, &marker).await;
         assert_eq!(
             outcome,
             Err(Failure {
@@ -1241,7 +1246,7 @@ mod tests {
                 let marker = StageMarker::new();
                 marker.set(FailureStage::Connect);
                 let url = format!("http://{addr}/");
-                let (outcome, handed) = try_hop_marked(&pool, &url, Some(deadline), &marker).await;
+                let (outcome, handed) = try_hop_marked(&pool, &url, deadline, &marker).await;
                 (outcome, handed.is_none(), marker.get())
             })
         };
