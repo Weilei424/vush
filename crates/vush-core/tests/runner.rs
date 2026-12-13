@@ -1280,6 +1280,28 @@ fn a_retry_that_finds_the_deadline_reached_is_not_kept() {
     assert!(result.cut_short);
 }
 
+/// A retry that took a response is kept, even when its time ran out before
+/// the response could be taken. Its attempt ends as `timeout` in `prepare`,
+/// but its hop's own outcome is the response, so it sent something. The
+/// deadline is at 5 s. The first attempt's `503` comes back at 1 s, and the
+/// retry has no backoff. The retry's `200` comes back at 4 s, but the
+/// `follow` after it takes 2 s, so the response is checked at 6 s.
+#[test]
+fn a_retry_that_took_a_response_past_the_deadline_is_kept() {
+    let fake = ScriptedExecutor::new(vec![answered(503, 1), answered(200, 3)], vec![Ok(None); 2])
+        .with_follow_times(vec![Duration::ZERO, secs(2)]);
+    let timer = fake.timer();
+    let mut policy = retrying(3, 0, false);
+    policy.deadline = within(&timer, secs(5));
+    let result = step(&fake, &timer, request(), &policy);
+    let timeout = ended(FailureKind::Timeout, FailureStage::Prepare);
+    assert_eq!(outcomes(&result), [status(503), timeout]);
+    let last = &result.record.attempts()[1];
+    assert_eq!(last.hops()[0].outcome, status(200));
+    assert!(result.response.is_none());
+    assert!(result.cut_short);
+}
+
 /// A delay that reaches the deadline wakes at the deadline, even when it is
 /// armed late. Each wait here is armed 1 s after it is asked for. The `503`
 /// comes back at 4 s, with 2 s left and a 5 s backoff, so the step waits
