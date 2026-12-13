@@ -6,7 +6,7 @@ use crate::plan::{MAX_DURATION, MAX_RETRY_ATTEMPTS, RetryPolicy};
 use crate::protocol::http::{HttpExecutor, HttpRequest, HttpResponse};
 use crate::protocol::{AttemptRecord, FailureKind, Outcome, StepRecord};
 
-use super::attempt::run_attempt_until;
+use super::attempt::{deadline_after, run_attempt_until};
 
 /// The caller's clock: core reads the time and waits only through it, so a
 /// test can give core a simulated clock.
@@ -91,9 +91,11 @@ pub struct StepResult {
 ///   `attempts × timeout + (attempts − 1) × backoff`, with each so capped,
 ///   on the caller's clock.
 /// - The step reads the clock once before each attempt, and the attempt's
-///   deadline is `timeout` after that reading, or none should that overflow
-///   the clock's [`Instant`]. Every hop of the attempt gets that deadline as
-///   it is.
+///   deadline is `timeout` after that reading. Should that overflow the
+///   clock's [`Instant`], it is the latest instant found by halving
+///   `timeout` until the addition fits, as in [`run_attempt`], so every
+///   attempt has a finite deadline. Every hop of the attempt gets that
+///   deadline as it is.
 ///
 /// With a `deadline`, "left" is the time from `timer.now()` to it, zero once
 /// it has passed:
@@ -176,11 +178,10 @@ trait Attempt {
     type Response;
 
     /// Makes the next attempt, which ends by `deadline`, an instant on the
-    /// step's clock, or `None` for no deadline, and gives its record and its
-    /// response.
+    /// step's clock, and gives its record and its response.
     fn attempt(
         &mut self,
-        deadline: Option<Instant>,
+        deadline: Instant,
     ) -> impl Future<Output = (AttemptRecord, Option<Self::Response>)>;
 }
 
@@ -200,10 +201,7 @@ struct Driver<'a, E: HttpExecutor, T: Timer> {
 impl<E: HttpExecutor, T: Timer> Attempt for Driver<'_, E, T> {
     type Response = HttpResponse;
 
-    async fn attempt(
-        &mut self,
-        deadline: Option<Instant>,
-    ) -> (AttemptRecord, Option<HttpResponse>) {
+    async fn attempt(&mut self, deadline: Instant) -> (AttemptRecord, Option<HttpResponse>) {
         let result = run_attempt_until(
             self.executor,
             self.timer,
@@ -240,10 +238,8 @@ async fn repeat<A: Attempt, T: Timer>(
     // An attempt's deadline, set at the reading `now` before it: `timeout`
     // after `now`, or the step's deadline if that is earlier.
     let until = |now: Instant| {
-        [now.checked_add(timeout), deadline]
-            .into_iter()
-            .flatten()
-            .min()
+        let own = deadline_after(now, timeout);
+        deadline.map_or(own, |deadline| own.min(deadline))
     };
     let (first, mut response) = attempt.attempt(until(timer.now())).await;
     let mut record = StepRecord::new(first);
@@ -393,10 +389,7 @@ mod tests {
     impl Attempt for Busy {
         type Response = Counted;
 
-        async fn attempt(
-            &mut self,
-            _deadline: Option<Instant>,
-        ) -> (AttemptRecord, Option<Counted>) {
+        async fn attempt(&mut self, _deadline: Instant) -> (AttemptRecord, Option<Counted>) {
             self.made += 1;
             self.live.fetch_add(1, Ordering::SeqCst);
             let response = Counted {
@@ -480,7 +473,7 @@ mod tests {
     impl Attempt for Statuses {
         type Response = u16;
 
-        async fn attempt(&mut self, _deadline: Option<Instant>) -> (AttemptRecord, Option<u16>) {
+        async fn attempt(&mut self, _deadline: Instant) -> (AttemptRecord, Option<u16>) {
             let status = self.statuses[self.made];
             self.made += 1;
             (answered(status), Some(status))
@@ -522,6 +515,56 @@ mod tests {
             })
             .collect();
         (seen, response)
+    }
+
+    /// An attempt that records the deadline it got and ends with a `200`.
+    struct Deadlines(Vec<Instant>);
+
+    impl Attempt for Deadlines {
+        type Response = u16;
+
+        async fn attempt(&mut self, deadline: Instant) -> (AttemptRecord, Option<u16>) {
+            self.0.push(deadline);
+            (answered(200), Some(200))
+        }
+    }
+
+    /// The deadline the step's one attempt gets with `timeout` on `timer`,
+    /// under the step's `deadline`.
+    fn deadline_of(timer: &Still, timeout: Duration, deadline: Option<Instant>) -> Instant {
+        let mut attempts = Deadlines(Vec::new());
+        block_on(repeat(
+            1,
+            Duration::ZERO,
+            timeout,
+            deadline,
+            timer,
+            &mut attempts,
+        ));
+        let [given] = attempts.0[..] else {
+            panic!("the step made {} attempts", attempts.0.len());
+        };
+        given
+    }
+
+    /// On a clock 10 s before the latest instant it can hold, a 30 s
+    /// `timeout` can't be added. The attempt's deadline is then finite and
+    /// at least half the way to the latest instant, or the step's deadline
+    /// when that is earlier.
+    #[test]
+    fn an_attempt_near_the_clocks_end_has_a_finite_deadline() {
+        let mut latest = Instant::now();
+        while deadline_after(latest, Duration::MAX) != latest {
+            latest = deadline_after(latest, Duration::MAX);
+        }
+        let now = latest - Duration::from_secs(10);
+        let timer = Still(now);
+        let thirty = Duration::from_secs(30);
+        let deadline = deadline_of(&timer, thirty, None);
+        assert!(deadline >= now + Duration::from_secs(5), "{deadline:?}");
+        assert!(deadline <= latest);
+        let step = now + Duration::from_secs(1);
+        assert_eq!(deadline_of(&timer, thirty, Some(step)), step);
     }
 
     /// A status from 600 to 999 is retried like a `5xx`, as RFC 9110 §15
@@ -603,7 +646,7 @@ mod tests {
     impl Attempt for Slow {
         type Response = Heavy;
 
-        async fn attempt(&mut self, _deadline: Option<Instant>) -> (AttemptRecord, Option<Heavy>) {
+        async fn attempt(&mut self, _deadline: Instant) -> (AttemptRecord, Option<Heavy>) {
             self.made += 1;
             let response = Heavy {
                 passed: self.passed.clone(),
