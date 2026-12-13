@@ -57,11 +57,17 @@ impl fmt::Display for RunnerError {
 impl std::error::Error for RunnerError {}
 
 /// The numbered steps of one scenario. Steps are numbered from 0 in
-/// pre-order, and entry `i` is how many steps sit inside step `i`, at any
-/// depth.
-#[derive(Debug)]
+/// pre-order, and entry `i` of `sizes` is how many steps sit inside step
+/// `i`, at any depth.
+///
+/// It has no `Debug`, because `base` is a URL.
 pub(super) struct StepTable {
     sizes: Vec<usize>,
+    /// How many step lists can be open at once: 1, plus the deepest
+    /// `repeat` nesting.
+    depth: usize,
+    /// The `base_url`'s text, when it holds no reference.
+    base: Option<String>,
 }
 
 impl StepTable {
@@ -69,6 +75,69 @@ impl StepTable {
     pub(super) fn len(&self) -> usize {
         self.sizes.len()
     }
+
+    /// The number of the step after step `id` in its own list.
+    pub(super) fn after(&self, id: usize) -> usize {
+        id + 1 + self.sizes[id]
+    }
+
+    /// How many step lists can be open at once: 1, plus the deepest
+    /// `repeat` nesting.
+    pub(super) fn depth(&self) -> usize {
+        self.depth
+    }
+
+    /// The `base_url`'s text, when it holds no reference. Building refuses
+    /// a `base_url` with one when a request uses `path`, and the plan
+    /// requires a `base_url` for a `path`, so every `path` has this.
+    pub(super) fn base(&self) -> Option<&str> {
+        self.base.as_deref()
+    }
+
+    /// Finds step `id` in `steps`, the scenario's own list, by descending
+    /// through the sizes. It calls `at` with the step's position in each
+    /// list on the way down, outermost first. A number past the last gives
+    /// `None`.
+    pub(super) fn find<'s>(
+        &self,
+        steps: &'s [Step],
+        id: usize,
+        mut at: impl FnMut(usize),
+    ) -> Option<&'s Step> {
+        if id >= self.sizes.len() {
+            return None;
+        }
+        let mut steps = steps;
+        // The number of `steps[0]`.
+        let mut first = 0;
+        loop {
+            let mut number = first;
+            let mut position = 0;
+            while id > number + self.sizes.get(number)? {
+                number = self.after(number);
+                position += 1;
+            }
+            at(position);
+            let step = steps.get(position)?;
+            if number == id {
+                return Some(step);
+            }
+            let Step::Repeat(block) = step else {
+                return None;
+            };
+            steps = &block.steps;
+            first = number + 1;
+        }
+    }
+}
+
+/// The path of a scenario's `steps`, for the scenario at `index`.
+pub(super) fn steps_path(index: usize) -> Vec<PathSegment> {
+    vec![
+        PathSegment::Key("scenarios".to_owned()),
+        PathSegment::Index(index),
+        PathSegment::Key("steps".to_owned()),
+    ]
 }
 
 /// Numbers the steps of `scenario`, which is at `index` in its plan, and
@@ -84,13 +153,13 @@ pub(super) fn build(
             path: PlanPath::new(vec![PathSegment::Key("base_url".to_owned())]),
         });
     }
-    let mut table = StepTable { sizes: Vec::new() };
-    let mut path = vec![
-        PathSegment::Key("scenarios".to_owned()),
-        PathSegment::Index(index),
-        PathSegment::Key("steps".to_owned()),
-    ];
-    number(&scenario.steps, &mut path, &mut table)?;
+    let mut table = StepTable {
+        sizes: Vec::new(),
+        depth: 1,
+        base: base_url.filter(|url| !has_reference(url)).map(text),
+    };
+    let mut path = steps_path(index);
+    number(&scenario.steps, &mut path, &mut table, 1)?;
     Ok(table)
 }
 
@@ -100,6 +169,19 @@ fn has_reference(template: &Template) -> bool {
         .parts()
         .iter()
         .any(|part| matches!(part, TemplatePart::Var(_)))
+}
+
+/// A template's text: its `Text` parts, joined. Building refuses every
+/// reference a runner would read, so for those this is the whole template.
+pub(super) fn text(template: &Template) -> String {
+    template
+        .parts()
+        .iter()
+        .filter_map(|part| match part {
+            TemplatePart::Text(text) => Some(text.as_str()),
+            TemplatePart::Var(_) => None,
+        })
+        .collect()
 }
 
 /// Whether a request anywhere in `steps` joins its target to `base_url`.
@@ -121,12 +203,15 @@ fn refuse(feature: Unsupported, path: &[PathSegment], tail: &[&str]) -> RunnerEr
     }
 }
 
-/// Numbers a step list whose own place is `path`.
+/// Numbers a step list whose own place is `path`, and which sits `level`
+/// lists deep: 1 for the scenario's `steps`.
 fn number(
     steps: &[Step],
     path: &mut Vec<PathSegment>,
     table: &mut StepTable,
+    level: usize,
 ) -> Result<(), RunnerError> {
+    table.depth = table.depth.max(level);
     for (position, step) in steps.iter().enumerate() {
         path.push(PathSegment::Index(position));
         let own = table.sizes.len();
@@ -138,7 +223,7 @@ fn number(
             Step::Repeat(block) => {
                 path.push(PathSegment::Key("repeat".to_owned()));
                 path.push(PathSegment::Key("steps".to_owned()));
-                number(&block.steps, path, table)?;
+                number(&block.steps, path, table, level + 1)?;
                 path.pop();
                 path.pop();
             }
