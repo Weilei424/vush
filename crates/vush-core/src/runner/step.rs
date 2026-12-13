@@ -198,15 +198,14 @@ async fn repeat<A: Attempt, T: Timer>(
     timer: &T,
     attempt: &mut A,
 ) -> (StepRecord, Option<A::Response>, bool) {
-    let left = |timer: &T| deadline.map(|d| d.saturating_duration_since(timer.now()));
     let capped = |left: Option<Duration>| left.map_or(timeout, |left| timeout.min(left));
-    let (first, mut response) = attempt.attempt(capped(left(timer))).await;
+    let (first, mut response) = attempt.attempt(capped(time_left(deadline, timer))).await;
     let mut record = StepRecord::new(first);
     let mut made = 1;
     loop {
         let outcome = record.attempts().last().map(|a| a.outcome());
         let retry = made < attempts && is_retryable(outcome);
-        let remaining = left(timer);
+        let remaining = time_left(deadline, timer);
         let none_left = remaining == Some(Duration::ZERO);
         if !retry {
             let timed_out = matches!(
@@ -228,7 +227,7 @@ async fn repeat<A: Attempt, T: Timer>(
         }
         drop(response.take());
         timer.sleep(backoff).await;
-        let remaining = left(timer);
+        let remaining = time_left(deadline, timer);
         if remaining == Some(Duration::ZERO) {
             return (record, None, true);
         }
@@ -237,6 +236,12 @@ async fn repeat<A: Attempt, T: Timer>(
         response = next_response;
         made += 1;
     }
+}
+
+/// The time left until `limit` on `timer`'s clock, zero once it has passed,
+/// or `None` for no limit.
+pub(super) fn time_left<T: Timer>(limit: Option<Instant>, timer: &T) -> Option<Duration> {
+    limit.map(|limit| limit.saturating_duration_since(timer.now()))
 }
 
 fn is_retryable(outcome: Option<Outcome>) -> bool {
