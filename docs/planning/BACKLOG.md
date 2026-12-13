@@ -530,7 +530,7 @@
     - **Values.** Variables hold typed JSON values. `vu.id` starts at 1 and `vu.iteration` at 0, as k6's `__VU` and `__ITER` do.
     - **Reports.** Each request step's report goes to the caller's sink as the step ends: its number, its attempts and its failure category. The iteration returns only `Completed` or `Failed { step, failure }`. Pass or fail lives in the report, not in `StepRecord`.
     - **Categories.** Eight stable labels: `unset_variable`, `no_response`, `status`, `body_contains`, `json`, `truncated`, `extract` and `deadline`. A request step's checks run in the order no response, status, `body_contains`, each `json` check, each extraction.
-    - **Hard limits.** A `repeat`'s `deadline`, and P3.5's `hook_timeout`, cap every attempt, retry delay and `wait` inside them. Limits nest, and the earliest applies. Once one runs out nothing more starts, the step in progress fails as `deadline`, and the iteration ends naming the outermost `repeat` whose deadline passed. `run_step` gains the outer deadline this needs.
+    - **Hard limits.** A `repeat`'s `deadline`, and P3.5's `hook_timeout`, cap every attempt, retry delay and `wait` inside them. Limits nest, and the earliest applies. Once one runs out nothing more starts, a request step it cuts short that would fail fails as `deadline` (a step that passed stays passed), a loop whose last step ends exactly at its limit finishes normally, and the iteration ends naming the outermost `repeat` whose deadline passed. `run_step` gains the outer deadline this needs.
   - [x] `run_step` keeps to an outer deadline (plan Task 1).
   - [x] Step-failure categories and an iteration's inputs (plan Task 2).
   - [x] Building a runner: step numbers and refusals (plan Task 3).
