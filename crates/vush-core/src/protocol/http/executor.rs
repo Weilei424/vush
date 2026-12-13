@@ -27,24 +27,26 @@ use crate::protocol::http::{HttpHop, HttpRequest, HttpResponse};
 /// 2. **Finite time.** `deadline` is an instant on the caller's clock: the
 ///    clock of the [`Timer`](crate::runner::Timer) core runs the executor
 ///    with, so the executor and that timer read one clock. `send` uses the
-///    deadline as it is, and never adds a time of its own to a reading of
-///    its own. The whole hop ends by the deadline: preparing the request,
-///    connecting, sending, the response head and the body. The body is read
-///    to the end by the deadline, whatever its length. A hop that runs out of
-///    time ends with a `timeout` failure. The checks that take no time come
-///    before the deadline's: a `send` with another executor's session fails
-///    with `invalid_request` in `prepare` and sends nothing, whatever its
-///    deadline (see point 6). Otherwise a `send` called at or past its
-///    deadline fails with `timeout` in `prepare` before preparing, and sends
-///    nothing. Only preparing can run past the deadline, because it is
-///    synchronous and can't be cut short: a hop whose preparation reached the
-///    deadline fails with `timeout` in `prepare` as soon as it is done,
-///    without sending anything. A request that fails its checks while
-///    preparing is the exception: it fails with `invalid_request` in
-///    `prepare`, however long the checks took, because core never retries
-///    `invalid_request` but may retry a `timeout`. Every hop has a finite
-///    deadline: core sets one even when an attempt's timeout can't be added
-///    to the clock's [`Instant`] (see
+///    deadline as it is, and never adds a time of its own to a reading of its
+///    own, except to cap the hop at
+///    [`MAX_DURATION`](crate::plan::MAX_DURATION) after its start, which no
+///    attempt's timeout exceeds: a later deadline may act as that cap. The
+///    whole hop ends by the deadline: preparing the request, connecting,
+///    sending, the response head and the body. The body is read to the end by
+///    the deadline, whatever its length. A hop that runs out of time ends with
+///    a `timeout` failure. The checks that take no time come before the
+///    deadline's: a `send` with another executor's session fails with
+///    `invalid_request` in `prepare` and sends nothing, whatever its deadline
+///    (see point 6). Otherwise a `send` called at or past its deadline fails
+///    with `timeout` in `prepare` before preparing, and sends nothing. Only
+///    preparing can run past the deadline, because it is synchronous and can't
+///    be cut short: a hop whose preparation reached the deadline fails with
+///    `timeout` in `prepare` as soon as it is done, without sending anything.
+///    A request that fails its checks while preparing is the exception: it
+///    fails with `invalid_request` in `prepare`, however long the checks took,
+///    because core never retries `invalid_request` but may retry a `timeout`.
+///    Every hop has a finite deadline: core sets one even when an attempt's
+///    timeout can't be added to the clock's [`Instant`] (see
 ///    [`run_attempt`](crate::runner::run_attempt)).
 /// 3. **No panics on input.** Nothing a server or the network does, and
 ///    nothing in a request (for example a header value holding `\r\n`), makes
