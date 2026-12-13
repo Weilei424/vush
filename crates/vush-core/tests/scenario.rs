@@ -27,14 +27,14 @@ use std::num::{NonZeroU32, NonZeroU64};
 use std::pin::pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::task::{Context, Poll, Waker};
+use std::task::{Context, Poll, Wake, Waker};
 use std::time::{Duration, Instant};
 
 use vush_core::plan::{
     Body, ClosedStop, ClosedVusLoad, Comparison, Condition, Expect, ExtractSource, Extraction,
     HttpSettings, IfStep, JsonAssertion, JsonNumber, JsonTemplate, LoadModel, PlanDraft,
-    RepeatStep, RequestStep, RequestTarget, ResourceLimits, Scenario, StatePolicy, StatusMatch,
-    Step, Template, VarRef, WorkloadPlan,
+    RepeatStep, RequestStep, RequestTarget, ResourceLimits, RetryPolicy, Scenario, StatePolicy,
+    StatusMatch, Step, Template, VarRef, WorkloadPlan,
 };
 use vush_core::protocol::http::{
     HttpBody, HttpExecutor, HttpHop, HttpRequest, HttpResponse, RequestUrl, WireVersion,
@@ -500,7 +500,7 @@ fn fail(kind: FailureKind, stage: FailureStage, took: Duration) -> Reply {
 
 /// An executor that answers each `send` with its next reply, and each
 /// `follow` with no redirect. Its clock moves only by its hops' times and by
-/// the sleeps of a timer from [`Fake::timer`].
+/// the sleeps of a timer from [`Fake::timer`] or [`Fake::costly_timer`].
 struct Fake {
     replies: Mutex<VecDeque<Reply>>,
     clock: Clock,
@@ -522,9 +522,16 @@ impl Fake {
 
     /// A timer on this fake's clock.
     fn timer(&self) -> FakeTimer {
+        self.costly_timer(Duration::ZERO)
+    }
+
+    /// A timer on this fake's clock whose every sleep moves the clock `cost`
+    /// further than it was asked to, as a real timer's overhead does.
+    fn costly_timer(&self, cost: Duration) -> FakeTimer {
         FakeTimer {
             clock: self.clock.clone(),
             sleeps: Mutex::new(Vec::new()),
+            cost,
         }
     }
 
@@ -590,10 +597,11 @@ impl HttpExecutor for Fake {
 }
 
 /// A timer on a fake's clock: each sleep records its duration and moves the
-/// clock by it.
+/// clock by it, plus `cost`.
 struct FakeTimer {
     clock: Clock,
     sleeps: Mutex<Vec<Duration>>,
+    cost: Duration,
 }
 
 impl FakeTimer {
@@ -605,7 +613,7 @@ impl FakeTimer {
 impl Timer for FakeTimer {
     async fn sleep(&self, duration: Duration) {
         self.sleeps.lock().unwrap().push(duration);
-        self.clock.advance(duration);
+        self.clock.advance(duration + self.cost);
     }
 
     fn now(&self) -> Instant {
@@ -927,6 +935,17 @@ fn a_repeat_runs_its_steps_count_times() {
     assert_eq!(end, IterationEnd::Completed);
 }
 
+/// A waker that counts its wakes, so a test sees that a yield asks to be
+/// polled again. Without the wake, a runtime would never poll the walk again.
+#[derive(Default)]
+struct Wakes(AtomicUsize);
+
+impl Wake for Wakes {
+    fn wake(self: Arc<Self>) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
 #[test]
 fn a_long_loop_yields_every_16_steps() {
     let looped = runner(vec![repeat(
@@ -952,7 +971,9 @@ fn a_long_loop_yields_every_16_steps() {
     };
     let mut sink = |_: StepReport| {};
     let mut future = pin!(looped.run_iteration(&fake, &timer, iteration, &mut sink));
-    let mut context = Context::from_waker(Waker::noop());
+    let wakes = Arc::new(Wakes::default());
+    let waker = Waker::from(Arc::clone(&wakes));
+    let mut context = Context::from_waker(&waker);
     let mut notes = Vec::new();
     let end = loop {
         if let Poll::Ready(end) = future.as_mut().poll(&mut context) {
@@ -962,6 +983,7 @@ fn a_long_loop_yields_every_16_steps() {
         assert!(notes.len() <= 100, "the walk yields without end");
     };
     assert_eq!(notes, [15, 31, 47, 63, 79, 95]);
+    assert_eq!(wakes.0.load(Ordering::SeqCst), 6);
     assert_eq!(timer.sleeps().len(), 100);
     assert_eq!(end, IterationEnd::Completed);
 }
@@ -1063,4 +1085,189 @@ fn a_plan_nested_1000_deep_runs_on_a_small_stack() {
     assert_eq!(end, IterationEnd::Completed);
     assert_eq!(reported, [1000]);
     assert_eq!(segments, Some(3004));
+}
+
+/// `step` with a retry of 3 attempts and a `backoff` between them.
+fn retrying(step: Step, backoff: Duration) -> Step {
+    with(step, |r| {
+        r.retry = Some(RetryPolicy {
+            attempts: 3,
+            backoff,
+            allow_non_idempotent: false,
+        });
+    })
+}
+
+/// Each attempt's outcome in a report's record.
+fn outcomes(report: &StepReport) -> Vec<Outcome> {
+    let record = report.record.as_ref().expect("the step made an attempt");
+    record
+        .attempts()
+        .iter()
+        .map(|attempt| attempt.outcome())
+        .collect()
+}
+
+#[test]
+fn attempts_are_capped_to_the_time_left() {
+    let s = Duration::from_secs;
+    let fake = Fake::new(vec![ok(200, s(4)), ok(200, s(1))]);
+    let steps = vec![repeat(1, s(10), vec![get("/a"), get("/b")])];
+    let (end, _) = run(&runner(steps), &fake, &fake.timer());
+    assert_eq!(fake.timeouts(), [s(10), s(6)]);
+    assert_eq!(end, IterationEnd::Completed);
+}
+
+#[test]
+fn a_retry_delay_stops_at_the_limit() {
+    let s = Duration::from_secs;
+    let fake = Fake::new(vec![ok(503, s(4))]);
+    let timer = fake.timer();
+    let steps = vec![repeat(1, s(6), vec![retrying(get("/a"), s(5))])];
+    let (end, reports) = run(&runner(steps), &fake, &timer);
+    assert_eq!(timer.sleeps(), [s(2)]);
+    assert_eq!(fake.paths(), ["/a"]);
+    assert_eq!(failures(&reports), [Some(StepFailure::Deadline)]);
+    assert_eq!(
+        outcomes(&reports[0]),
+        [Outcome::Response {
+            status: 503,
+            truncated: false,
+        }]
+    );
+    assert_eq!(ending(end), Some((0, StepFailure::Deadline)));
+}
+
+#[test]
+fn a_wait_is_cut_at_the_limit() {
+    let s = Duration::from_secs;
+    let fake = Fake::new(vec![]);
+    let timer = fake.timer();
+    let steps = vec![repeat(1, s(1), vec![wait(s(5))]), get("/never")];
+    let (end, reports) = run(&runner(steps), &fake, &timer);
+    assert_eq!(timer.sleeps(), [s(1)]);
+    assert!(fake.requests().is_empty());
+    assert!(reports.is_empty());
+    assert_eq!(ending(end), Some((0, StepFailure::Deadline)));
+}
+
+/// Runs `repeat(1, 10 s, [first])` then `/after`, where `first` times out in
+/// `body` just as the `repeat`'s deadline passes, and checks that `first`
+/// fails as `deadline`, keeps its `timeout` and ends the iteration.
+fn cut_at_the_limit(first: Step) {
+    let s = Duration::from_secs;
+    let fake = Fake::new(vec![fail(FailureKind::Timeout, FailureStage::Body, s(10))]);
+    let steps = vec![repeat(1, s(10), vec![first]), get("/after")];
+    let (end, reports) = run(&runner(steps), &fake, &fake.timer());
+    assert_eq!(fake.timeouts(), [s(10)]);
+    assert_eq!(fake.paths(), ["/a"]);
+    assert_eq!(failures(&reports), [Some(StepFailure::Deadline)]);
+    assert_eq!(
+        outcomes(&reports[0]).last(),
+        Some(&Outcome::Failed {
+            kind: FailureKind::Timeout,
+            stage: FailureStage::Body,
+        })
+    );
+    assert_eq!(ending(end), Some((0, StepFailure::Deadline)));
+}
+
+#[test]
+fn a_cut_request_fails_as_deadline_and_keeps_its_timeout() {
+    cut_at_the_limit(get("/a"));
+}
+
+#[test]
+fn an_optional_step_cut_by_a_limit_still_ends_the_iteration() {
+    cut_at_the_limit(with(get("/a"), |r| r.required = false));
+}
+
+#[test]
+fn no_step_starts_at_the_limit() {
+    let s = Duration::from_secs;
+    let fake = Fake::new(vec![]);
+    let timer = fake.timer();
+    let steps = vec![repeat(1, s(10), vec![wait(s(4)), wait(s(6)), get("/a")])];
+    let (end, reports) = run(&runner(steps), &fake, &timer);
+    assert_eq!(timer.sleeps(), [s(4), s(6)]);
+    assert!(fake.requests().is_empty());
+    assert!(reports.is_empty());
+    assert_eq!(ending(end), Some((0, StepFailure::Deadline)));
+}
+
+#[test]
+fn the_ending_names_the_outermost_repeat_whose_deadline_passed() {
+    let s = Duration::from_secs;
+    for (outer, inner, named) in [(5, 60, 0), (60, 5, 1), (5, 5, 0)] {
+        let fake = Fake::new(vec![]);
+        let timer = fake.timer();
+        let steps = vec![repeat(
+            1,
+            s(outer),
+            vec![repeat(1, s(inner), vec![wait(s(10))])],
+        )];
+        let (end, _) = run(&runner(steps), &fake, &timer);
+        assert_eq!(timer.sleeps(), [s(5)], "{outer} {inner}");
+        assert_eq!(
+            ending(end),
+            Some((named, StepFailure::Deadline)),
+            "{outer} {inner}"
+        );
+    }
+}
+
+#[test]
+fn a_loop_whose_last_wait_ends_at_the_limit_ends_normally() {
+    let s = Duration::from_secs;
+    let fake = Fake::new(vec![ok(200, Duration::ZERO)]);
+    let timer = fake.timer();
+    let steps = vec![repeat(2, s(10), vec![wait(s(5))]), get("/after")];
+    let (end, _) = run(&runner(steps), &fake, &timer);
+    assert_eq!(timer.sleeps(), [s(5), s(5)]);
+    assert_eq!(fake.paths(), ["/after"]);
+    assert_eq!(end, IterationEnd::Completed);
+}
+
+#[test]
+fn a_long_loop_ends_at_its_deadline() {
+    let fake = Fake::new(vec![]);
+    let timer = fake.costly_timer(Duration::from_millis(1));
+    let steps = vec![repeat(
+        u32::MAX,
+        Duration::from_secs(1),
+        vec![wait(Duration::ZERO)],
+    )];
+    let (end, _) = run(&runner(steps), &fake, &timer);
+    assert_eq!(timer.sleeps().len(), 1000);
+    assert_eq!(ending(end), Some((0, StepFailure::Deadline)));
+}
+
+#[test]
+fn a_requests_own_error_at_the_limit_keeps_its_category() {
+    let s = Duration::from_secs;
+    let fake = Fake::new(vec![fail(
+        FailureKind::InvalidRequest,
+        FailureStage::Prepare,
+        s(10),
+    )]);
+    let steps = vec![repeat(1, s(10), vec![retrying(get("/a"), Duration::ZERO)])];
+    let (end, reports) = run(&runner(steps), &fake, &fake.timer());
+    assert_eq!(outcomes(&reports[0]).len(), 1);
+    assert_eq!(failures(&reports), [Some(StepFailure::NoResponse)]);
+    assert_eq!(ending(end), Some((1, StepFailure::NoResponse)));
+}
+
+#[test]
+fn a_passed_step_stays_passed_when_its_retries_are_cut() {
+    let s = Duration::from_secs;
+    let fake = Fake::new(vec![ok(503, s(9))]);
+    let timer = fake.timer();
+    let step = with(retrying(get("/a"), s(5)), |r| {
+        r.expect.status = StatusMatch::OneOf(vec![503]);
+    });
+    let steps = vec![repeat(1, s(10), vec![step])];
+    let (end, reports) = run(&runner(steps), &fake, &timer);
+    assert_eq!(timer.sleeps(), [s(1)]);
+    assert_eq!(failures(&reports), [None]);
+    assert_eq!(end, IterationEnd::Completed);
 }
