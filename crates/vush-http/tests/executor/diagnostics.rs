@@ -365,6 +365,7 @@ async fn retried_steps_never_show_the_canary() {
             backoff: Duration::ZERO,
             allow_non_idempotent: true,
         }),
+        deadline: None,
     };
     let result = run_step(&executor, &RealClock, &mut session, request, &policy).await;
 
