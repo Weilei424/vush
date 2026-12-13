@@ -6,7 +6,7 @@ use crate::plan::{MAX_DURATION, MAX_RETRY_ATTEMPTS, RetryPolicy};
 use crate::protocol::http::{HttpExecutor, HttpRequest, HttpResponse};
 use crate::protocol::{AttemptRecord, FailureKind, Outcome, StepRecord};
 
-use super::attempt::run_attempt;
+use super::attempt::run_attempt_until;
 
 /// The caller's clock: core reads the time and waits only through it, so a
 /// test can give core a simulated clock.
@@ -14,6 +14,8 @@ use super::attempt::run_attempt;
 /// [`run_attempt`] times each attempt's deadline by [`Timer::now`], and
 /// [`run_step`] waits its backoff with [`Timer::sleep`]. Both are required,
 /// so a fake clock never reads the real one by accident.
+///
+/// [`run_attempt`]: super::run_attempt
 pub trait Timer: Send + Sync {
     /// Completes after `duration`. A zero `duration` may complete at once.
     fn sleep(&self, duration: Duration) -> impl Future<Output = ()> + Send;
@@ -42,9 +44,9 @@ pub struct StepResult {
     /// Every attempt, in order.
     pub record: StepRecord,
     /// The last attempt's response, present only when it ended in one. One
-    /// case has none though the last attempt ended in a response: a retry
-    /// delay shorter than the time left that wakes at or past the deadline,
-    /// after the response was dropped.
+    /// case has none though the last attempt ended in a response: the step
+    /// dropped it for a retry, then found no time left, either once the drop
+    /// was done or when its delay woke.
     pub response: Option<HttpResponse>,
     /// Whether the deadline cut the step short: no time is left as the step
     /// ends, and either the last attempt failed as `timeout`, or its outcome
@@ -82,21 +84,26 @@ pub struct StepResult {
 /// With a `deadline`, "left" is the time from `timer.now()` to it, zero once
 /// it has passed:
 ///
-/// - Each attempt's timeout is the smaller of `timeout` and the time left as
-///   it starts, so a step that starts with no time left makes its first
-///   attempt with a zero timeout.
+/// - Each attempt gets the smaller of `timeout` and the time left as it
+///   starts, and keeps to the deadline itself, not only to a timeout worked
+///   out from it: its hops get no time past the deadline, and a response it
+///   takes at or past the deadline is a `timeout`. So a step that starts
+///   with no time left makes its first attempt with no time.
 /// - An attempt that would be retried but ends with no time left ends the
 ///   step at once, with its response and no wait.
 /// - When `backoff` is at least the time left, the step keeps the response,
-///   waits the time left, and ends. Otherwise it drops the response and waits
-///   `backoff`, then attempts again, or ends with no response if the timer
-///   woke with no time left.
+///   waits the time left, and ends. Otherwise it drops the response and
+///   reads the time left again, since the drop takes time too. With none
+///   left, it ends at once, with no response and no wait. Otherwise it waits
+///   the smaller of `backoff` and the time left, then attempts again, or ends
+///   with no response if the timer woke with no time left.
 /// - [`StepResult::cut_short`] says whether no time was left as the step
 ///   ended, with a last attempt that timed out or would have been retried.
 ///
 /// The future is `Send` whenever the executor's and the timer's futures are.
 ///
 /// [`MAX_REDIRECTS`]: crate::plan::MAX_REDIRECTS
+/// [`run_attempt`]: super::run_attempt
 pub async fn run_step<E: HttpExecutor, T: Timer>(
     executor: &E,
     timer: &T,
@@ -122,6 +129,7 @@ pub async fn run_step<E: HttpExecutor, T: Timer>(
         session,
         request,
         redirects: policy.redirects,
+        deadline: policy.deadline,
     };
     let (record, response, cut_short) = repeat(
         attempts,
@@ -154,26 +162,31 @@ trait Attempt {
 }
 
 /// The attempts [`run_step`] makes: each one a [`run_attempt`] of the
-/// original request, timed on `timer`'s clock.
+/// original request, timed on `timer`'s clock, that keeps to the step's
+/// `deadline` itself.
+///
+/// [`run_attempt`]: super::run_attempt
 struct Driver<'a, E: HttpExecutor, T: Timer> {
     executor: &'a E,
     timer: &'a T,
     session: &'a mut E::Session,
     request: HttpRequest,
     redirects: u32,
+    deadline: Option<Instant>,
 }
 
 impl<E: HttpExecutor, T: Timer> Attempt for Driver<'_, E, T> {
     type Response = HttpResponse;
 
     async fn attempt(&mut self, timeout: Duration) -> (AttemptRecord, Option<HttpResponse>) {
-        let result = run_attempt(
+        let result = run_attempt_until(
             self.executor,
             self.timer,
             self.session,
             &self.request,
             timeout,
             self.redirects,
+            self.deadline,
         )
         .await;
         (result.record, result.response)
@@ -182,8 +195,9 @@ impl<E: HttpExecutor, T: Timer> Attempt for Driver<'_, E, T> {
 
 /// The attempt loop of [`run_step`]: makes up to `attempts` attempts through
 /// `attempt`, each within `timeout` or the time left to `deadline` if that is
-/// less, and waits `backoff` through `timer` before each retry. It also says
-/// whether the deadline cut the step short.
+/// less, and waits `backoff`, or the time left if that is less, through
+/// `timer` before each retry. It also says whether the deadline cut the step
+/// short.
 ///
 /// The response of an attempt that is retried is dropped before the wait
 /// starts, so a retrying step never holds two responses, each up to the
@@ -225,8 +239,15 @@ async fn repeat<A: Attempt, T: Timer>(
             }
             _ => {}
         }
+        // The time left is read again once the response is gone, so the
+        // time dropping it takes counts too.
         drop(response.take());
-        timer.sleep(backoff).await;
+        let wait = match time_left(deadline, timer) {
+            Some(Duration::ZERO) => return (record, None, true),
+            Some(left) => backoff.min(left),
+            None => backoff,
+        };
+        timer.sleep(wait).await;
         let remaining = time_left(deadline, timer);
         if remaining == Some(Duration::ZERO) {
             return (record, None, true);
@@ -263,6 +284,8 @@ fn is_server_error(status: u16) -> bool {
 /// Whether a failure of `kind` is the request's own error, which no retry
 /// could fix. A step never retries one, and [`run_attempt`] lets one win
 /// over the attempt's timeout, so the two rules can't drift apart.
+///
+/// [`run_attempt`]: super::run_attempt
 pub(super) fn is_requests_own(kind: FailureKind) -> bool {
     matches!(
         kind,
@@ -474,5 +497,106 @@ mod tests {
     #[test]
     fn a_600_on_every_attempt_is_the_response() {
         assert_eq!(two_attempts(&[600, 600]), (vec![600, 600], Some(600)));
+    }
+
+    /// A clock that moves only when a fake moves it, and records each wait.
+    struct Moved {
+        start: Instant,
+        passed: Arc<Mutex<Duration>>,
+        sleeps: Mutex<Vec<Duration>>,
+    }
+
+    impl Timer for Moved {
+        async fn sleep(&self, duration: Duration) {
+            self.sleeps.lock().unwrap().push(duration);
+            *self.passed.lock().unwrap() += duration;
+        }
+
+        fn now(&self) -> Instant {
+            self.start + *self.passed.lock().unwrap()
+        }
+    }
+
+    /// A response whose drop lets `takes` pass on the clock, as dropping a
+    /// large body takes time.
+    struct Heavy {
+        passed: Arc<Mutex<Duration>>,
+        takes: Duration,
+    }
+
+    impl Drop for Heavy {
+        fn drop(&mut self) {
+            *self.passed.lock().unwrap() += self.takes;
+        }
+    }
+
+    /// Every attempt ends with a `503` response, which is retried, whose drop
+    /// lets `takes` pass.
+    struct Slow {
+        passed: Arc<Mutex<Duration>>,
+        takes: Duration,
+        made: usize,
+    }
+
+    impl Attempt for Slow {
+        type Response = Heavy;
+
+        async fn attempt(&mut self, _timeout: Duration) -> (AttemptRecord, Option<Heavy>) {
+            self.made += 1;
+            let response = Heavy {
+                passed: self.passed.clone(),
+                takes: self.takes,
+            };
+            (answered(503), Some(response))
+        }
+    }
+
+    /// Runs up to 3 attempts, each a `503` whose drop lets `takes` pass, with
+    /// a 2 ms backoff and a deadline 3 ms after the start. Gives how many
+    /// attempts were made, each wait, whether a response was left, and
+    /// whether the step was cut short.
+    fn slow_drops(takes: Duration) -> (usize, Vec<Duration>, bool, bool) {
+        let passed = Arc::new(Mutex::new(Duration::ZERO));
+        let timer = Moved {
+            start: Instant::now(),
+            passed: passed.clone(),
+            sleeps: Mutex::new(Vec::new()),
+        };
+        let mut slow = Slow {
+            passed,
+            takes,
+            made: 0,
+        };
+        let deadline = Some(timer.start + Duration::from_millis(3));
+        let (_, response, cut_short) = block_on(repeat(
+            3,
+            Duration::from_millis(2),
+            Duration::from_secs(30),
+            deadline,
+            &timer,
+            &mut slow,
+        ));
+        let sleeps = timer.sleeps.lock().unwrap().clone();
+        (slow.made, sleeps, response.is_some(), cut_short)
+    }
+
+    /// The time left is read again once the response is dropped. A drop
+    /// that uses it all up ends the step at once, with no wait.
+    #[test]
+    fn a_drop_past_the_deadline_ends_the_step_without_a_wait() {
+        assert_eq!(
+            slow_drops(Duration::from_millis(4)),
+            (1, vec![], false, true)
+        );
+    }
+
+    /// A drop that leaves less time than the backoff shortens the wait to
+    /// the time left, and the step then ends with no response.
+    #[test]
+    fn a_drop_that_leaves_less_than_the_backoff_shortens_the_wait() {
+        assert_eq!(
+            slow_drops(Duration::from_millis(2)),
+            (1, vec![Duration::from_millis(1)], false, true)
+        );
     }
 }
