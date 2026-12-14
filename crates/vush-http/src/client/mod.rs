@@ -152,9 +152,10 @@ pub(crate) struct Hop<'a> {
     /// The connection the request is handed to, set by the pool.
     pub handed: &'a mut Option<Handed>,
     /// The hop's deadline: the std `Instant` the executor times the hop
-    /// against. The pool checks it just before it hands the request over,
-    /// and a hop past it hands nothing over and fails as `timeout` in
-    /// `connect`.
+    /// against, the caller's deadline capped at `MAX_DURATION` after the
+    /// hop's start (see `Executor::send`). The pool checks it just before it
+    /// hands the request over, and a hop past it hands nothing over and
+    /// fails as `timeout` in `connect`.
     pub deadline: Instant,
 }
 
