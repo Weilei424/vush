@@ -344,6 +344,28 @@ pub async fn expire<F: Future + Unpin>(mut future: F, by: Duration) -> F::Output
 /// takes a task or two to reach the hop, so 10 leaves room.
 const TURNS: usize = 10;
 
+/// Polls `future` once, which must wait, and then waits until something
+/// wakes it, without polling it again. So a test learns that what `future`
+/// waits for has reached it, such as a response a connection's task has
+/// read off the wire, and can move the clock on before `future` sees it.
+/// Waiting for the wake parks the runtime, so loopback I/O lands, which a
+/// few yields can't promise.
+pub async fn until_woken<F: Future + Unpin>(future: &mut F) {
+    struct Signal(tokio::sync::Notify);
+
+    impl std::task::Wake for Signal {
+        fn wake(self: Arc<Self>) {
+            self.0.notify_one();
+        }
+    }
+
+    let signal = Arc::new(Signal(tokio::sync::Notify::new()));
+    let waker = std::task::Waker::from(signal.clone());
+    let polled = Pin::new(&mut *future).poll(&mut Context::from_waker(&waker));
+    assert!(polled.is_pending(), "it ended before it was woken");
+    signal.0.notified().await;
+}
+
 pub fn response(hop: &HttpHop) -> &HttpResponse {
     match &hop.outcome {
         Ok(response) => response,
@@ -1112,6 +1134,54 @@ pub async fn spawn_silent_after_head() -> SilentAfterHead {
         }
     });
     SilentAfterHead { addr, heads }
+}
+
+/// A server that answers only when the test lets it. See
+/// [`spawn_answer_on_cue`].
+pub struct AnswerOnCue {
+    pub addr: SocketAddr,
+    head_read: oneshot::Receiver<()>,
+    cue: Option<oneshot::Sender<()>>,
+}
+
+impl AnswerOnCue {
+    /// Waits until the server has read the request head whole.
+    pub async fn head_read(&mut self) {
+        (&mut self.head_read).await.expect("the server ended");
+    }
+
+    /// Lets the server answer, the next time its task runs.
+    pub fn answer(&mut self) {
+        let cue = self.cue.take().expect("the server answers once");
+        let _ = cue.send(());
+    }
+}
+
+/// Serves one connection: it reads the request head and tells the test,
+/// waits for the test's cue, writes a complete `200` with the body `ok`,
+/// and holds the connection.
+pub async fn spawn_answer_on_cue() -> AnswerOnCue {
+    let listener = bind().await;
+    let addr = listener.local_addr().unwrap();
+    let (head_tx, head_read) = oneshot::channel();
+    let (cue, cued) = oneshot::channel();
+    tokio::spawn(async move {
+        let Ok((stream, _)) = listener.accept().await else {
+            return;
+        };
+        read_head(&stream).await;
+        let _ = head_tx.send(());
+        if cued.await.is_err() {
+            return;
+        }
+        write_all(&stream, b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok").await;
+        pending::<()>().await;
+    });
+    AnswerOnCue {
+        addr,
+        head_read,
+        cue: Some(cue),
+    }
 }
 
 /// Accepts, then never reads or writes.
