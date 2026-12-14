@@ -286,13 +286,14 @@ pub(crate) enum Transport {
 ///   attempt's deadline, and follows redirects itself. A hop's deadline is
 ///   an instant on tokio's clock, the one `tokio::time::Instant::now`
 ///   reads, paused or not, so the timer core runs the executor with must
-///   read that clock too. Every hop has a deadline, so every hop is timed,
-///   for at most [`MAX_DURATION`] after its start: a later deadline acts as
-///   that cap. `send` uses the deadline as it is, and adds no time of its
-///   own: a hop whose deadline is at or before its start fails as `timeout`
-///   in `prepare` and sends nothing. A hop that ends at or after its
-///   deadline fails as `timeout`, even when its body was all read or it
-///   failed another way on the way. A request that fails its own checks is
+///   read that clock too. Every hop has a deadline, so every hop is timed.
+///   `send` uses the deadline as it is, and adds no time of its own, except
+///   that a hop's deadline is at most [`MAX_DURATION`] after its start: a
+///   later deadline acts as that cap, for every check the hop makes. A hop
+///   whose deadline is at or before its start fails as `timeout` in
+///   `prepare` and sends nothing. A hop that ends at or after its deadline,
+///   or at or after the cap, fails as `timeout`, even when its body was all
+///   read or it failed another way on the way. A request that fails its own checks is
 ///   the exception: it fails as `invalid_request` in `prepare`, however long
 ///   the checks took, so a step's `retry` never retries it.
 /// - `tls.ca_file` names a PEM file, resolved against the test file's
@@ -434,10 +435,9 @@ impl Executor {
     /// while a body decodes or while its frames keep coming. A hop that ends at
     /// or after its deadline, with `Ok` or a failure, still ran out of time,
     /// and reports a timeout too (see [`settle`]). Every hop has a deadline,
-    /// so every hop is timed. The timer is armed at the deadline, or at
-    /// [`MAX_DURATION`] after the hop's start if that is earlier, because
-    /// tokio's timer panics on an instant within 1 ms of the latest one the
-    /// clock can hold. No attempt lasts longer than that cap anyway.
+    /// so every hop is timed. The timer is armed at `deadline`, the hop's
+    /// own, which [`Executor::send`] has already capped at [`MAX_DURATION`]
+    /// after the hop's start.
     async fn exchange(
         &self,
         sending: Sending<'_>,
@@ -452,16 +452,12 @@ impl Executor {
         // when h2 takes it. Every move is on this hop's task.
         let marker = StageMarker::new();
         marker.set(FailureStage::Connect);
-        let wake = progress
-            .start
-            .checked_add(MAX_DURATION)
-            .map_or(deadline, |cap| cap.min(deadline));
         let hop = self.drive(sending, &marker, deadline, progress, jar);
         let mut hop = std::pin::pin!(hop);
         let outcome = tokio::select! {
             biased;
             outcome = &mut hop => outcome,
-            () = tokio::time::sleep_until(wake.into()) => {
+            () = tokio::time::sleep_until(deadline.into()) => {
                 // The hop isn't polled again, so the marker stays where its
                 // last poll left it.
                 return Err(timeout(marker.get()));
@@ -637,10 +633,12 @@ impl HttpExecutor for Executor {
         }
     }
 
-    /// Sends one hop, which ends by `deadline` (see [`Executor`]). A hop
-    /// never waits more than [`MAX_DURATION`], core's cap on an attempt's
-    /// timeout, after its start: a later deadline, even the latest instant
-    /// the clock can hold, times the hop out then.
+    /// Sends one hop, which ends by `deadline` (see [`Executor`]). The hop's
+    /// own deadline is `deadline`, or [`MAX_DURATION`], core's cap on an
+    /// attempt's timeout, after its start if that is earlier, even when
+    /// `deadline` is the latest instant the clock can hold. Every check reads
+    /// that one deadline, so an outcome reached at or after the cap is a
+    /// `timeout`, like one reached at or after `deadline`.
     async fn send(
         &self,
         session: &mut Session,
@@ -649,6 +647,16 @@ impl HttpExecutor for Executor {
     ) -> HttpHop {
         // The hop's start, on tokio's clock, the clock `deadline` is on.
         let mut progress = Progress::new();
+        // The hop's deadline: the caller's, or `MAX_DURATION` after the start
+        // if that is earlier, which no attempt's timeout exceeds. Every check
+        // below reads this one value: the entry check, `ready`'s, the pool's
+        // at hand-over, the timer and `settle`. The cap also keeps the timer
+        // armable: tokio's panics on an instant within 1 ms of the latest one
+        // the clock can hold.
+        let deadline = progress
+            .start
+            .checked_add(MAX_DURATION)
+            .map_or(deadline, |cap| cap.min(deadline));
         let sent = Arc::new(AtomicU64::new(0));
         let outcome = if session.owner != self.id {
             Err(Failure {
