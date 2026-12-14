@@ -284,18 +284,18 @@ pub(crate) enum Transport {
 ///   because sharing a pool never shares cookies.
 /// - `timeout` and `redirects` are core's. Core gives each `send` its
 ///   attempt's deadline, and follows redirects itself. A hop's deadline is
-///   an instant on tokio's clock, the one `tokio::time::Instant::now`
-///   reads, paused or not, so the timer core runs the executor with must
-///   read that clock too. Every hop has a deadline, so every hop is timed.
-///   `send` uses the deadline as it is, and adds no time of its own, except
-///   that a hop's deadline is at most [`MAX_DURATION`] after its start: a
-///   later deadline acts as that cap, for every check the hop makes. A hop
-///   whose deadline is at or before its start fails as `timeout` in
-///   `prepare` and sends nothing. A hop that ends at or after its deadline,
-///   or at or after the cap, fails as `timeout`, even when its body was all
-///   read or it failed another way on the way. A request that fails its own checks is
-///   the exception: it fails as `invalid_request` in `prepare`, however long
-///   the checks took, so a step's `retry` never retries it.
+///   an instant on tokio's clock, the one `tokio::time::Instant::now` reads,
+///   paused or not, so the timer core runs the executor with must read that
+///   clock too. Every hop has a deadline, so every hop is timed. `send` uses
+///   the deadline as it is, and adds no time of its own, except that a hop's
+///   deadline is at most [`MAX_DURATION`] after its start: a later deadline
+///   acts as that cap, for every check the hop makes. A hop whose deadline
+///   is at or before its start fails as `timeout` in `prepare` and sends
+///   nothing. A hop that ends at or after its deadline, or at or after the
+///   cap, fails as `timeout`, even when its body was all read or it failed
+///   another way on the way. A request that fails its own checks is the
+///   exception: it fails as `invalid_request` in `prepare`, however long the
+///   checks took, so a step's `retry` never retries it.
 /// - `tls.ca_file` names a PEM file, resolved against the test file's
 ///   directory, whose certificates are trusted as well as the system's
 ///   roots. It is read once, while building. `tls.insecure` accepts any
