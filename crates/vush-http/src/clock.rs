@@ -2,18 +2,18 @@
 //!
 //! A hop's deadline and timings are on tokio's clock ([`now`], [`since`]),
 //! read on the hop's runtime, as its timers are. The deadline comes from
-//! core as it is, capped at 30 days after the hop's start: an instant on
-//! the clock of the timer core runs the executor with. So that timer must
-//! read tokio's clock too, as [`now`] does; std's clock would put the two
-//! apart on a runtime whose clock a test paused. A connect's setup times
-//! and a connection's write-stall limit are on tokio's clock too, read on
-//! the runtime the connect runs on, that of the hop that started it, as
-//! their timers are. So a test that pauses a runtime's clock moves each
-//! read with its timers. A pool's idle times are on std's clock
+//! core as it is, an instant on the clock of the timer core runs the
+//! executor with, and `send` caps it at 30 days after the hop's start. So
+//! that timer must read tokio's clock too, as [`now`] does; std's clock
+//! would put the two apart on a runtime whose clock a test paused. A
+//! connect's setup times and a connection's write-stall limit are on tokio's
+//! clock too, read on the runtime the connect runs on, that of the hop that
+//! started it, as their timers are. So a test that pauses a runtime's clock
+//! moves each read with its timers. A pool's idle times are on std's clock
 //! ([`pool_now`]): a pool can serve hops on several runtimes, and a clock
 //! paused on one of them would otherwise age or freshen connections the
-//! others return. Outside a runtime whose clock a test paused, tokio's
-//! clock is std's, so the two agree.
+//! others return. Outside a runtime whose clock a test paused, tokio's clock
+//! is std's, so the two agree.
 
 use std::time::{Duration, Instant};
 
