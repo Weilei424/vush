@@ -26,10 +26,10 @@ use crate::common::{
     h2_head_with_te_gzip_split_inside_the_next_field, h2_no_error_reset_after_one_frame,
     h2_reset_after_one_frame, head_of_1_mb, head_of_len, head_of_the_buffer, header_values,
     http10_to_close, hundred_and_one_headers, hundred_headers, limited, malformed_chunk, method,
-    pairs, poll_once, refused_port, response, send, send_within, spawn_auto, spawn_body_stall,
-    spawn_h2_204_then_trailers, spawn_h2_204_with_open_data, spawn_h2_answers,
+    pairs, poll_once, refused_port, response, send, send_within, spawn_answer_on_cue, spawn_auto,
+    spawn_body_stall, spawn_h2_204_then_trailers, spawn_h2_204_with_open_data, spawn_h2_answers,
     spawn_h2_head_with_te, spawn_raw, spawn_silent_after_head, spawn_tls, stalled_body, trusting,
-    until, within,
+    until, until_woken, within,
 };
 
 #[tokio::test(flavor = "multi_thread")]
@@ -217,6 +217,33 @@ async fn a_deadline_at_the_clocks_end_times_out_at_the_cap() {
     let hop = expire(hop, MAX_DURATION).await;
     assert_eq!(failure(&hop), (FailureKind::Timeout, FailureStage::Headers));
     assert_eq!(hop.timing.total, MAX_DURATION);
+}
+
+/// Codex's case. The cap is the hop's deadline, not only its timer: a hop
+/// whose outcome is ready only past `MAX_DURATION` after its start is a
+/// `timeout`, even when the caller's deadline is later. Here the caller's
+/// deadline is 60 days on. The clock is frozen. Once the server has read the
+/// request, it answers a whole `200`, and the test waits until the response
+/// wakes the hop, without polling the hop. Then the clock moves on 30 days
+/// and a second, so the hop's outcome and its timer are ready in the same
+/// poll.
+#[tokio::test(start_paused = true)]
+async fn an_answer_past_the_cap_is_a_timeout() {
+    let _frozen = Frozen::new();
+    let mut server = spawn_answer_on_cue().await;
+    let executor = executor(HttpVersion::Auto);
+    let request = get(format!("http://{}/", server.addr));
+    let mut session = executor.new_session();
+    let sixty_days = Duration::from_secs(60 * 24 * 60 * 60);
+    let mut hop = pin!(executor.send(&mut session, &request, within(sixty_days)));
+    until(&mut hop, server.head_read()).await;
+    server.answer();
+    until_woken(&mut hop).await;
+    let past_the_cap = MAX_DURATION + Duration::from_secs(1);
+    tokio::time::advance(past_the_cap).await;
+    let hop = hop.await;
+    assert_eq!(failure(&hop), (FailureKind::Timeout, FailureStage::Body));
+    assert_eq!(hop.timing.total, past_the_cap);
 }
 
 /// The clock is frozen, and moves to the hop's deadline once the server has
