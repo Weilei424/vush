@@ -2,10 +2,10 @@
 //!
 //! A hop's deadline and timings are on tokio's clock ([`now`], [`since`]),
 //! read on the hop's runtime, as its timers are. The deadline comes from
-//! core as it is: an instant on the clock of the timer core runs the
-//! executor with. So that timer must read tokio's clock too, as [`now`]
-//! does; std's clock would put the two apart on a runtime whose clock a
-//! test paused. A connect's setup times
+//! core as it is, capped at 30 days after the hop's start: an instant on
+//! the clock of the timer core runs the executor with. So that timer must
+//! read tokio's clock too, as [`now`] does; std's clock would put the two
+//! apart on a runtime whose clock a test paused. A connect's setup times
 //! and a connection's write-stall limit are on tokio's clock too, read on
 //! the runtime the connect runs on, that of the hop that started it, as
 //! their timers are. So a test that pauses a runtime's clock moves each
