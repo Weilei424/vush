@@ -27,7 +27,7 @@ impl ScenarioRunner {
             .scenarios()
             .get(scenario)
             .ok_or(RunnerError::NoScenario)?;
-        let table = build(found, scenario, plan.base_url())?;
+        let table = build(found, scenario)?;
         Ok(Self {
             plan,
             index: scenario,
@@ -80,8 +80,14 @@ impl ScenarioRunner {
     ///   the clock that executor reads, tokio's for `vush_http`: every
     ///   deadline the runner gives `send` is an instant on `timer`'s clock.
     ///   The runner can't check any of these: a session from another
-    ///   executor fails `send` as `invalid_request`. P3.1 reads nothing else
-    ///   of `iteration`.
+    ///   executor fails `send` as `invalid_request`.
+    /// - **References.** A request's `${...}` references read the user's
+    ///   variables, `iteration.scopes` and `iteration.vu`. The whole request
+    ///   is built before its first attempt, and every retry sends that same
+    ///   request. A step that reads a name with no value, or a `null` as
+    ///   text, fails as `unset_variable`: nothing is sent, and its report has
+    ///   no record. The plan's `base_url` is read only for a request that
+    ///   uses `path`.
     /// - **Reports.** `sink` is called synchronously, once for each request
     ///   step that started, as soon as the step is judged and before the
     ///   next step starts. `wait` and `repeat` aren't reported. A sink must
@@ -116,18 +122,10 @@ impl ScenarioRunner {
         &self,
         executor: &E,
         timer: &T,
-        iteration: Iteration<'_, E::Session>,
+        mut iteration: Iteration<'_, E::Session>,
         sink: &mut S,
     ) -> IterationEnd {
-        walk(
-            self,
-            executor,
-            timer,
-            &mut iteration.user.session,
-            sink,
-            None,
-        )
-        .await
+        walk(self, executor, timer, &mut iteration, sink, None).await
     }
 
     /// The step table, for the walk.
