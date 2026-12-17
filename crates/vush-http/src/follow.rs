@@ -5,7 +5,6 @@ use url::Url;
 use vush_core::protocol::http::{HttpBody, HttpRequest, HttpResponse, RequestUrl};
 use vush_core::protocol::{Failure, FailureKind, FailureStage};
 
-use crate::json::within_depth;
 use crate::prepare::{fits_with_host, request_url, wire_uri};
 use crate::text;
 
@@ -102,7 +101,7 @@ pub(crate) fn follow(
     // that `send` would refuse is refused before the clone.
     if !drop_body
         && let Some(HttpBody::Json(value)) = &request.body
-        && !within_depth(value)
+        && !value.within_depth()
     {
         return Err(invalid(text::REDIRECT_JSON_TOO_DEEP));
     }
