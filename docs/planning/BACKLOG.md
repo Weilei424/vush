@@ -574,7 +574,7 @@
   - [x] One JSON number rule in core (plan Task 2).
   - [x] References in requests, and `unset_variable` (plan Task 3).
   - [x] `extract` from headers, and how variables are written and cleared (plan Task 4).
-  - [ ] The JSON reader, and `extract` from JSON (plan Task 5).
+  - [x] The JSON reader, and `extract` from JSON (plan Task 5).
   - [ ] The token flow and user isolation over the real executor (plan Task 6).
   - [ ] Documents (plan Task 7).
   - [ ] CI green on all four runners after the user pushes (plan Task 8).
