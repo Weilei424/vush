@@ -4,6 +4,7 @@ mod attempt;
 mod build;
 mod failure;
 mod inputs;
+mod render;
 mod report;
 mod request;
 mod scenario;
