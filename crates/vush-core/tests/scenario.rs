@@ -171,8 +171,7 @@ fn check_json(request: &mut RequestStep) {
     }];
 }
 
-/// Adds an `extract` from a header, which can run, and one from the JSON
-/// body, which can't yet, to `request`.
+/// Adds an `extract` from a header and one from the JSON body to `request`.
 fn extract(request: &mut RequestStep) {
     request.extract = vec![
         Extraction {
@@ -201,11 +200,6 @@ fn each_unsupported_feature_is_refused_at_its_path() {
             Unsupported::JsonChecks,
             format!("{S}.request.expect.json"),
         ),
-        (
-            with(get("/a"), extract),
-            Unsupported::Extract,
-            format!("{S}.request.extract"),
-        ),
         (if_step(), Unsupported::If, format!("{S}.if")),
     ];
     for (step, feature, path) in rows {
@@ -229,7 +223,6 @@ fn only_the_first_refusal_in_plan_order_is_reported() {
     let all = with(get("/a"), |r| {
         r.expect.body_contains = Some(tpl("ok"));
         check_json(r);
-        extract(r);
     });
     assert_eq!(
         refused(vec![all.clone()]),
@@ -238,9 +231,9 @@ fn only_the_first_refusal_in_plan_order_is_reported() {
             format!("{S}.request.expect.body_contains")
         )
     );
-    let last_two = with(all.clone(), |r| r.expect.body_contains = None);
+    let last = with(all.clone(), |r| r.expect.body_contains = None);
     assert_eq!(
-        refused(vec![last_two]),
+        refused(vec![last]),
         (Unsupported::JsonChecks, format!("{S}.request.expect.json"))
     );
     assert_eq!(
@@ -262,16 +255,6 @@ fn refusals_show_their_path_and_no_value() {
     const CANARY: &str = "CANARY";
     const S: &str = "scenarios[0].steps[0]";
     let rows: Vec<(Step, &str, String)> = vec![
-        (
-            with(get("/a"), |r| {
-                r.extract = vec![Extraction {
-                    var: CANARY.to_owned(),
-                    source: ExtractSource::JsonPath("$.CANARY".parse().unwrap()),
-                }];
-            }),
-            "`extract`",
-            format!("{S}.request.extract"),
-        ),
         (
             with(get("/a"), |r| r.expect.body_contains = Some(tpl(CANARY))),
             "`expect.body_contains`",
@@ -323,6 +306,7 @@ fn a_scenario_with_nothing_unsupported_builds() {
         ),
         header_step("Bearer ${env.TOKEN}"),
         get_path("/${vu.id}"),
+        with(header_step("Bearer ${token}"), extract),
     ];
     let built = ScenarioRunner::new(
         plan(Some("http://${env.HOST}"), vec![scenario(steps.clone())]),
@@ -330,7 +314,7 @@ fn a_scenario_with_nothing_unsupported_builds() {
     );
     assert_eq!(
         format!("{:?}", built.unwrap()),
-        "ScenarioRunner { scenario: 0, steps: 8 }"
+        "ScenarioRunner { scenario: 0, steps: 9 }"
     );
     let mut second = scenario(vec![get("/a")]);
     second.name = "s1".to_owned();
