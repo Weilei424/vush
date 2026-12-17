@@ -572,7 +572,7 @@
     - **`Debug`.** `JsonValue` shows only kinds and counts, no longer object keys and booleans as P2.1 allowed, because they can now come from a response.
   - [x] One JSON writer in core, and a `Debug` that hides response data (plan Task 1).
   - [x] One JSON number rule in core (plan Task 2).
-  - [ ] References in requests, and `unset_variable` (plan Task 3).
+  - [x] References in requests, and `unset_variable` (plan Task 3).
   - [ ] `extract` from headers, and how variables are written and cleared (plan Task 4).
   - [ ] The JSON reader, and `extract` from JSON (plan Task 5).
   - [ ] The token flow and user isolation over the real executor (plan Task 6).
