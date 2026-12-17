@@ -10,10 +10,9 @@ use vush_core::plan::{
     MAX_REQUEST_HEADERS, expects_100_continue, has_http_scheme_prefix, is_host_and_port,
 };
 use vush_core::protocol::http::{HttpBody, HttpRequest, RequestUrl};
-use vush_core::protocol::{Failure, FailureKind, FailureStage};
+use vush_core::protocol::{Failure, FailureKind, FailureStage, Unencodable};
 
 use crate::cookie::Target;
-use crate::json::Unencodable;
 use crate::text;
 
 /// The `User-Agent` sent unless the request sets its own.
@@ -263,14 +262,14 @@ pub(crate) fn prepare(request: &HttpRequest) -> Result<Prepared, Failure> {
     let (body, content_type) = match &request.body {
         None => (Vec::new(), None),
         Some(HttpBody::Json(value)) => {
-            let mut out = Vec::new();
-            crate::json::encode(value, &mut out).map_err(|problem| {
+            let mut out = String::new();
+            value.write_compact(&mut out).map_err(|problem| {
                 invalid(match problem {
                     Unencodable::NonFinite => text::JSON_NOT_FINITE,
                     Unencodable::TooDeep => text::JSON_TOO_DEEP,
                 })
             })?;
-            (out, Some("application/json"))
+            (out.into_bytes(), Some("application/json"))
         }
         Some(HttpBody::Text(text)) => (text.as_bytes().to_vec(), Some("text/plain; charset=utf-8")),
         Some(HttpBody::Form(fields)) => (
@@ -1243,11 +1242,11 @@ mod tests {
             "k".into(),
             JsonValue::Number(JsonNumber::UInt(u64::MAX)),
         )]);
-        let mut want = Vec::new();
-        crate::json::encode(&value, &mut want).unwrap();
+        let mut want = String::new();
+        value.write_compact(&mut want).unwrap();
         let mut r = absolute("https://h/");
         r.body = Some(HttpBody::Json(value));
-        assert_eq!(prepare(&r).unwrap().body.as_ref(), want.as_slice());
+        assert_eq!(prepare(&r).unwrap().body.as_ref(), want.as_bytes());
 
         r.body = Some(HttpBody::Text("héllo".into()));
         assert_eq!(prepare(&r).unwrap().body.as_ref(), "héllo".as_bytes());
