@@ -1,14 +1,15 @@
-//! One request step: building its request, sending it with [`run_step`] and
-//! judging the result.
+//! One request step: building its request, sending it with [`run_step`],
+//! judging the result, and writing or clearing the variables it extracts.
 
 use std::time::Instant;
 
-use crate::plan::{Body, RequestStep, RequestTarget, StatusMatch, Template};
+use crate::plan::{Body, Extraction, RequestStep, RequestTarget, StatusMatch, Template};
 use crate::protocol::http::{HttpBody, HttpExecutor, HttpRequest, RequestUrl};
-use crate::protocol::{Outcome, StepRecord};
+use crate::protocol::{JsonValue, Outcome, StepRecord};
 
+use super::extract::extract;
 use super::failure::StepFailure;
-use super::inputs::Iteration;
+use super::inputs::{Iteration, Variables};
 use super::render::{self, Unset, Values};
 use super::scenario::ScenarioRunner;
 use super::step::{StepPolicy, StepResult, Timer, run_step};
@@ -23,9 +24,17 @@ use super::step::{StepPolicy, StepResult, Timer, run_step};
 /// sends that same request. When a reference in it has no value, the step
 /// fails as `unset_variable`: nothing is sent, and there is no record.
 ///
+/// A step whose status passed then takes its `extract` values from the last
+/// attempt's response. With no response kept to take them from, it fails as
+/// `extract`.
+///
 /// `deadline` is the limit the whole step keeps to, or `None` for no limit.
 /// A failure of a step the limit cut short is `deadline`, whatever the
 /// judging found. A step that passed stays passed.
+///
+/// A step that passes writes every variable it extracts, and one that fails,
+/// for any reason, clears them all. Both happen after the step's last wait,
+/// so a future dropped before it ends changes no variable.
 pub(super) async fn run_request<E: HttpExecutor, T: Timer>(
     runner: &ScenarioRunner,
     executor: &E,
@@ -40,7 +49,9 @@ pub(super) async fn run_request<E: HttpExecutor, T: Timer>(
         scopes: iteration.scopes,
     };
     let Ok(request) = build(step, runner.plan().base_url(), &values) else {
-        return (None, Some(StepFailure::UnsetVariable));
+        let failed = Err(StepFailure::UnsetVariable);
+        let variables = &mut iteration.user.variables;
+        return (None, write_or_clear(variables, &step.extract, failed));
     };
     let policy = StepPolicy {
         timeout: step.timeout,
@@ -54,15 +65,48 @@ pub(super) async fn run_request<E: HttpExecutor, T: Timer>(
         response,
         cut_short,
     } = run_step(executor, timer, session, request, &policy).await;
-    drop(response);
-    let failure = judge(&record, &step.expect.status).map(|failure| {
+    let taken = match (judge(&record, &step.expect.status), &response) {
+        (Some(failure), _) => Err(failure),
+        (None, _) if step.extract.is_empty() => Ok(Vec::new()),
+        (None, Some(response)) => {
+            let limit = runner.scenario().limits.max_variable_size.0;
+            extract(&step.extract, response, limit)
+        }
+        (None, None) => Err(StepFailure::Extract),
+    };
+    let taken = taken.map_err(|failure| {
         if cut_short {
             StepFailure::Deadline
         } else {
             failure
         }
     });
+    let failure = write_or_clear(&mut iteration.user.variables, &step.extract, taken);
     (Some(record), failure)
+}
+
+/// Ends a step that extracts `extractions`: writes the value `taken` holds
+/// for each, in their order, or clears all of them when the step failed. It
+/// gives why the step failed, if it did.
+fn write_or_clear(
+    variables: &mut Variables,
+    extractions: &[Extraction],
+    taken: Result<Vec<JsonValue>, StepFailure>,
+) -> Option<StepFailure> {
+    match taken {
+        Ok(values) => {
+            for (extraction, value) in extractions.iter().zip(values) {
+                variables.set(extraction.var.as_str(), value);
+            }
+            None
+        }
+        Err(failure) => {
+            for extraction in extractions {
+                variables.remove(&extraction.var);
+            }
+            Some(failure)
+        }
+    }
 }
 
 /// The request `step` sends, with every reference filled in from `values`.
