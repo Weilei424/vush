@@ -9,10 +9,10 @@ use std::task::{Context, Poll, Wake, Waker};
 use std::time::{Duration, Instant};
 
 use vush_core::plan::{
-    Body, ClosedStop, ClosedVusLoad, Comparison, Condition, Expect, ExtractSource, Extraction,
-    HttpSettings, IfStep, JsonAssertion, JsonNumber, JsonTemplate, LoadModel, PlanDraft,
-    RepeatStep, RequestStep, RequestTarget, ResourceLimits, RetryPolicy, Scenario, StatePolicy,
-    StatusMatch, Step, Template, VarRef, WorkloadPlan,
+    Body, ByteSize, ClosedStop, ClosedVusLoad, Comparison, Condition, Expect, ExtractSource,
+    Extraction, HttpSettings, IfStep, JsonAssertion, JsonNumber, JsonTemplate, LoadModel,
+    PlanDraft, RepeatStep, RequestStep, RequestTarget, ResourceLimits, RetryPolicy, Scenario,
+    StatePolicy, StatusMatch, Step, Template, VarRef, WorkloadPlan,
 };
 use vush_core::protocol::http::{
     HttpBody, HttpExecutor, HttpHop, HttpRequest, HttpResponse, RequestUrl, WireVersion,
@@ -25,6 +25,8 @@ use vush_core::runner::{
     Unsupported, UserState, Variables, Vu,
 };
 
+#[path = "scenario/extraction.rs"]
+mod extraction;
 #[path = "scenario/variables.rs"]
 mod variables;
 
@@ -169,12 +171,19 @@ fn check_json(request: &mut RequestStep) {
     }];
 }
 
-/// Adds an `extract` from a header to `request`.
+/// Adds an `extract` from a header, which can run, and one from the JSON
+/// body, which can't yet, to `request`.
 fn extract(request: &mut RequestStep) {
-    request.extract = vec![Extraction {
-        var: "token".to_owned(),
-        source: ExtractSource::Header("X-Token".to_owned()),
-    }];
+    request.extract = vec![
+        Extraction {
+            var: "etag".to_owned(),
+            source: ExtractSource::Header("ETag".to_owned()),
+        },
+        Extraction {
+            var: "token".to_owned(),
+            source: ExtractSource::JsonPath("$.token".parse().unwrap()),
+        },
+    ];
 }
 
 #[test]
@@ -257,7 +266,7 @@ fn refusals_show_their_path_and_no_value() {
             with(get("/a"), |r| {
                 r.extract = vec![Extraction {
                     var: CANARY.to_owned(),
-                    source: ExtractSource::Header(CANARY.to_owned()),
+                    source: ExtractSource::JsonPath("$.CANARY".parse().unwrap()),
                 }];
             }),
             "`extract`",
@@ -394,6 +403,22 @@ enum Reply {
 
 /// A hop that took `took` and ended with a `status` response.
 fn ok(status: u16, took: Duration) -> Reply {
+    responded(status, Vec::new(), "", took)
+}
+
+/// A hop that took no time and ended with a `status` response that has
+/// `headers` and `body`.
+fn answer(status: u16, headers: &[(&str, &str)], body: &str) -> Reply {
+    let headers = headers
+        .iter()
+        .map(|(name, value)| ((*name).to_owned(), value.as_bytes().to_vec()))
+        .collect();
+    responded(status, headers, body, Duration::ZERO)
+}
+
+/// A hop that took `took` and ended with a `status` response that has
+/// `headers`, whose values are raw bytes, and `body`.
+fn responded(status: u16, headers: Vec<(String, Vec<u8>)>, body: &str, took: Duration) -> Reply {
     Reply::Hop(HttpHop {
         timing: HopTiming {
             to_headers: None,
@@ -405,8 +430,8 @@ fn ok(status: u16, took: Duration) -> Reply {
         outcome: Ok(HttpResponse {
             status,
             version: WireVersion::Http11,
-            headers: Vec::new(),
-            body: Vec::new(),
+            headers,
+            body: body.as_bytes().to_vec(),
             truncated: false,
         }),
     })
