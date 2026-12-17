@@ -571,7 +571,7 @@
     - **The size limit.** `max_variable_size` is enforced here, moved from P3.6, and counts a value's bytes as the response sent them.
     - **`Debug`.** `JsonValue` shows only kinds and counts, no longer object keys and booleans as P2.1 allowed, because they can now come from a response.
   - [x] One JSON writer in core, and a `Debug` that hides response data (plan Task 1).
-  - [ ] One JSON number rule in core (plan Task 2).
+  - [x] One JSON number rule in core (plan Task 2).
   - [ ] References in requests, and `unset_variable` (plan Task 3).
   - [ ] `extract` from headers, and how variables are written and cleared (plan Task 4).
   - [ ] The JSON reader, and `extract` from JSON (plan Task 5).
