@@ -2,10 +2,12 @@
 //!
 //! Everything in it is resolved: no template is left. Query pairs, form pairs
 //! and a JSON body are not encoded yet, and the executor encodes them. A URL,
-//! whether `Absolute` or `Joined`'s base and path, is used as given. Phase 3
-//! decides how substituted values are encoded inside a `path` or `url`. The
-//! executor checks the URL, the scheme and the headers before anything is
-//! sent.
+//! whether `Absolute` or `Joined`'s base and path, is used as given: the
+//! values of its `${...}` references are already in it. In a `path`, each is
+//! percent-encoded unless it starts the template. In a `url` or `base_url`,
+//! each is percent-encoded once the URL's path, query or fragment has
+//! started. The executor checks the URL, the scheme and the headers before
+//! anything is sent.
 //!
 //! `Debug` never shows a URL or any part of one, a header, query or form
 //! value, a JSON string or number, or body bytes. It shows the method, names
