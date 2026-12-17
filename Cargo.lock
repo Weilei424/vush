@@ -1239,6 +1239,9 @@ dependencies = [
 [[package]]
 name = "vush-core"
 version = "0.1.0"
+dependencies = [
+ "serde_json",
+]
 
 [[package]]
 name = "vush-http"
