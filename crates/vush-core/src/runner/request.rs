@@ -3,40 +3,52 @@
 
 use std::time::Instant;
 
-use crate::plan::{Body, JsonTemplate, RequestStep, RequestTarget, StatusMatch, Template};
+use crate::plan::{Body, RequestStep, RequestTarget, StatusMatch, Template};
 use crate::protocol::http::{HttpBody, HttpExecutor, HttpRequest, RequestUrl};
-use crate::protocol::{JsonValue, Outcome, StepRecord};
+use crate::protocol::{Outcome, StepRecord};
 
-use super::build::text;
 use super::failure::StepFailure;
+use super::inputs::Iteration;
+use super::render::{self, Unset, Values};
+use super::scenario::ScenarioRunner;
 use super::step::{StepPolicy, StepResult, Timer, run_step};
 
-/// Runs request step `step`: builds its request, sends it with [`run_step`]
-/// on `executor`, `timer` and `session`, and judges its last attempt. It
-/// gives the step's record and why it failed, if it did. The response is
-/// dropped before it returns.
+/// Runs request step `step` of `runner`'s scenario: builds its request from
+/// `iteration`'s values, sends it with [`run_step`] on `executor`, `timer`
+/// and the user's session, and judges its last attempt. It gives the step's
+/// record and why it failed, if it did. The response is dropped before it
+/// returns.
 ///
-/// `base` is the plan's `base_url`, which a `path` joins to, `redirects` is
-/// the scenario's `http.redirects`, and `deadline` is the limit the whole
-/// step keeps to, or `None` for no limit. A failure of a step the limit cut
-/// short is `deadline`, whatever the judging found. A step that passed stays
-/// passed.
+/// The whole request is built before the first attempt, and every retry
+/// sends that same request. When a reference in it has no value, the step
+/// fails as `unset_variable`: nothing is sent, and there is no record.
+///
+/// `deadline` is the limit the whole step keeps to, or `None` for no limit.
+/// A failure of a step the limit cut short is `deadline`, whatever the
+/// judging found. A step that passed stays passed.
 pub(super) async fn run_request<E: HttpExecutor, T: Timer>(
+    runner: &ScenarioRunner,
     executor: &E,
     timer: &T,
-    session: &mut E::Session,
+    iteration: &mut Iteration<'_, E::Session>,
     step: &RequestStep,
-    base: Option<&Template>,
-    redirects: u32,
     deadline: Option<Instant>,
-) -> (StepRecord, Option<StepFailure>) {
+) -> (Option<StepRecord>, Option<StepFailure>) {
+    let values = Values {
+        vu: iteration.vu,
+        user: &iteration.user.variables,
+        scopes: iteration.scopes,
+    };
+    let Ok(request) = build(step, runner.plan().base_url(), &values) else {
+        return (None, Some(StepFailure::UnsetVariable));
+    };
     let policy = StepPolicy {
         timeout: step.timeout,
-        redirects,
+        redirects: runner.scenario().http.redirects,
         retry: step.retry.clone(),
         deadline,
     };
-    let request = build(step, base);
+    let session = &mut iteration.user.session;
     let StepResult {
         record,
         response,
@@ -50,57 +62,51 @@ pub(super) async fn run_request<E: HttpExecutor, T: Timer>(
             failure
         }
     });
-    (record, failure)
+    (Some(record), failure)
 }
 
-/// The request `step` sends. Building a runner refused every reference, so
-/// each template's text is used as written. A `path` always has a `base`:
-/// the plan requires a `base_url` for a `path`, and building a runner
-/// refuses a `base_url` with a reference when a request uses `path`.
-fn build(step: &RequestStep, base: Option<&Template>) -> HttpRequest {
+/// The request `step` sends, with every reference filled in from `values`.
+/// `base` is the plan's `base_url`, which only a `path` joins to, so a
+/// missing value in it fails no other step. A `path` always has a `base`:
+/// the plan requires a `base_url` for one.
+fn build(
+    step: &RequestStep,
+    base: Option<&Template>,
+    values: &Values<'_>,
+) -> Result<HttpRequest, Unset> {
     let url = match &step.target {
-        RequestTarget::Url(url) => RequestUrl::Absolute(text(url)),
+        RequestTarget::Url(url) => RequestUrl::Absolute(render::url(url, values)?),
         RequestTarget::Path(path) => RequestUrl::Joined {
-            base: base.map(text).unwrap_or_default(),
-            path: text(path),
+            base: base
+                .map(|base| render::url(base, values))
+                .transpose()?
+                .unwrap_or_default(),
+            path: render::path(path, values)?,
         },
     };
-    HttpRequest {
+    let body = match &step.body {
+        Some(Body::Json(json)) => Some(HttpBody::Json(render::json(json, values)?)),
+        Some(Body::Text(text)) => Some(HttpBody::Text(render::text(text, values)?)),
+        Some(Body::Form(fields)) => Some(HttpBody::Form(pairs(fields, values)?)),
+        None => None,
+    };
+    Ok(HttpRequest {
         method: step.method.clone(),
         url,
-        query: pairs(&step.query),
-        headers: pairs(&step.headers),
-        body: step.body.as_ref().map(|body| match body {
-            Body::Json(json) => HttpBody::Json(json_value(json)),
-            Body::Text(body) => HttpBody::Text(text(body)),
-            Body::Form(fields) => HttpBody::Form(pairs(fields)),
-        }),
-    }
+        query: pairs(&step.query, values)?,
+        headers: pairs(&step.headers, values)?,
+        body,
+    })
 }
 
-fn pairs(pairs: &[(String, Template)]) -> Vec<(String, String)> {
+fn pairs(
+    pairs: &[(String, Template)],
+    values: &Values<'_>,
+) -> Result<Vec<(String, String)>, Unset> {
     pairs
         .iter()
-        .map(|(name, value)| (name.clone(), text(value)))
+        .map(|(name, value)| Ok((name.clone(), render::text(value, values)?)))
         .collect()
-}
-
-/// A `json` body as a value. It recurses as deep as the plan's own checks
-/// did, so the plan's nesting bound covers it.
-fn json_value(json: &JsonTemplate) -> JsonValue {
-    match json {
-        JsonTemplate::Null => JsonValue::Null,
-        JsonTemplate::Bool(value) => JsonValue::Bool(*value),
-        JsonTemplate::Number(number) => JsonValue::Number(*number),
-        JsonTemplate::String(value) => JsonValue::String(text(value)),
-        JsonTemplate::Array(items) => JsonValue::Array(items.iter().map(json_value).collect()),
-        JsonTemplate::Object(members) => JsonValue::Object(
-            members
-                .iter()
-                .map(|(key, value)| (key.clone(), json_value(value)))
-                .collect(),
-        ),
-    }
 }
 
 /// Judges a step by its last attempt's outcome: a response whose status
