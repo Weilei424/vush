@@ -36,8 +36,9 @@ pub struct UserState<S> {
     /// `HttpExecutor::new_session`.
     pub session: S,
     /// The user's own variables, which `${x}` reads: the names that
-    /// `vu_setup`, `steps` and `vu_teardown` extract. Phase 4 keeps or
-    /// restores them by `state`.
+    /// `vu_setup`, `steps` and `vu_teardown` extract. A step that passes
+    /// writes the names it extracts, and one that fails removes them. Phase 4
+    /// keeps or restores them by `state`.
     pub variables: Variables,
 }
 
@@ -65,8 +66,8 @@ pub struct Scopes<'a> {
     pub scenario: &'a Variables,
 }
 
-/// Names, each with a typed value. References read a value by its name, and
-/// [`Variables::set`] writes one.
+/// Names, each with a typed value. References read a value by its name,
+/// [`Variables::set`] writes one, and [`Variables::remove`] clears one.
 #[derive(Clone, Default, PartialEq)]
 pub struct Variables {
     map: BTreeMap<String, JsonValue>,
@@ -87,6 +88,12 @@ impl Variables {
     /// check the value's size.
     pub fn set(&mut self, name: impl Into<String>, value: JsonValue) {
         self.map.insert(name.into(), value);
+    }
+
+    /// Takes `name` and its value out, so a reference to it finds no value.
+    /// A name that isn't set changes nothing.
+    pub fn remove(&mut self, name: &str) {
+        self.map.remove(name);
     }
 
     /// How many names are set.
@@ -156,6 +163,15 @@ mod tests {
         variables.set("id", JsonValue::Null);
         assert_eq!(variables.get("id"), Some(&JsonValue::Null));
         assert_eq!(variables.len(), 2);
+    }
+
+    #[test]
+    fn a_removed_name_has_no_value() {
+        let mut variables = sample();
+        variables.remove("token");
+        variables.remove("nope");
+        assert_eq!(variables.get("token"), None);
+        assert_eq!(variables.len(), 1);
     }
 
     #[test]
