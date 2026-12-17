@@ -3,14 +3,24 @@
 
 use super::*;
 
-/// `step`, which also extracts `var` from the header `header`.
-fn takes(step: Step, var: &str, header: &str) -> Step {
+/// `step`, which also extracts `var` from `source`.
+fn extracting(step: Step, var: &str, source: ExtractSource) -> Step {
     with(step, |r| {
         r.extract.push(Extraction {
             var: var.to_owned(),
-            source: ExtractSource::Header(header.to_owned()),
+            source,
         });
     })
+}
+
+/// `step`, which also extracts `var` from the header `header`.
+fn takes(step: Step, var: &str, header: &str) -> Step {
+    extracting(step, var, ExtractSource::Header(header.to_owned()))
+}
+
+/// `step`, which also extracts `var` from `path` in the JSON body.
+fn reads(step: Step, var: &str, path: &str) -> Step {
+    extracting(step, var, ExtractSource::JsonPath(path.parse().unwrap()))
 }
 
 /// `step`, which also extracts `t` from `X-Token`.
@@ -48,6 +58,29 @@ fn old() -> UserState<()> {
 /// A `200` whose `X-Token` is `token`.
 fn token(token: &str) -> Reply {
     answer(200, &[("x-token", token)], "")
+}
+
+/// `reply`, with its response changed by `change`.
+fn altered(reply: Reply, change: impl FnOnce(&mut HttpResponse)) -> Reply {
+    let Reply::Hop(mut hop) = reply else {
+        panic!("not a hop");
+    };
+    change(hop.outcome.as_mut().expect("the hop has a response"));
+    Reply::Hop(hop)
+}
+
+/// A `POST` to `/p` with the `json` body `members`, whose values are
+/// templates.
+fn post_json(members: &[(&str, &str)]) -> Step {
+    with(get("/p"), |r| {
+        r.method = "POST".parse().unwrap();
+        r.body = Some(Body::Json(JsonTemplate::Object(
+            members
+                .iter()
+                .map(|(key, value)| ((*key).to_owned(), JsonTemplate::String(tpl(value))))
+                .collect(),
+        )));
+    })
 }
 
 /// Runs the iteration numbered `iteration` of user 1, whose state is `user`,
@@ -344,4 +377,163 @@ fn dropping_an_iteration_changes_no_variable() {
     drop(future);
     assert_eq!(fake.paths(), ["/a", "/b"]);
     assert_eq!(user.variables.get("t"), Some(&s("old")));
+}
+
+#[test]
+fn json_values_keep_their_type() {
+    let names = ["s", "n", "b", "l", "o", "z"];
+    let first = names.iter().fold(get("/a"), |step, name| {
+        reads(step, name, &format!("$.{name}"))
+    });
+    let references = names.map(|name| format!("${{{name}}}"));
+    let members: Vec<(&str, &str)> = names
+        .into_iter()
+        .zip(references.iter().map(String::as_str))
+        .collect();
+    let runner = runner(vec![first, post_json(&members), header_step("${z}")]);
+    let body = r#"{"s":"a","n":7,"b":true,"l":[1],"o":{"k":1},"z":null}"#;
+    let fake = Fake::new(vec![answer(200, &[], body), ok(200, Duration::ZERO)]);
+    let (end, reports) = run_first(&runner, &fake, &fake.timer(), &mut old());
+
+    let int = |value| JsonValue::Number(JsonNumber::Int(value));
+    let sent = [
+        ("s", s("a")),
+        ("n", int(7)),
+        ("b", JsonValue::Bool(true)),
+        ("l", JsonValue::Array(vec![int(1)])),
+        ("o", JsonValue::Object(vec![("k".to_owned(), int(1))])),
+        ("z", JsonValue::Null),
+    ];
+    let sent = sent.map(|(key, value)| (key.to_owned(), value)).to_vec();
+    let requests = fake.requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(
+        requests[1].body,
+        Some(HttpBody::Json(JsonValue::Object(sent)))
+    );
+    assert_eq!(
+        failures(&reports),
+        [None, None, Some(StepFailure::UnsetVariable)]
+    );
+    assert_eq!(ending(end), Some((2, StepFailure::UnsetVariable)));
+}
+
+#[test]
+fn json_that_cant_be_extracted_fails_the_step() {
+    let runner = runner(vec![reads(get("/a"), "t", "$.a")]);
+    let rows: [(&str, &[u8]); 5] = [
+        ("an empty body", b""),
+        ("HTML", b"<html>"),
+        ("a compressed body", &[0x1f, 0x8b]),
+        ("a missing field", br#"{"b":1}"#),
+        ("an integer over 64 bits", br#"{"a":18446744073709551616}"#),
+    ];
+    for (case, body) in rows {
+        let reply = altered(answer(200, &[], ""), |r| r.body = body.to_vec());
+        let fake = Fake::new(vec![reply]);
+        let mut user = old();
+        let (end, reports) = run_first(&runner, &fake, &fake.timer(), &mut user);
+        assert_eq!(failures(&reports), [Some(StepFailure::Extract)], "{case}");
+        assert!(reports[0].record.is_some(), "{case}");
+        assert_eq!(ending(end), Some((0, StepFailure::Extract)), "{case}");
+        assert_eq!(user.variables.get("t"), None, "{case}");
+    }
+}
+
+#[test]
+fn a_cut_body_is_truncated_for_json_only() {
+    let json = |step| reads(step, "a", "$.a");
+    let rows = [
+        ("JSON", json(get("/a")), Some(StepFailure::Truncated)),
+        ("a header", takes_t(get("/a")), None),
+        (
+            "a missing header, then JSON",
+            json(takes(get("/a"), "x", "X-Missing")),
+            Some(StepFailure::Extract),
+        ),
+        (
+            "JSON, then a missing header",
+            takes(json(get("/a")), "x", "X-Missing"),
+            Some(StepFailure::Truncated),
+        ),
+    ];
+    for (case, step, failure) in rows {
+        let runner = runner(vec![step]);
+        let reply = answer(200, &[("x-token", "new")], r#"{"a":1}"#);
+        let fake = Fake::new(vec![altered(reply, |r| r.truncated = true)]);
+        let (_, reports) = run_first(&runner, &fake, &fake.timer(), &mut old());
+        assert_eq!(failures(&reports), [failure], "{case}");
+    }
+}
+
+#[test]
+fn a_step_can_extract_from_both() {
+    let first = reads(get("/a"), "a", "$.a");
+    let first = reads(takes_t(first), "b", "$.b");
+    let runner = runner(vec![first, header_step("${t} ${a} ${b}")]);
+    let fake = Fake::new(vec![
+        answer(
+            200,
+            &[("x-token", "header")],
+            r#"{"b":"second","a":"first"}"#,
+        ),
+        ok(200, Duration::ZERO),
+    ]);
+    let (end, _) = run_first(&runner, &fake, &fake.timer(), &mut old());
+    assert_eq!(end, IterationEnd::Completed);
+    assert_eq!(authorizations(&fake), ["header first second"]);
+}
+
+#[test]
+fn a_json_value_at_the_size_limit_is_kept() {
+    let mut found = scenario(vec![reads(get("/a"), "t", "$")]);
+    found.limits.max_variable_size = ByteSize(8);
+    let runner = ScenarioRunner::new(plan(None, vec![found]), 0).unwrap();
+    let one = JsonValue::Object(vec![(
+        "a".to_owned(),
+        JsonValue::Number(JsonNumber::Int(1)),
+    )]);
+    let rows = [
+        (r#"{"a": 1}"#, None, Some(one)),
+        (r#"{"a": 10}"#, Some(StepFailure::Extract), None),
+    ];
+    for (body, failure, kept) in rows {
+        let fake = Fake::new(vec![answer(200, &[], body)]);
+        let mut user = old();
+        let (_, reports) = run_first(&runner, &fake, &fake.timer(), &mut user);
+        assert_eq!(failures(&reports), [failure], "{body}");
+        assert_eq!(user.variables.get("t"), kept.as_ref(), "{body}");
+    }
+}
+
+#[test]
+fn no_output_shows_a_response_value() {
+    let body = r#"{"o":{"CANARY-key":"CANARY-value","on":true},"s":"CANARY-value","b":true}"#;
+    let reply = || answer(200, &[("x-token", "CANARY-header")], body);
+    let first = reads(takes_t(get("/a")), "o", "$.o");
+    let first = reads(reads(first, "s", "$.s"), "b", "$.b");
+    let second = with(post_json(&[("o", "${o}"), ("b", "${b}")]), |r| {
+        r.target = RequestTarget::Url(tpl("http://127.0.0.1/${s}"));
+        r.query = vec![("q".to_owned(), tpl("${o}"))];
+        r.headers = vec![("X-All".to_owned(), tpl("${t} ${o} ${b}"))];
+    });
+    let last = reads(get("/a"), "x", "$.s.missing");
+    let runner = runner(vec![first, second, last]);
+    let fake = Fake::new(vec![reply(), reply(), reply()]);
+    let mut user = old();
+    let (end, reports) = run_first(&runner, &fake, &fake.timer(), &mut user);
+
+    // The values were sent, so the output had them to show.
+    assert_eq!(
+        fake.requests()[1].headers[0].1,
+        r#"CANARY-header {"CANARY-key":"CANARY-value","on":true} true"#
+    );
+    let text = format!(
+        "{reports:?} {end:?} {:?} {:?}",
+        user.variables,
+        fake.requests()
+    );
+    assert!(!text.contains("CANARY"), "{text}");
+    assert!(!text.contains("true"), "{text}");
+    assert_eq!(ending(end), Some((2, StepFailure::Extract)));
 }
