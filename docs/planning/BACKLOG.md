@@ -560,29 +560,46 @@
   - [x] Fix from Codex's fifth review of Phase 3 (2026-12-14, on `d369301`): the architecture notes still said the HTTP adapter takes a hop's deadline as given and that `send` uses it as it is, without the 30-day cap the fourth review's fix made every check read. They now say an executor may cap a hop at `MAX_DURATION` after its start, that `vush-http` does, so a hop's deadline is the earlier of the caller's and the cap, and that only a direct caller of `send` can pass a later deadline.
   - [x] Fix from Codex's sixth review of Phase 3 (2026-12-14, on `e1f26d1`): the fifth review's sentence in the architecture notes said every hop that reaches its deadline fails as `timeout`. A request that fails its own checks while it is prepared fails as `invalid_request` however long the checks took, and core never retries that but may retry a `timeout`. The notes now name that exception, and also that a session of another executor fails as `invalid_request` before the deadline is checked, as the executor contract says.
   - [x] CI green on all four runners after the user pushes (plan Task 8). Run 49443393543 on `c1d4005`, 2026-12-14, covering every fix through Codex's sixth review.
-- [ ] P3.2 Add per-VU state, JSON/header extraction, interpolation and cookie/token propagation.
-  - From P2.4: cookies already carry over through the session's jar, and the response keeps its `Set-Cookie` headers for `extract`. P3.2 only needs to propagate tokens.
-  - From P3.1:
-    - Resolve `${…}` from the iteration's inputs, whose values are typed JSON. Decide how each kind becomes text in a template, how a value is encoded in a URL, and how a whole `"${x}"` keeps its type in a JSON body.
-    - Write `user.variables` from `extract` only once a step's checks are done, never across a wait, so a cancelled iteration never leaves a variable half written. Decide how a failed optional step leaves its extractions unset.
-    - Produce `unset_variable`, found before anything is sent, so its report has no record, and `extract`. Lift the runner's `Reference` and `Extract` refusals.
+- [ ] P3.2 Add per-VU state, JSON/header extraction, interpolation and cookie/token propagation (design approved 2026-12-16).
+  - Spec: `docs/superpowers/specs/2026-12-16-phase-3-2-variables-extraction-design.md` · Plan: `docs/superpowers/plans/2026-12-16-phase-3-2-variables-extraction.md` (local only).
+  - Cookies already carry over through the session's jar (P2.4), so P3.2 adds variables only.
+  - Decided 2026-12-16:
+    - **A failed step clears its variables.** Any step that fails, for any reason, required or not, clears every variable it extracts, so no later step uses an old value unseen. The user accepted the cost: one failed optional token refresh also wipes a token that may still work.
+    - **Values in requests.** A value becomes text as JSON writes it, and a list or object as compact JSON. A whole `"${x}"` in a `json` body keeps its type. A `null` has no text form, so using one as text fails as `unset_variable`. In a URL, a value is percent-encoded once the path has started, and goes in as written before that or at the start of a `path`.
+    - **Values from responses.** JSON values keep their type, and the first of repeated headers is used. A step's extractions are all kept or none. A missing, unreadable or too large value fails as `extract`, and any JSON extraction from a body cut at `max_response_size` as `truncated`.
+    - **Reading JSON.** `vush-core` gets a reader of its own that reads the body once and keeps only the values asked for, so memory doesn't grow with the document. `serde_json` joins core's dev-dependencies only, to test against. The JSON writer in `vush-http` and the number rule in `vush-config` move to core.
+    - **The size limit.** `max_variable_size` is enforced here, moved from P3.6, and counts a value's bytes as the response sent them.
+    - **`Debug`.** `JsonValue` shows only kinds and counts, no longer object keys and booleans as P2.1 allowed, because they can now come from a response.
+  - [ ] One JSON writer in core, and a `Debug` that hides response data (plan Task 1).
+  - [ ] One JSON number rule in core (plan Task 2).
+  - [ ] References in requests, and `unset_variable` (plan Task 3).
+  - [ ] `extract` from headers, and how variables are written and cleared (plan Task 4).
+  - [ ] The JSON reader, and `extract` from JSON (plan Task 5).
+  - [ ] The token flow and user isolation over the real executor (plan Task 6).
+  - [ ] Documents (plan Task 7).
+  - [ ] CI green on all four runners after the user pushes (plan Task 8).
 - [ ] P3.3 Add status/content/JSON assertions and distinct failure categories.
   - From P2.5:
-    - Decide how `expect` and `extract` treat a `truncated` body.
-    - Decide how they treat a body kept raw because its `Content-Encoding` wasn't decoded.
+    - Decide how `expect` treats a `truncated` body. P3.2 settled `extract`: any JSON extraction from one fails as `truncated`.
+    - Decide how `expect` treats a body kept raw because its `Content-Encoding` wasn't decoded. P3.2 settled `extract`: such a body isn't JSON, so a JSON extraction fails as `extract`.
     - Decide whether bodies that no step reads can be counted and dropped instead of kept, like k6's `discardResponseBodies`.
   - From P3.1:
     - Run `body_contains`, then each `json` check, after P3.1's status check, and produce `body_contains`, `json` and `truncated`. Lift the runner's `BodyContains` and `JsonChecks` refusals.
-    - A step may end with a response as its last outcome but no response kept, with `cut_short` set. That happens when the time ran out after the step dropped the response for a retry: once the drop was done, or as its retry delay woke. Decide how body checks treat that step.
+    - A step may end with a response as its last outcome but no response kept, with `cut_short` set. That happens when the time ran out after the step dropped the response for a retry: once the drop was done, or as its retry delay woke. Decide how body checks treat that step. P3.2 settled `extract`: with no response to read, the step fails as `deadline`.
+  - From P3.2:
+    - Use its JSON reader for `expect.json`, run once for a step's checks and extractions. It reports each path on its own: a value, missing, too large, or one that can't be kept.
+    - Decide whether a whole `"${x}"` in a comparison keeps its type, as it does in a `json` body.
 - [ ] P3.4 Add structured `if/else` and conditions. Think time (`wait`) and bounded loops (`repeat`) moved to P3.1 on 2026-12-12.
   - From P3.1: an `if` whose `when` reads a name with no value ends the iteration with `unset_variable`. Lift the runner's `If` refusal, and with it `Unsupported`.
+  - From P3.2: `exists: false` holds for a variable whose step failed, since a failed step clears it. A stored `null` exists.
 - [ ] P3.5 Implement global/per-scenario declarative setup/teardown and define their failure policies.
+  - From P3.2: hooks extract with the same code, and write `global.` or `scenario.` values in place of the user's variables.
   - From P3.1:
     - Run hooks on P3.1's walk, each run with a session of its own and `hook_timeout` as its outer limit. Number hook steps after `steps`, so P3.1's numbers don't move. Fill `scopes.global` and `scopes.scenario`.
     - Decide whether a hook run returns `IterationEnd` or a type of the same shape, and which step a run names when `hook_timeout` and a `repeat` inside it both ran out.
-- [ ] P3.6 Enforce body, variable, loop and hook bounds; test auth-flow and failing-flow cases.
+- [ ] P3.6 Enforce body, variable, loop and hook bounds; test auth-flow and failing-flow cases. Enforcing `max_variable_size` moved to P3.2 on 2026-12-16.
   - Decide how `max_variables` relates to the names a scenario extracts. P1.3 doesn't compare them.
-  - From P3.1: P3.1 adds no way to write a variable. Bound `max_variables` and `max_variable_size` where P3.2's writes land.
+  - From P3.2: a scenario's `extract` keys already fix how many names a user can hold. Decide whether a built request needs a size limit, since one template can use a large value many times.
 
 ## Phase 4 Execution Checklist — Stateful VUs and closed scheduling
 
@@ -630,6 +647,7 @@
 - [ ] P7.3 Measure generator throughput, per-VU CPU/RSS, startup, latency accuracy and queue lag under saturation.
 - [ ] P7.4 Benchmark sleeping VUs at multiple scales, with 100K as aspirational if hardware allows.
 - [ ] P7.5 Profile and optimize measured hotspots with correctness/performance regression checks.
+  - From P3.2: a step that extracts from JSON reads the whole body in one go, up to `max_response_size`, without yielding. Measure whether large bodies need that split.
   - From P2.4: the jar's `mark_used` compares every picked ID with every stored cookie (about 9M compares at the 3000 cap when all match). `self.cookies` is sorted by creation number, so sorting the IDs and using `binary_search` would make it near-linear. Measure first.
   - From P2.7:
     - Each HTTP/1.1 attempt hands hyper a shaped copy of the request (a `HeaderMap` clone and a `Bytes` clone), under `http1` too, where a hop can't move to HTTP/2, and `h2_request` copies the head too. Measure before changing either.
