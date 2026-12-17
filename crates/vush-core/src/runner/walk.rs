@@ -15,6 +15,7 @@ use crate::protocol::http::HttpExecutor;
 
 use super::build::StepTable;
 use super::failure::StepFailure;
+use super::inputs::Iteration;
 use super::report::{IterationEnd, StepId, StepReport, StepSink};
 use super::request::run_request;
 use super::scenario::ScenarioRunner;
@@ -53,13 +54,15 @@ impl Frame<'_> {
     }
 }
 
-/// Runs one iteration of `runner`'s scenario on `executor`, `timer` and
-/// `session`, and reports each request step to `sink` as it is judged.
+/// Runs `iteration` of `runner`'s scenario on `executor` and `timer`, and
+/// reports each request step to `sink` as it is judged.
 ///
 /// - Each step starts once the one before it has ended, after a yield when
 ///   the steps started so far are a positive multiple of 16.
-/// - A request step is built, sent and judged, then reported. A failure of a
-///   `required` one ends the iteration there, wherever it is.
+/// - A request step is built from `iteration`'s values, sent and judged,
+///   then reported. One that reads a name with no value fails without being
+///   sent. A failure of a `required` one ends the iteration there, wherever
+///   it is.
 /// - A `wait` sleeps its duration through `timer`, `0s` included.
 /// - A `repeat` runs its `steps` `count` times. Every round reuses the same
 ///   numbers.
@@ -102,15 +105,14 @@ pub(super) async fn walk<E: HttpExecutor, T: Timer, S: StepSink>(
     runner: &ScenarioRunner,
     executor: &E,
     timer: &T,
-    session: &mut E::Session,
+    iteration: &mut Iteration<'_, E::Session>,
     sink: &mut S,
     outer: Option<Instant>,
 ) -> IterationEnd {
     let table = runner.table();
-    let scenario = runner.scenario();
     let mut frames = Vec::with_capacity(table.depth());
     frames.push(Frame {
-        steps: &scenario.steps,
+        steps: &runner.scenario().steps,
         first: 0,
         next: 0,
         id: 0,
@@ -155,22 +157,14 @@ pub(super) async fn walk<E: HttpExecutor, T: Timer, S: StepSink>(
         // The one reading as the step ended, under a limit.
         let ended = match step {
             Step::Request(request) => {
-                let (record, failure) = run_request(
-                    executor,
-                    timer,
-                    session,
-                    request,
-                    runner.plan().base_url(),
-                    scenario.http.redirects,
-                    limit,
-                )
-                .await;
+                let (record, failure) =
+                    run_request(runner, executor, timer, iteration, request, limit).await;
                 // Read before the report, so the time the sink takes
                 // doesn't count.
                 let now = timer.now();
                 sink.report(StepReport {
                     step: StepId::new(id),
-                    record: Some(record),
+                    record,
                     failure,
                 });
                 match failure {
@@ -293,6 +287,7 @@ mod tests {
     };
     use crate::protocol::Failure;
     use crate::protocol::http::{HttpHop, HttpRequest, HttpResponse};
+    use crate::runner::{Scopes, UserState, Variables, Vu};
 
     /// Polls a future once. These plans start too few steps to yield, and
     /// the timer never waits, so one poll finishes it.
@@ -400,12 +395,25 @@ mod tests {
             cost,
         };
         let outer = Some(timer.start + ahead);
+        let empty = Variables::new();
+        let mut iteration = Iteration {
+            vu: Vu {
+                id: NonZeroU32::MIN,
+                iteration: 0,
+            },
+            user: &mut UserState::new(()),
+            scopes: Scopes {
+                env: &empty,
+                global: &empty,
+                scenario: &empty,
+            },
+        };
         let mut sink = |_: StepReport| panic!("a plan of waits reports nothing");
         let end = block_on(walk(
             &runner(steps),
             &Unused,
             &timer,
-            &mut (),
+            &mut iteration,
             &mut sink,
             outer,
         ));
