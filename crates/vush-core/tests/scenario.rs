@@ -25,6 +25,9 @@ use vush_core::runner::{
     Unsupported, UserState, Variables, Vu,
 };
 
+#[path = "scenario/variables.rs"]
+mod variables;
+
 #[test]
 fn step_failure_labels_are_stable() {
     assert_eq!(
@@ -108,8 +111,8 @@ fn scenario(steps: Vec<Step>) -> Scenario {
     }
 }
 
-fn plan(base_url: Option<&str>, scenarios: Vec<Scenario>) -> Arc<WorkloadPlan> {
-    let draft = PlanDraft {
+fn draft(base_url: Option<&str>, scenarios: Vec<Scenario>) -> PlanDraft {
+    PlanDraft {
         name: "p".to_owned(),
         base_url: base_url.map(tpl),
         http: HttpSettings::default(),
@@ -119,16 +122,19 @@ fn plan(base_url: Option<&str>, scenarios: Vec<Scenario>) -> Arc<WorkloadPlan> {
         teardown: vec![],
         thresholds: vec![],
         scenarios,
-    };
-    Arc::new(WorkloadPlan::new(draft).unwrap())
+    }
+}
+
+fn plan(base_url: Option<&str>, scenarios: Vec<Scenario>) -> Arc<WorkloadPlan> {
+    Arc::new(WorkloadPlan::new(draft(base_url, scenarios)).unwrap())
 }
 
 fn runner(steps: Vec<Step>) -> ScenarioRunner {
     ScenarioRunner::new(plan(None, vec![scenario(steps)]), 0).unwrap()
 }
 
-fn refused(base_url: Option<&str>, steps: Vec<Step>) -> (Unsupported, String) {
-    match ScenarioRunner::new(plan(base_url, vec![scenario(steps)]), 0) {
+fn refused(steps: Vec<Step>) -> (Unsupported, String) {
+    match ScenarioRunner::new(plan(None, vec![scenario(steps)]), 0) {
         Err(RunnerError::Unsupported { feature, path }) => (feature, path.to_string()),
         other => panic!("expected Unsupported, got {other:?}"),
     }
@@ -151,181 +157,86 @@ fn if_step() -> Step {
     })
 }
 
-#[test]
-fn each_unsupported_feature_is_refused_at_its_path() {
-    const S: &str = "scenarios[0].steps[0]";
-    let json = JsonTemplate::Object(vec![(
-        "user".to_owned(),
-        JsonTemplate::Array(vec![
-            JsonTemplate::String(tpl("a")),
-            JsonTemplate::String(tpl("${env.USER}")),
-        ]),
-    )]);
-    let rows: Vec<(Step, Option<&str>, Unsupported, String)> = vec![
-        (
-            with(get("/a"), |r| {
-                r.target = RequestTarget::Url(tpl("http://127.0.0.1/${env.TOKEN}"));
-            }),
-            None,
-            Unsupported::Reference,
-            format!("{S}.request.url"),
-        ),
-        (
-            with(get("/a"), |r| {
-                r.target = RequestTarget::Path(tpl("/${env.TOKEN}"));
-            }),
-            Some("http://127.0.0.1"),
-            Unsupported::Reference,
-            format!("{S}.request.path"),
-        ),
-        (
-            with(get("/a"), |r| {
-                r.query = vec![("page".to_owned(), tpl("${env.PAGE}"))];
-            }),
-            None,
-            Unsupported::Reference,
-            format!("{S}.request.query.page"),
-        ),
-        (
-            header_step("Bearer ${env.TOKEN}"),
-            None,
-            Unsupported::Reference,
-            format!("{S}.request.headers.Authorization"),
-        ),
-        (
-            with(get("/a"), |r| {
-                r.body = Some(Body::Text(tpl("${env.TOKEN}")));
-            }),
-            None,
-            Unsupported::Reference,
-            format!("{S}.request.body"),
-        ),
-        (
-            with(get("/a"), |r| {
-                r.body = Some(Body::Form(vec![("user".to_owned(), tpl("${env.USER}"))]));
-            }),
-            None,
-            Unsupported::Reference,
-            format!("{S}.request.form.user"),
-        ),
-        (
-            with(get("/a"), |r| r.body = Some(Body::Json(json))),
-            None,
-            Unsupported::Reference,
-            format!("{S}.request.json.user[1]"),
-        ),
-        (
-            with(get("/a"), |r| r.expect.body_contains = Some(tpl("ok"))),
-            None,
-            Unsupported::BodyContains,
-            format!("{S}.request.expect.body_contains"),
-        ),
-        (
-            with(get("/a"), |r| {
-                r.expect.json = vec![JsonAssertion {
-                    path: "$.a".parse().unwrap(),
-                    op: Comparison::Exists(true),
-                }];
-            }),
-            None,
-            Unsupported::JsonChecks,
-            format!("{S}.request.expect.json"),
-        ),
-        (
-            with(get("/a"), |r| {
-                r.extract = vec![Extraction {
-                    var: "token".to_owned(),
-                    source: ExtractSource::Header("X-Token".to_owned()),
-                }];
-            }),
-            None,
-            Unsupported::Extract,
-            format!("{S}.request.extract"),
-        ),
-        (if_step(), None, Unsupported::If, format!("{S}.if")),
-    ];
-    for (step, base_url, feature, path) in rows {
-        assert_eq!(refused(base_url, vec![step]), (feature, path));
-    }
-    assert_eq!(
-        refused(
-            None,
-            vec![
-                get("/a"),
-                repeat(
-                    1,
-                    Duration::from_secs(60),
-                    vec![header_step("Bearer ${env.TOKEN}")]
-                ),
-            ]
-        ),
-        (
-            Unsupported::Reference,
-            "scenarios[0].steps[1].repeat.steps[0].request.headers.Authorization".to_owned()
-        )
-    );
-    assert_eq!(
-        refused(Some("http://${env.HOST}"), vec![get_path("/a")]),
-        (Unsupported::Reference, "base_url".to_owned())
-    );
-}
-
 fn get_path(path: &str) -> Step {
     with(get("/a"), |r| r.target = RequestTarget::Path(tpl(path)))
 }
 
+/// Adds an `expect.json` check to `request`.
+fn check_json(request: &mut RequestStep) {
+    request.expect.json = vec![JsonAssertion {
+        path: "$.a".parse().unwrap(),
+        op: Comparison::Exists(true),
+    }];
+}
+
+/// Adds an `extract` from a header to `request`.
+fn extract(request: &mut RequestStep) {
+    request.extract = vec![Extraction {
+        var: "token".to_owned(),
+        source: ExtractSource::Header("X-Token".to_owned()),
+    }];
+}
+
 #[test]
-fn base_url_is_refused_only_when_a_step_uses_path() {
-    let plan = plan(Some("http://${env.HOST}"), vec![scenario(vec![get("/a")])]);
-    assert!(ScenarioRunner::new(plan, 0).is_ok());
+fn each_unsupported_feature_is_refused_at_its_path() {
+    const S: &str = "scenarios[0].steps[0]";
+    let contains = || with(get("/a"), |r| r.expect.body_contains = Some(tpl("ok")));
+    let rows: Vec<(Step, Unsupported, String)> = vec![
+        (
+            contains(),
+            Unsupported::BodyContains,
+            format!("{S}.request.expect.body_contains"),
+        ),
+        (
+            with(get("/a"), check_json),
+            Unsupported::JsonChecks,
+            format!("{S}.request.expect.json"),
+        ),
+        (
+            with(get("/a"), extract),
+            Unsupported::Extract,
+            format!("{S}.request.extract"),
+        ),
+        (if_step(), Unsupported::If, format!("{S}.if")),
+    ];
+    for (step, feature, path) in rows {
+        assert_eq!(refused(vec![step]), (feature, path));
+    }
+    assert_eq!(
+        refused(vec![
+            get("/a"),
+            repeat(1, Duration::from_secs(60), vec![contains()]),
+        ]),
+        (
+            Unsupported::BodyContains,
+            "scenarios[0].steps[1].repeat.steps[0].request.expect.body_contains".to_owned()
+        )
+    );
 }
 
 #[test]
 fn only_the_first_refusal_in_plan_order_is_reported() {
     const S: &str = "scenarios[0].steps[0]";
-    let json_check = |r: &mut RequestStep| {
-        r.expect.json = vec![JsonAssertion {
-            path: "$.a".parse().unwrap(),
-            op: Comparison::Exists(true),
-        }];
-    };
-    let extract = |r: &mut RequestStep| {
-        r.extract = vec![Extraction {
-            var: "t".to_owned(),
-            source: ExtractSource::Header("X".to_owned()),
-        }];
-    };
-    let step = with(header_step("Bearer ${env.TOKEN}"), extract);
+    let all = with(get("/a"), |r| {
+        r.expect.body_contains = Some(tpl("ok"));
+        check_json(r);
+        extract(r);
+    });
     assert_eq!(
-        refused(None, vec![step]),
+        refused(vec![all.clone()]),
         (
-            Unsupported::Reference,
-            format!("{S}.request.headers.Authorization")
+            Unsupported::BodyContains,
+            format!("{S}.request.expect.body_contains")
         )
     );
-    let step = with(get("/a"), |r| {
-        r.target = RequestTarget::Url(tpl("http://127.0.0.1/${env.TOKEN}"));
-        json_check(r);
-    });
+    let last_two = with(all.clone(), |r| r.expect.body_contains = None);
     assert_eq!(
-        refused(None, vec![step]),
-        (Unsupported::Reference, format!("{S}.request.url"))
+        refused(vec![last_two]),
+        (Unsupported::JsonChecks, format!("{S}.request.expect.json"))
     );
     assert_eq!(
-        refused(None, vec![if_step(), header_step("${env.TOKEN}")]),
+        refused(vec![if_step(), all]),
         (Unsupported::If, format!("{S}.if"))
-    );
-    let nested = Step::If(IfStep {
-        when: Condition::Compare {
-            var: VarRef::VuId,
-            op: Comparison::Exists(true),
-        },
-        then: vec![get_path("/a")],
-        otherwise: vec![],
-    });
-    assert_eq!(
-        refused(Some("http://${env.HOST}"), vec![nested]),
-        (Unsupported::Reference, "base_url".to_owned())
     );
 }
 
@@ -342,11 +253,6 @@ fn refusals_show_their_path_and_no_value() {
     const CANARY: &str = "CANARY";
     const S: &str = "scenarios[0].steps[0]";
     let rows: Vec<(Step, &str, String)> = vec![
-        (
-            header_step("Bearer ${env.CANARY}"),
-            "a `${...}` reference",
-            format!("{S}.request.headers.Authorization"),
-        ),
         (
             with(get("/a"), |r| {
                 r.extract = vec![Extraction {
@@ -406,15 +312,20 @@ fn a_scenario_with_nothing_unsupported_builds() {
             minute,
             vec![get("/b"), repeat(1, minute, vec![wait(Duration::ZERO)])],
         ),
-        get("/c"),
+        header_step("Bearer ${env.TOKEN}"),
+        get_path("/${vu.id}"),
     ];
+    let built = ScenarioRunner::new(
+        plan(Some("http://${env.HOST}"), vec![scenario(steps.clone())]),
+        0,
+    );
     assert_eq!(
-        format!("{:?}", runner(steps.clone())),
-        "ScenarioRunner { scenario: 0, steps: 7 }"
+        format!("{:?}", built.unwrap()),
+        "ScenarioRunner { scenario: 0, steps: 8 }"
     );
     let mut second = scenario(vec![get("/a")]);
     second.name = "s1".to_owned();
-    let plan = plan(None, vec![scenario(steps), second]);
+    let plan = plan(Some("http://${env.HOST}"), vec![scenario(steps), second]);
     let runner = ScenarioRunner::new(Arc::clone(&plan), 1).unwrap();
     assert_eq!(runner.scenario().name, "s1");
     assert_eq!(
@@ -707,20 +618,45 @@ fn run_slowly(
     timer: &FakeTimer,
     takes: Duration,
 ) -> (IterationEnd, Vec<StepReport>) {
-    let mut user = UserState::new(());
     let empty = Variables::new();
     let iteration = Iteration {
         vu: Vu {
             id: NonZeroU32::MIN,
             iteration: 0,
         },
-        user: &mut user,
+        user: &mut UserState::new(()),
         scopes: Scopes {
             env: &empty,
             global: &empty,
             scenario: &empty,
         },
     };
+    collect(runner, fake, timer, iteration, takes)
+}
+
+/// Runs one iteration of `runner` on `fake` and `timer` as user `user`, with
+/// the numbers `vu` and the values `scopes`.
+fn run_as(
+    runner: &ScenarioRunner,
+    fake: &Fake,
+    timer: &FakeTimer,
+    user: &mut UserState<()>,
+    vu: Vu,
+    scopes: Scopes<'_>,
+) -> (IterationEnd, Vec<StepReport>) {
+    let iteration = Iteration { vu, user, scopes };
+    collect(runner, fake, timer, iteration, Duration::ZERO)
+}
+
+/// Runs `iteration` and keeps its reports, each of which lets `takes` pass
+/// on the fake's clock.
+fn collect(
+    runner: &ScenarioRunner,
+    fake: &Fake,
+    timer: &FakeTimer,
+    iteration: Iteration<'_, ()>,
+    takes: Duration,
+) -> (IterationEnd, Vec<StepReport>) {
     let mut reports = Vec::new();
     let end = block_on(
         runner.run_iteration(fake, timer, iteration, &mut |report: StepReport| {
@@ -729,6 +665,15 @@ fn run_slowly(
         }),
     );
     (end, reports)
+}
+
+/// A store that holds `pairs`.
+fn vars(pairs: &[(&str, JsonValue)]) -> Variables {
+    let mut variables = Variables::new();
+    for (name, value) in pairs {
+        variables.set(*name, value.clone());
+    }
+    variables
 }
 
 /// The step an iteration failed at and why, or `None` when it completed.
