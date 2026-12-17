@@ -35,8 +35,8 @@ impl StepId {
 pub struct StepReport {
     /// The step's number.
     pub step: StepId,
-    /// The step's attempts. `None` when it failed before its first attempt,
-    /// as with P3.2's `unset_variable`.
+    /// The step's attempts. `None` when it made none, because its request
+    /// reads a name with no value and it failed as `unset_variable`.
     pub record: Option<StepRecord>,
     /// Why the step failed. `None` when it passed.
     pub failure: Option<StepFailure>,
