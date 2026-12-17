@@ -3,16 +3,11 @@
 
 use std::fmt;
 
-use crate::plan::{
-    Body, JsonTemplate, PathSegment, PlanPath, RequestStep, RequestTarget, Scenario, Step,
-    Template, TemplatePart,
-};
+use crate::plan::{PathSegment, PlanPath, RequestStep, Scenario, Step};
 
 /// What a runner can't run yet. Each later item of Phase 3 lifts one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Unsupported {
-    /// A `${...}` reference.
-    Reference,
     /// `extract`.
     Extract,
     /// `expect.body_contains`.
@@ -46,7 +41,6 @@ impl fmt::Display for RunnerError {
             Self::NoScenario => f.write_str("the plan has no scenario at that index"),
             Self::Unsupported { feature, path } => {
                 let what = match feature {
-                    Unsupported::Reference => "a `${...}` reference",
                     Unsupported::Extract => "`extract`",
                     Unsupported::BodyContains => "`expect.body_contains`",
                     Unsupported::JsonChecks => "`expect.json`",
@@ -135,17 +129,7 @@ pub(super) fn steps_path(index: usize) -> Vec<PathSegment> {
 
 /// Numbers the steps of `scenario`, which is at `index` in its plan, and
 /// refuses the first thing that can't run, in plan order.
-pub(super) fn build(
-    scenario: &Scenario,
-    index: usize,
-    base_url: Option<&Template>,
-) -> Result<StepTable, RunnerError> {
-    if base_url.is_some_and(has_reference) && uses_path(&scenario.steps) {
-        return Err(RunnerError::Unsupported {
-            feature: Unsupported::Reference,
-            path: PlanPath::new(vec![PathSegment::Key("base_url".to_owned())]),
-        });
-    }
+pub(super) fn build(scenario: &Scenario, index: usize) -> Result<StepTable, RunnerError> {
     let mut table = StepTable {
         sizes: Vec::new(),
         depth: 1,
@@ -153,37 +137,6 @@ pub(super) fn build(
     let mut path = steps_path(index);
     number(&scenario.steps, &mut path, &mut table, 1)?;
     Ok(table)
-}
-
-/// Whether a template holds a reference.
-fn has_reference(template: &Template) -> bool {
-    template
-        .parts()
-        .iter()
-        .any(|part| matches!(part, TemplatePart::Var(_)))
-}
-
-/// A template's text: its `Text` parts, joined. Building refuses every
-/// reference a runner would read, so for those this is the whole template.
-pub(super) fn text(template: &Template) -> String {
-    template
-        .parts()
-        .iter()
-        .filter_map(|part| match part {
-            TemplatePart::Text(text) => Some(text.as_str()),
-            TemplatePart::Var(_) => None,
-        })
-        .collect()
-}
-
-/// Whether a request anywhere in `steps` joins its target to `base_url`.
-fn uses_path(steps: &[Step]) -> bool {
-    steps.iter().any(|step| match step {
-        Step::Request(request) => matches!(request.target, RequestTarget::Path(_)),
-        Step::Wait(_) => false,
-        Step::If(block) => uses_path(&block.then) || uses_path(&block.otherwise),
-        Step::Repeat(block) => uses_path(&block.steps),
-    })
 }
 
 fn refuse(feature: Unsupported, path: &[PathSegment], tail: &[&str]) -> RunnerError {
@@ -228,45 +181,6 @@ fn number(
 
 /// Checks a request step whose own place is `path`.
 fn check_request(request: &RequestStep, path: &[PathSegment]) -> Result<(), RunnerError> {
-    let reference = |tail: &[&str]| refuse(Unsupported::Reference, path, tail);
-    match &request.target {
-        RequestTarget::Url(url) if has_reference(url) => {
-            return Err(reference(&["request", "url"]));
-        }
-        RequestTarget::Path(target) if has_reference(target) => {
-            return Err(reference(&["request", "path"]));
-        }
-        _ => {}
-    }
-    for (name, value) in &request.query {
-        if has_reference(value) {
-            return Err(reference(&["request", "query", name]));
-        }
-    }
-    for (name, value) in &request.headers {
-        if has_reference(value) {
-            return Err(reference(&["request", "headers", name]));
-        }
-    }
-    match &request.body {
-        Some(Body::Text(text)) if has_reference(text) => {
-            return Err(reference(&["request", "body"]));
-        }
-        Some(Body::Form(fields)) => {
-            for (name, value) in fields {
-                if has_reference(value) {
-                    return Err(reference(&["request", "form", name]));
-                }
-            }
-        }
-        Some(Body::Json(json)) => {
-            let mut at = path.to_vec();
-            at.push(PathSegment::Key("request".to_owned()));
-            at.push(PathSegment::Key("json".to_owned()));
-            check_json(json, &mut at)?;
-        }
-        _ => {}
-    }
     if request.expect.body_contains.is_some() {
         return Err(refuse(
             Unsupported::BodyContains,
@@ -285,31 +199,4 @@ fn check_request(request: &RequestStep, path: &[PathSegment]) -> Result<(), Runn
         return Err(refuse(Unsupported::Extract, path, &["request", "extract"]));
     }
     Ok(())
-}
-
-/// Checks a JSON body, depth first, whose own place is `at`.
-fn check_json(json: &JsonTemplate, at: &mut Vec<PathSegment>) -> Result<(), RunnerError> {
-    match json {
-        JsonTemplate::String(text) if has_reference(text) => Err(RunnerError::Unsupported {
-            feature: Unsupported::Reference,
-            path: PlanPath::new(at.clone()),
-        }),
-        JsonTemplate::Array(items) => {
-            for (position, item) in items.iter().enumerate() {
-                at.push(PathSegment::Index(position));
-                check_json(item, at)?;
-                at.pop();
-            }
-            Ok(())
-        }
-        JsonTemplate::Object(members) => {
-            for (key, value) in members {
-                at.push(PathSegment::for_key(key));
-                check_json(value, at)?;
-                at.pop();
-            }
-            Ok(())
-        }
-        _ => Ok(()),
-    }
 }
