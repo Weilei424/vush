@@ -6,7 +6,7 @@
 use crate::MAX_DEPTH;
 use crate::error::{Errors, Location};
 use crate::node::{Budget, EMPTY_FILE, Entry, Node, NodeKind, dedupe_keys, depth_message};
-use crate::scalar::parse_number;
+use vush_core::plan::JsonNumber;
 
 /// Reads `text` into a tree. `None` means a fatal problem was recorded.
 pub(crate) fn read(text: &str, errors: &mut Errors) -> Option<Node> {
@@ -153,7 +153,7 @@ impl Reader<'_> {
             .get(start..self.pos)
             .and_then(|b| std::str::from_utf8(b).ok());
         self.charge(at, 1, 0)?;
-        match token.and_then(parse_number) {
+        match token.and_then(JsonNumber::parse) {
             None => self.fatal_at(at, "invalid number"),
             Some(Ok(number)) => Ok(NodeKind::Number(number)),
             Some(Err(problem)) => {
