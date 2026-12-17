@@ -245,7 +245,30 @@ pub enum JsonNumber {
 impl JsonNumber {
     /// `None` when `text` isn't in JSON's number grammar.
     pub fn parse(text: &str) -> Option<Result<JsonNumber, NumberProblem>> {
-        let bytes = text.as_bytes();
+        let (length, is_float) = Self::scan(text.as_bytes())?;
+        if length != text.len() {
+            return None;
+        }
+        if is_float {
+            return Some(match text.parse::<f64>() {
+                Ok(value) if value.is_finite() => Ok(JsonNumber::Float(value)),
+                _ => Err(NumberProblem::TooLarge),
+            });
+        }
+        if let Ok(value) = text.parse::<i64>() {
+            return Some(Ok(JsonNumber::Int(value)));
+        }
+        Some(match text.parse::<u64>() {
+            Ok(value) => Ok(JsonNumber::UInt(value)),
+            Err(_) => Err(NumberProblem::OutOfRange),
+        })
+    }
+
+    /// Checks JSON's number grammar without converting the number: how many
+    /// bytes the number at the start of `bytes` takes, and whether it has a
+    /// fraction or an exponent. `None` when no number starts there. It stops
+    /// where the number ends, whatever comes next.
+    pub(crate) fn scan(bytes: &[u8]) -> Option<(usize, bool)> {
         // One optional minus sign. JSON's grammar has no leading plus.
         let mut i = usize::from(bytes.first() == Some(&b'-'));
         match bytes.get(i)? {
@@ -274,22 +297,7 @@ impl JsonNumber {
             i = j + n;
             is_float = true;
         }
-        if i != bytes.len() {
-            return None;
-        }
-        if is_float {
-            return Some(match text.parse::<f64>() {
-                Ok(value) if value.is_finite() => Ok(JsonNumber::Float(value)),
-                _ => Err(NumberProblem::TooLarge),
-            });
-        }
-        if let Ok(value) = text.parse::<i64>() {
-            return Some(Ok(JsonNumber::Int(value)));
-        }
-        Some(match text.parse::<u64>() {
-            Ok(value) => Ok(JsonNumber::UInt(value)),
-            Err(_) => Err(NumberProblem::OutOfRange),
-        })
+        Some((i, is_float))
     }
 }
 
