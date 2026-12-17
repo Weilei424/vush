@@ -3,13 +3,11 @@
 
 use std::fmt;
 
-use crate::plan::{ExtractSource, PathSegment, PlanPath, RequestStep, Scenario, Step};
+use crate::plan::{PathSegment, PlanPath, RequestStep, Scenario, Step};
 
 /// What a runner can't run yet. Each later item of Phase 3 lifts one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Unsupported {
-    /// `extract` with a `json_path` source.
-    Extract,
     /// `expect.body_contains`.
     BodyContains,
     /// `expect.json`.
@@ -41,7 +39,6 @@ impl fmt::Display for RunnerError {
             Self::NoScenario => f.write_str("the plan has no scenario at that index"),
             Self::Unsupported { feature, path } => {
                 let what = match feature {
-                    Unsupported::Extract => "`extract`",
                     Unsupported::BodyContains => "`expect.body_contains`",
                     Unsupported::JsonChecks => "`expect.json`",
                     Unsupported::If => "an `if` step",
@@ -194,13 +191,6 @@ fn check_request(request: &RequestStep, path: &[PathSegment]) -> Result<(), Runn
             path,
             &["request", "expect", "json"],
         ));
-    }
-    if request
-        .extract
-        .iter()
-        .any(|extraction| matches!(extraction.source, ExtractSource::JsonPath(_)))
-    {
-        return Err(refuse(Unsupported::Extract, path, &["request", "extract"]));
     }
     Ok(())
 }
