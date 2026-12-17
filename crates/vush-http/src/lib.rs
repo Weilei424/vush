@@ -95,6 +95,7 @@ mod decode;
 mod executor;
 mod executors;
 mod follow;
+#[cfg(test)]
 mod json;
 mod lookup;
 mod pool;
