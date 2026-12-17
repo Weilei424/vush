@@ -22,9 +22,10 @@ pub const MAX_JSON_DEPTH: usize = 128;
 /// result. An object keeps its members in order, and keeps repeated keys.
 /// An executor sends one nested at most [`MAX_JSON_DEPTH`] levels.
 ///
-/// `Debug` shows the structure and hides the data: `null`, booleans and object
-/// keys are shown, while every number is `<number>` and every string is
-/// `<string>`.
+/// `Debug` shows only the kind of a value and, for a list or an object, how
+/// many members it has: `null`, `<boolean>`, `<number>`, `<string>`,
+/// `<list of 2>` and `<object of 3>`. A value can come from a response, so
+/// no data, and no object key, is shown.
 #[derive(Clone, PartialEq)]
 pub enum JsonValue {
     /// `null`.
@@ -45,14 +46,252 @@ impl fmt::Debug for JsonValue {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Null => f.write_str("null"),
-            Self::Bool(value) => write!(f, "{value}"),
+            Self::Bool(_) => f.write_str("<boolean>"),
             Self::Number(_) => f.write_str("<number>"),
             Self::String(_) => f.write_str("<string>"),
-            Self::Array(items) => f.debug_list().entries(items).finish(),
-            Self::Object(members) => f
-                .debug_map()
-                .entries(members.iter().map(|(key, value)| (key, value)))
-                .finish(),
+            Self::Array(items) => write!(f, "<list of {}>", items.len()),
+            Self::Object(members) => write!(f, "<object of {}>", members.len()),
+        }
+    }
+}
+
+/// Why a value can't be written as JSON.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unencodable {
+    /// A `Float` that is NaN or an infinity, which JSON has no way to write.
+    NonFinite,
+    /// Arrays and objects nested deeper than [`MAX_JSON_DEPTH`].
+    TooDeep,
+}
+
+impl JsonValue {
+    /// Appends the value to `out` as compact JSON.
+    ///
+    /// Members keep their order. Strings escape `"`, `\` and every character
+    /// below U+0020, and write everything else as UTF-8. `Int` and `UInt` are
+    /// written exactly, and `Float` uses Rust's shortest round-trip
+    /// `Display`.
+    ///
+    /// A `Float` that is NaN or an infinity, at any depth, fails with
+    /// [`Unencodable::NonFinite`], and an array or object past
+    /// [`MAX_JSON_DEPTH`] levels with [`Unencodable::TooDeep`], whichever
+    /// comes first in the value. `out` is then left part written. It
+    /// recurses once for each array or object it enters, and enters none
+    /// past the limit, so it never recurses deeper than that, however deep
+    /// the value is.
+    pub fn write_compact(&self, out: &mut String) -> Result<(), Unencodable> {
+        write_within(self, MAX_JSON_DEPTH, out)
+    }
+
+    /// Whether the value nests at most [`MAX_JSON_DEPTH`] levels of arrays
+    /// and objects, as [`JsonValue::write_compact`] counts them. It recurses
+    /// once for each array or object it enters, and enters none past the
+    /// limit, so it never recurses deeper than that, however deep the value
+    /// is.
+    pub fn within_depth(&self) -> bool {
+        nests_within(self, MAX_JSON_DEPTH)
+    }
+}
+
+/// [`JsonValue::write_compact`], with `levels` the arrays and objects `value` may still nest.
+fn write_within(value: &JsonValue, levels: usize, out: &mut String) -> Result<(), Unencodable> {
+    match value {
+        JsonValue::Null => out.push_str("null"),
+        JsonValue::Bool(true) => out.push_str("true"),
+        JsonValue::Bool(false) => out.push_str("false"),
+        JsonValue::Number(JsonNumber::Int(n)) => out.push_str(&n.to_string()),
+        JsonValue::Number(JsonNumber::UInt(n)) => out.push_str(&n.to_string()),
+        JsonValue::Number(JsonNumber::Float(n)) if !n.is_finite() => {
+            return Err(Unencodable::NonFinite);
+        }
+        JsonValue::Number(JsonNumber::Float(n)) => out.push_str(&n.to_string()),
+        JsonValue::String(text) => string(text, out),
+        JsonValue::Array(items) => {
+            let inner = levels.checked_sub(1).ok_or(Unencodable::TooDeep)?;
+            out.push('[');
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                write_within(item, inner, out)?;
+            }
+            out.push(']');
+        }
+        JsonValue::Object(members) => {
+            let inner = levels.checked_sub(1).ok_or(Unencodable::TooDeep)?;
+            out.push('{');
+            for (i, (key, item)) in members.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                string(key, out);
+                out.push(':');
+                write_within(item, inner, out)?;
+            }
+            out.push('}');
+        }
+    }
+    Ok(())
+}
+
+/// Whether `value` nests at most `levels` levels of arrays and objects.
+fn nests_within(value: &JsonValue, levels: usize) -> bool {
+    match value {
+        JsonValue::Array(items) => levels
+            .checked_sub(1)
+            .is_some_and(|inner| items.iter().all(|item| nests_within(item, inner))),
+        JsonValue::Object(members) => levels
+            .checked_sub(1)
+            .is_some_and(|inner| members.iter().all(|(_, item)| nests_within(item, inner))),
+        _ => true,
+    }
+}
+
+fn string(text: &str, out: &mut String) {
+    out.push('"');
+    for c in text.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{8}' => out.push_str("\\b"),
+            '\u{c}' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c < ' ' => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+/// `1` inside `levels` arrays, or objects with the key `a`, built with a
+/// loop.
+#[cfg(test)]
+pub(crate) fn nested(levels: usize, object: bool) -> JsonValue {
+    let mut value = JsonValue::Number(JsonNumber::Int(1));
+    for _ in 0..levels {
+        value = if object {
+            JsonValue::Object(vec![("a".to_owned(), value)])
+        } else {
+            JsonValue::Array(vec![value])
+        };
+    }
+    value
+}
+
+/// Drops `value`, which [`nested`] built, one level at a time, with a
+/// loop, since dropping it whole recurses once per level.
+#[cfg(test)]
+pub(crate) fn take_apart(mut value: JsonValue) {
+    loop {
+        let inner = match &mut value {
+            JsonValue::Array(items) => items.pop(),
+            JsonValue::Object(members) => members.pop().map(|(_, item)| item),
+            _ => None,
+        };
+        match inner {
+            Some(inner) => value = inner,
+            None => return,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn json_is_compact_with_exact_numbers_and_escapes() {
+        let s = |t: &str| JsonValue::String(t.to_owned());
+        let value = JsonValue::Object(vec![
+            ("s".into(), s("\"\\/\u{8}\u{c}\n\r\t\u{1}\u{1f}é")),
+            ("i".into(), JsonValue::Number(JsonNumber::Int(i64::MIN))),
+            ("u".into(), JsonValue::Number(JsonNumber::UInt(u64::MAX))),
+            ("f".into(), JsonValue::Number(JsonNumber::Float(1.5))),
+            ("z".into(), JsonValue::Number(JsonNumber::Float(-0.0))),
+            (
+                "a".into(),
+                JsonValue::Array(vec![
+                    JsonValue::Null,
+                    JsonValue::Bool(true),
+                    JsonValue::Object(vec![]),
+                ]),
+            ),
+        ]);
+        let mut out = String::new();
+        value.write_compact(&mut out).unwrap();
+        assert_eq!(
+            out,
+            r#"{"s":"\"\\/\b\f\n\r\t\u0001\u001fé","i":-9223372036854775808,"u":18446744073709551615,"f":1.5,"z":-0,"a":[null,true,{}]}"#
+        );
+    }
+
+    #[test]
+    fn non_finite_numbers_fail_at_any_depth() {
+        let float = |n: f64| JsonValue::Number(JsonNumber::Float(n));
+        for n in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let nested = [
+                float(n),
+                JsonValue::Array(vec![JsonValue::Null, float(n)]),
+                JsonValue::Object(vec![("a".into(), float(1.0)), ("b".into(), float(n))]),
+                JsonValue::Object(vec![(
+                    "a".into(),
+                    JsonValue::Array(vec![JsonValue::Object(vec![("b".into(), float(n))])]),
+                )]),
+            ];
+            for value in nested {
+                assert_eq!(
+                    value.write_compact(&mut String::new()),
+                    Err(Unencodable::NonFinite),
+                    "{n} {value:?}"
+                );
+            }
+        }
+        let mut out = String::new();
+        float(f64::MAX).write_compact(&mut out).unwrap();
+        assert_eq!(out, f64::MAX.to_string());
+    }
+
+    /// Ruling R97. Arrays and objects nest up to 128 levels, the outermost
+    /// counting as one, and `write_compact` and `within_depth` count them
+    /// alike: a scalar nests none, and 128 levels encode whole, while 129
+    /// fail.
+    #[test]
+    fn json_nests_up_to_128_levels() {
+        assert_eq!(MAX_JSON_DEPTH, 128);
+        for object in [false, true] {
+            assert!(nested(0, object).within_depth());
+            let mut out = String::new();
+            nested(128, object).write_compact(&mut out).unwrap();
+            let (open, close) = if object { ("{\"a\":", "}") } else { ("[", "]") };
+            let expected = format!("{}1{}", open.repeat(128), close.repeat(128));
+            assert_eq!(out, expected, "{object}");
+            assert!(nested(128, object).within_depth(), "{object}");
+
+            assert_eq!(
+                nested(129, object).write_compact(&mut String::new()),
+                Err(Unencodable::TooDeep),
+                "{object}"
+            );
+            assert!(!nested(129, object).within_depth(), "{object}");
+        }
+    }
+
+    /// A value far deeper than the limit fails at the limit, without
+    /// recursing through all its levels, so the stack holds. The test builds
+    /// it and takes it apart with loops.
+    #[test]
+    fn a_value_100_000_levels_deep_fails_without_overflowing() {
+        for object in [false, true] {
+            let deep = nested(100_000, object);
+            assert_eq!(
+                deep.write_compact(&mut String::new()),
+                Err(Unencodable::TooDeep),
+                "{object}"
+            );
+            assert!(!deep.within_depth(), "{object}");
+            take_apart(deep);
         }
     }
 }
