@@ -1,29 +1,64 @@
 //! Taking the values of a step's `extract` out of its response.
 
-use crate::plan::{ExtractSource, Extraction};
+use std::vec::IntoIter;
+
+use crate::plan::{ExtractSource, Extraction, JsonPath};
 use crate::protocol::JsonValue;
 use crate::protocol::http::HttpResponse;
 
 use super::failure::StepFailure;
+use super::read::{Found, NotJson, read};
 
 /// The value each of `extractions` takes from `response`, in their order, or
 /// why the first one that failed did. `limit` is the scenario's
 /// `max_variable_size`: the most bytes a value may have, as the response
 /// sent it.
+///
+/// The body is read once for every `json_path`, when the first one's turn
+/// comes, so a header that fails before it spares the read.
 pub(super) fn extract(
     extractions: &[Extraction],
     response: &HttpResponse,
     limit: u64,
 ) -> Result<Vec<JsonValue>, StepFailure> {
+    let mut from_json: Option<IntoIter<Found>> = None;
     extractions
         .iter()
         .map(|extraction| match &extraction.source {
             ExtractSource::Header(name) => header(name, response, limit),
             ExtractSource::JsonPath(_) => {
-                unreachable!("building a runner refuses `json_path` until it can be read")
+                let found = match &mut from_json {
+                    Some(found) => found,
+                    None => from_json.insert(json(extractions, response, limit)?.into_iter()),
+                };
+                match found.next() {
+                    Some(Found::Value(value)) => Ok(value),
+                    _ => Err(StepFailure::Extract),
+                }
             }
         })
         .collect()
+}
+
+/// What each `json_path` of `extractions` finds in the body, in their order.
+/// It fails as `truncated` when the body was cut, even if every value came
+/// before the cut, and as `extract` when the body isn't JSON.
+fn json(
+    extractions: &[Extraction],
+    response: &HttpResponse,
+    limit: u64,
+) -> Result<Vec<Found>, StepFailure> {
+    if response.truncated {
+        return Err(StepFailure::Truncated);
+    }
+    let paths: Vec<&JsonPath> = extractions
+        .iter()
+        .filter_map(|extraction| match &extraction.source {
+            ExtractSource::JsonPath(path) => Some(path),
+            ExtractSource::Header(_) => None,
+        })
+        .collect();
+    read(&response.body, &paths, limit).map_err(|NotJson| StepFailure::Extract)
 }
 
 /// The value of the first header named `name`, in any ASCII letter case, as
