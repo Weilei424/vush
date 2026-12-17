@@ -570,7 +570,7 @@
     - **Reading JSON.** `vush-core` gets a reader of its own that reads the body once and keeps only the values asked for, so memory doesn't grow with the document. `serde_json` joins core's dev-dependencies only, to test against. The JSON writer in `vush-http` and the number rule in `vush-config` move to core.
     - **The size limit.** `max_variable_size` is enforced here, moved from P3.6, and counts a value's bytes as the response sent them.
     - **`Debug`.** `JsonValue` shows only kinds and counts, no longer object keys and booleans as P2.1 allowed, because they can now come from a response.
-  - [ ] One JSON writer in core, and a `Debug` that hides response data (plan Task 1).
+  - [x] One JSON writer in core, and a `Debug` that hides response data (plan Task 1).
   - [ ] One JSON number rule in core (plan Task 2).
   - [ ] References in requests, and `unset_variable` (plan Task 3).
   - [ ] `extract` from headers, and how variables are written and cleared (plan Task 4).
