@@ -309,12 +309,25 @@ fn request_debug_hides_every_value() {
     }
     let json = format!("{:?}", secret_json());
     assert_hidden(&json);
-    for shown in ["user", "pin", "true"] {
-        assert!(json.contains(shown), "{json}");
-    }
+    assert_eq!(json, "<object of 3>");
     let form = format!("{:?}", bodies[2]);
     assert_hidden(&form);
     assert!(form.contains("password"), "{form}");
+}
+
+#[test]
+fn json_debug_shows_kinds_and_counts_only() {
+    let rows = [
+        (JsonValue::Null, "null"),
+        (JsonValue::Bool(true), "<boolean>"),
+        (JsonValue::Number(JsonNumber::Int(7)), "<number>"),
+        (JsonValue::String(SECRET.to_string()), "<string>"),
+        (JsonValue::Array(vec![secret_json()]), "<list of 1>"),
+        (secret_json(), "<object of 3>"),
+    ];
+    for (value, want) in rows {
+        assert_eq!(format!("{value:?}"), want);
+    }
 }
 
 #[test]
@@ -334,12 +347,7 @@ fn debug_escapes_control_characters_in_names() {
         body: Vec::new(),
         truncated: false,
     };
-    let json = JsonValue::Object(vec![(name, JsonValue::Null)]);
-    for debug in [
-        format!("{request:?}"),
-        format!("{response:?}"),
-        format!("{json:?}"),
-    ] {
+    for debug in [format!("{request:?}"), format!("{response:?}")] {
         assert!(!debug.chars().any(char::is_control), "{debug}");
         assert!(debug.contains(r"\r\n"), "{debug}");
     }
@@ -372,7 +380,7 @@ const TESTED_NESTING: usize = 1_000;
 
 #[test]
 fn json_nested_to_the_tested_bound_works_on_a_small_stack() {
-    let (length, leaked) = std::thread::Builder::new()
+    let debug = std::thread::Builder::new()
         .stack_size(2 * 1024 * 1024)
         .spawn(|| {
             let mut value = JsonValue::String(SECRET.to_string());
@@ -382,13 +390,13 @@ fn json_nested_to_the_tested_bound_works_on_a_small_stack() {
             let copy = value.clone();
             assert_eq!(copy, value);
             let debug = format!("{value:?}");
-            (debug.len(), debug.contains(SECRET))
+            debug
         })
         .expect("the thread starts")
         .join()
         .expect("no stack overflow");
-    assert!(length > TESTED_NESTING);
-    assert!(!leaked);
+    // `Debug` no longer walks the levels: it shows the outermost list only.
+    assert_eq!(debug, "<list of 1>");
 }
 
 #[test]
