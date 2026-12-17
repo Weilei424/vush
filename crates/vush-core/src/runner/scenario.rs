@@ -88,6 +88,13 @@ impl ScenarioRunner {
     ///   text, fails as `unset_variable`: nothing is sent, and its report has
     ///   no record. The plan's `base_url` is read only for a request that
     ///   uses `path`.
+    /// - **Variables.** A step's `extract` takes its values from the step's
+    ///   final response, once its status passed. A step that passes writes
+    ///   all of them to `iteration.user.variables`, and one that fails, for
+    ///   any reason, required or not, clears every variable it extracts. Both
+    ///   happen before the step is reported. A step that never started
+    ///   changes none. The variables stay with the user, so the next
+    ///   iteration reads them.
     /// - **Reports.** `sink` is called synchronously, once for each request
     ///   step that started, as soon as the step is judged and before the
     ///   next step starts. `wait` and `repeat` aren't reported. A sink must
@@ -113,9 +120,9 @@ impl ScenarioRunner {
     ///   exactly at its limit finishes normally. The iteration's `steps` have
     ///   no limit of their own.
     /// - **Cancelling.** Dropping the future cancels the iteration: the step
-    ///   in progress is dropped without a report, the executor and the
-    ///   session stay usable, and the reports already made stay with the
-    ///   sink.
+    ///   in progress is dropped without a report and changes no variable, the
+    ///   executor and the session stay usable, and the reports already made
+    ///   stay with the sink.
     /// - **Threads.** The future is `Send` when the executor's and the
     ///   timer's futures are, and the sink is `Send`.
     pub async fn run_iteration<E: HttpExecutor, T: Timer, S: StepSink>(
