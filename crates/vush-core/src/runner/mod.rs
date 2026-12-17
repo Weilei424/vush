@@ -5,6 +5,7 @@ mod build;
 mod extract;
 mod failure;
 mod inputs;
+mod read;
 mod render;
 mod report;
 mod request;
