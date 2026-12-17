@@ -1,0 +1,734 @@
+//! Reading chosen values out of a JSON body.
+//!
+//! A body comes from a server nobody here controls, so it is read in two
+//! parts. One pass checks the whole body and notes only where each wanted
+//! value starts and ends. Then each of those values is built from its own
+//! text, if it is small enough to keep. So what is stored depends on the
+//! paths and the size limit, not on the body.
+//!
+//! - **Stack.** Both parts recurse once for each list or object they are
+//!   inside, and the pass enters none past [`MAX_JSON_DEPTH`].
+//! - **Work.** At each key or item, the pass looks once at each path that
+//!   still leads there, so its work grows at most with the body's length
+//!   times the number of paths. Building a value is linear in its text.
+
+use std::collections::HashSet;
+use std::ops::Range;
+use std::str::Chars;
+
+use crate::plan::{JsonNumber, JsonPath, JsonPathSegment};
+use crate::protocol::{JsonValue, MAX_JSON_DEPTH};
+
+/// What one path found.
+#[derive(Debug, PartialEq)]
+pub(super) enum Found {
+    /// The value, with its type.
+    Value(JsonValue),
+    /// There is nothing at the path.
+    Missing,
+    /// The value's text is longer than the limit.
+    TooLarge,
+    /// A number in the value can't be kept exactly, or text in it isn't
+    /// valid Unicode.
+    Unkeepable,
+}
+
+/// The body isn't one valid JSON document.
+#[derive(Debug, PartialEq)]
+pub(super) struct NotJson;
+
+/// Reads `body` as one JSON document (RFC 8259, in UTF-8), and gives one
+/// result for each of `paths`, in order. `limit` is the most bytes a value
+/// may have as the body sent it, without a string's own quotes.
+///
+/// - A byte-order mark at the start is skipped.
+/// - Lists and objects nest at most [`MAX_JSON_DEPTH`] levels. A deeper body
+///   is [`NotJson`].
+/// - When an object repeats a key, the last one wins, both on a path and
+///   inside a value that is kept. Keys are compared with their escapes read.
+/// - A value no path leads to only has to be valid JSON, so a huge number or
+///   half of a surrogate pair in one doesn't matter.
+pub(super) fn read(body: &[u8], paths: &[&JsonPath], limit: u64) -> Result<Vec<Found>, NotJson> {
+    let text = std::str::from_utf8(body).map_err(|_| NotJson)?;
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let mut cursor = Cursor { text, at: 0 };
+    let mut pass = Pass {
+        paths,
+        active: (0..paths.len()).collect(),
+        spans: vec![None; paths.len()],
+    };
+    pass.value(&mut cursor, 0, 0)?;
+    cursor.skip_spaces();
+    if cursor.peek().is_some() {
+        return Err(NotJson);
+    }
+    let found = |span: Option<Range<usize>>| match span {
+        Some(span) => keep(&text[span], limit),
+        None => Found::Missing,
+    };
+    Ok(pass.spans.into_iter().map(found).collect())
+}
+
+/// The value whose text is `text`, which the pass already checked, if it can
+/// be kept.
+fn keep(text: &str, limit: u64) -> Found {
+    let quotes = if text.starts_with('"') { 2 } else { 0 };
+    if (text.len() - quotes) as u64 > limit {
+        return Found::TooLarge;
+    }
+    match build(&mut Cursor { text, at: 0 }) {
+        Ok(value) => Found::Value(value),
+        Err(Unkeepable) => Found::Unkeepable,
+    }
+}
+
+/// The one pass over the body. It follows the paths and stores no value.
+struct Pass<'p> {
+    paths: &'p [&'p JsonPath],
+    /// The paths, by their place in `paths`, that lead to or through the
+    /// values being read: those of the outermost value, then those of the
+    /// value inside it, and so on. A path is here at most once for each
+    /// level.
+    active: Vec<usize>,
+    /// Where each path's value starts and ends, if it was found.
+    spans: Vec<Option<Range<usize>>>,
+}
+
+impl Pass<'_> {
+    /// Reads one value, which is inside `depth` lists and objects. Its paths
+    /// are those in `active` from `from` on, and each has had its first
+    /// `depth` segments followed.
+    fn value(&mut self, cursor: &mut Cursor<'_>, depth: usize, from: usize) -> Result<(), NotJson> {
+        cursor.skip_spaces();
+        let start = cursor.at;
+        match cursor.peek() {
+            Some(b'[' | b'{') if depth == MAX_JSON_DEPTH => return Err(NotJson),
+            Some(b'[') => {
+                let mut position = 0;
+                cursor.list(|cursor| {
+                    let here = position;
+                    position += 1;
+                    self.inner(cursor, depth, from, |segment| match segment {
+                        JsonPathSegment::Index(index) => u64::from(*index) == here,
+                        JsonPathSegment::Field(_) => false,
+                    })
+                })?;
+            }
+            Some(b'{') => cursor.object(|cursor, key| {
+                self.inner(cursor, depth, from, |segment| match segment {
+                    JsonPathSegment::Field(name) => Unescaped::new(key).eq(name.chars().map(Some)),
+                    JsonPathSegment::Index(_) => false,
+                })
+            })?,
+            _ => {
+                cursor.scalar()?;
+            }
+        }
+        for &path in &self.active[from..] {
+            if self.paths[path].segments().len() == depth {
+                self.spans[path] = Some(start..cursor.at);
+            }
+        }
+        Ok(())
+    }
+
+    /// Reads one value of a list or object that is itself inside `depth`
+    /// others and has the paths in `active` from `from` on. `leads` says
+    /// whether a path's next segment names this value.
+    fn inner(
+        &mut self,
+        cursor: &mut Cursor<'_>,
+        depth: usize,
+        from: usize,
+        leads: impl Fn(&JsonPathSegment) -> bool,
+    ) -> Result<(), NotJson> {
+        let own = self.active.len();
+        for at in from..own {
+            let path = self.active[at];
+            if self.paths[path].segments().get(depth).is_some_and(&leads) {
+                // The key may be a repeated one, and the last one wins, so
+                // what the path found under an earlier one doesn't count.
+                self.spans[path] = None;
+                self.active.push(path);
+            }
+        }
+        self.value(cursor, depth + 1, own)?;
+        self.active.truncate(own);
+        Ok(())
+    }
+}
+
+/// A number or a string that no [`JsonValue`] can hold as it was sent.
+struct Unkeepable;
+
+/// For [`build`], which shares [`Cursor`] with the pass. It only reads text
+/// the pass accepted, so this never happens, and needs no case of its own.
+impl From<NotJson> for Unkeepable {
+    fn from(_: NotJson) -> Self {
+        Self
+    }
+}
+
+/// Builds the next value. When any number, string or key in it can't be
+/// kept, the whole value can't be, even if a later repeat of its key would
+/// replace it. It recurses as deep as the value nests, which the pass has
+/// bounded.
+fn build(cursor: &mut Cursor<'_>) -> Result<JsonValue, Unkeepable> {
+    cursor.skip_spaces();
+    match cursor.peek() {
+        Some(b'[') => {
+            let mut items = Vec::new();
+            cursor.list(|cursor| {
+                items.push(build(cursor)?);
+                Ok::<_, Unkeepable>(())
+            })?;
+            Ok(JsonValue::Array(items))
+        }
+        Some(b'{') => {
+            let mut members = Vec::new();
+            cursor.object(|cursor, key| {
+                members.push((unescape(key)?, build(cursor)?));
+                Ok::<_, Unkeepable>(())
+            })?;
+            keep_last_of_each_key(&mut members);
+            Ok(JsonValue::Object(members))
+        }
+        _ => match cursor.scalar()? {
+            Scalar::Null => Ok(JsonValue::Null),
+            Scalar::Bool(value) => Ok(JsonValue::Bool(value)),
+            Scalar::Number(text) => match JsonNumber::parse(text) {
+                Some(Ok(number)) => Ok(JsonValue::Number(number)),
+                _ => Err(Unkeepable),
+            },
+            Scalar::String(raw) => unescape(raw).map(JsonValue::String),
+        },
+    }
+}
+
+/// Drops every member whose key comes again later. The set makes this linear
+/// in the number of members, and its hash is randomly keyed, so a server
+/// can't pick keys that make it slow.
+fn keep_last_of_each_key(members: &mut Vec<(String, JsonValue)>) {
+    let mut later = HashSet::with_capacity(members.len());
+    let last: Vec<bool> = members
+        .iter()
+        .rev()
+        .map(|(key, _)| later.insert(key.as_str()))
+        .collect();
+    let mut last = last.into_iter().rev();
+    members.retain(|_| last.next() == Some(true));
+}
+
+/// The text of a string, from its raw text between the quotes.
+fn unescape(raw: &str) -> Result<String, Unkeepable> {
+    if !raw.contains('\\') {
+        return Ok(raw.to_owned());
+    }
+    Unescaped::new(raw)
+        .collect::<Option<String>>()
+        .ok_or(Unkeepable)
+}
+
+/// The characters of a string, from its raw text between the quotes, which
+/// [`Cursor::string`] checked. Half of a surrogate pair gives `None`, and
+/// what follows it then means nothing.
+struct Unescaped<'a> {
+    raw: Chars<'a>,
+}
+
+impl<'a> Unescaped<'a> {
+    fn new(raw: &'a str) -> Self {
+        Self { raw: raw.chars() }
+    }
+
+    /// The character of a `\u` escape, from after its `u`. A pair of
+    /// surrogates is one character.
+    fn unicode(&mut self) -> Option<char> {
+        let first = self.hex4()?;
+        if !(0xD800..=0xDBFF).contains(&first) {
+            // `None` for a second half with no first.
+            return char::from_u32(first);
+        }
+        if self.raw.next() != Some('\\') || self.raw.next() != Some('u') {
+            return None;
+        }
+        let second = self.hex4()?;
+        if !(0xDC00..=0xDFFF).contains(&second) {
+            return None;
+        }
+        char::from_u32(0x10000 + ((first - 0xD800) << 10) + (second - 0xDC00))
+    }
+
+    fn hex4(&mut self) -> Option<u32> {
+        (0..4).try_fold(0, |code, _| {
+            Some(code * 16 + self.raw.next()?.to_digit(16)?)
+        })
+    }
+}
+
+impl Iterator for Unescaped<'_> {
+    type Item = Option<char>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let c = self.raw.next()?;
+        if c != '\\' {
+            return Some(Some(c));
+        }
+        Some(match self.raw.next()? {
+            'b' => Some('\u{8}'),
+            'f' => Some('\u{c}'),
+            'n' => Some('\n'),
+            'r' => Some('\r'),
+            't' => Some('\t'),
+            'u' => self.unicode(),
+            // `"`, `\` and `/` stand for themselves.
+            other => Some(other),
+        })
+    }
+}
+
+/// A value that holds no other, with its text not read yet.
+enum Scalar<'a> {
+    Null,
+    Bool(bool),
+    /// In JSON's number grammar.
+    Number(&'a str),
+    /// The raw text between the quotes, with its escapes checked.
+    String(&'a str),
+}
+
+/// A place in JSON text. It holds the whole grammar, which both parts of a
+/// read share.
+struct Cursor<'a> {
+    text: &'a str,
+    /// The next byte to read. It is always at the start of a character,
+    /// except inside [`Cursor::string`].
+    at: usize,
+}
+
+impl<'a> Cursor<'a> {
+    fn peek(&self) -> Option<u8> {
+        self.text.as_bytes().get(self.at).copied()
+    }
+
+    /// Moves past the four characters JSON allows between tokens.
+    fn skip_spaces(&mut self) {
+        while let Some(b' ' | b'\t' | b'\n' | b'\r') = self.peek() {
+            self.at += 1;
+        }
+    }
+
+    /// Moves past spaces, and past `byte` if it comes next. Says whether it
+    /// did.
+    fn eat(&mut self, byte: u8) -> bool {
+        self.skip_spaces();
+        let next = self.peek() == Some(byte);
+        self.at += usize::from(next);
+        next
+    }
+
+    /// Moves past spaces and `byte`, which must come next.
+    fn need(&mut self, byte: u8) -> Result<(), NotJson> {
+        if self.eat(byte) { Ok(()) } else { Err(NotJson) }
+    }
+
+    /// Reads a list. `item` must read each of its values.
+    fn list<E: From<NotJson>>(
+        &mut self,
+        mut item: impl FnMut(&mut Self) -> Result<(), E>,
+    ) -> Result<(), E> {
+        self.need(b'[')?;
+        if self.eat(b']') {
+            return Ok(());
+        }
+        loop {
+            item(self)?;
+            if !self.eat(b',') {
+                return Ok(self.need(b']')?);
+            }
+        }
+    }
+
+    /// Reads an object. `member` gets the raw text of each key, and must
+    /// read the value after it.
+    fn object<E: From<NotJson>>(
+        &mut self,
+        mut member: impl FnMut(&mut Self, &'a str) -> Result<(), E>,
+    ) -> Result<(), E> {
+        self.need(b'{')?;
+        if self.eat(b'}') {
+            return Ok(());
+        }
+        loop {
+            let key = self.string()?;
+            self.need(b':')?;
+            member(self, key)?;
+            if !self.eat(b',') {
+                return Ok(self.need(b'}')?);
+            }
+        }
+    }
+
+    /// Reads a value that isn't a list or an object.
+    fn scalar(&mut self) -> Result<Scalar<'a>, NotJson> {
+        match self.peek() {
+            Some(b'"') => self.string().map(Scalar::String),
+            Some(b'n') => self.word("null", Scalar::Null),
+            Some(b't') => self.word("true", Scalar::Bool(true)),
+            Some(b'f') => self.word("false", Scalar::Bool(false)),
+            _ => {
+                let start = self.at;
+                let rest = &self.text.as_bytes()[start..];
+                let (length, _) = JsonNumber::scan(rest).ok_or(NotJson)?;
+                self.at += length;
+                Ok(Scalar::Number(&self.text[start..self.at]))
+            }
+        }
+    }
+
+    fn word(&mut self, word: &str, scalar: Scalar<'a>) -> Result<Scalar<'a>, NotJson> {
+        if !self.text.as_bytes()[self.at..].starts_with(word.as_bytes()) {
+            return Err(NotJson);
+        }
+        self.at += word.len();
+        Ok(scalar)
+    }
+
+    /// Reads a string, and gives its raw text between the quotes. Its
+    /// escapes are well formed, though a `\u` one may be half of a pair.
+    fn string(&mut self) -> Result<&'a str, NotJson> {
+        self.need(b'"')?;
+        let start = self.at;
+        loop {
+            match self.take()? {
+                b'"' => return Ok(&self.text[start..self.at - 1]),
+                b'\\' => match self.take()? {
+                    b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => {}
+                    b'u' => {
+                        for _ in 0..4 {
+                            if !self.take()?.is_ascii_hexdigit() {
+                                return Err(NotJson);
+                            }
+                        }
+                    }
+                    _ => return Err(NotJson),
+                },
+                0..=0x1F => return Err(NotJson),
+                _ => {}
+            }
+        }
+    }
+
+    /// Moves past one byte of a string, which must not end here.
+    fn take(&mut self) -> Result<u8, NotJson> {
+        let byte = self.peek().ok_or(NotJson)?;
+        self.at += 1;
+        Ok(byte)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::plan::JsonNumber::{Float, Int, UInt};
+    use serde_json::Value;
+
+    fn path(text: &str) -> JsonPath {
+        text.parse().unwrap()
+    }
+
+    /// What `read` finds at `at`, with no size limit.
+    fn found(document: impl AsRef<[u8]>, at: &str) -> Result<Found, NotJson> {
+        let mut found = read(document.as_ref(), &[&path(at)], u64::MAX)?;
+        assert_eq!(found.len(), 1);
+        Ok(found.remove(0))
+    }
+
+    fn int(value: i64) -> Found {
+        Found::Value(JsonValue::Number(Int(value)))
+    }
+
+    fn string(text: &str) -> Found {
+        Found::Value(JsonValue::String(text.to_owned()))
+    }
+
+    /// An object whose members are integers.
+    fn object(members: &[(&str, i64)]) -> JsonValue {
+        JsonValue::Object(
+            members
+                .iter()
+                .map(|(key, value)| ((*key).to_owned(), JsonValue::Number(Int(*value))))
+                .collect(),
+        )
+    }
+
+    /// The value at `at` in `document`.
+    fn value_at<'v>(document: &'v Value, at: &JsonPath) -> Option<&'v Value> {
+        at.segments()
+            .iter()
+            .try_fold(document, |value, segment| match segment {
+                JsonPathSegment::Field(name) => value.get(name.as_str()),
+                JsonPathSegment::Index(index) => value.get(*index as usize),
+            })
+    }
+
+    /// Whether both hold the same value. `serde_json` doesn't keep the order
+    /// of an object's keys, so it doesn't count here.
+    fn same(ours: &JsonValue, theirs: &Value) -> bool {
+        match (ours, theirs) {
+            (JsonValue::Null, Value::Null) => true,
+            (JsonValue::Bool(ours), Value::Bool(theirs)) => ours == theirs,
+            (JsonValue::Number(Int(ours)), Value::Number(theirs)) => theirs.as_i64() == Some(*ours),
+            (JsonValue::Number(UInt(ours)), Value::Number(theirs)) => {
+                theirs.as_u64() == Some(*ours)
+            }
+            (JsonValue::Number(Float(ours)), Value::Number(theirs)) => {
+                theirs.is_f64() && theirs.as_f64() == Some(*ours)
+            }
+            (JsonValue::String(ours), Value::String(theirs)) => ours == theirs,
+            (JsonValue::Array(ours), Value::Array(theirs)) => {
+                ours.len() == theirs.len()
+                    && ours
+                        .iter()
+                        .zip(theirs)
+                        .all(|(ours, theirs)| same(ours, theirs))
+            }
+            (JsonValue::Object(ours), Value::Object(theirs)) => {
+                ours.len() == theirs.len()
+                    && ours
+                        .iter()
+                        .all(|(key, ours)| theirs.get(key).is_some_and(|theirs| same(ours, theirs)))
+            }
+            _ => false,
+        }
+    }
+
+    #[test]
+    fn agrees_with_serde_json() {
+        let spaced = r#" { "a" : [ 1 , 2 ] , "b" : { } , "c" : [ ] } "#.replace(' ', " \t\r\n");
+        let valid = [
+            "null",
+            "true",
+            "false",
+            "0",
+            "0.1",
+            "1e3",
+            "1E+2",
+            "25e-1",
+            "-5",
+            "18446744073709551615",
+            r#""""#,
+            r#""text""#,
+            "[]",
+            "{}",
+            "[[]]",
+            "[{}]",
+            r#"{"a":[1,{"b":[]}],"c":{"d":{}}}"#,
+            &spaced,
+            r#""\"\\\/\b\f\n\r\t\u0061\u00E9""#,
+            r#""\ud83d\ude00""#,
+            r#""é""#,
+            r#""\u0000""#,
+            "\"\u{7f}\"",
+            r#"{"items":[{"id":1},{"id":2}],"a-b":{"c":null}}"#,
+        ];
+        let broken: [&[u8]; 31] = [
+            b"",
+            b"  ",
+            b"{",
+            b"[",
+            b"[1,]",
+            b"[,1]",
+            b"[1",
+            br#"{"a":1,}"#,
+            b"{a:1}",
+            br#"{"a" 1}"#,
+            br#"{"a"}"#,
+            br#"{"a":}"#,
+            b"[1 2]",
+            b"[1}",
+            b"1 2",
+            b"01",
+            b"+1",
+            b"-",
+            b"1.",
+            b".5",
+            b"1e",
+            b"tru",
+            b"nullx",
+            b"'a'",
+            b"\"a",
+            br#""\x""#,
+            br#""\u12""#,
+            br#""\u12g4""#,
+            b"\"a\tb\"",
+            "\u{a0}1".as_bytes(),
+            b"\"\xff\"",
+        ];
+        let paths = [
+            "$",
+            "$.items[1].id",
+            "$.items[2]",
+            "$.a-b.c",
+            "$.a-b.c.d",
+            "$.items.id",
+            "$[0]",
+        ];
+        for at in paths {
+            for document in valid {
+                let theirs: Value = serde_json::from_str(document).unwrap();
+                match (found(document, at), value_at(&theirs, &path(at))) {
+                    (Ok(Found::Value(ours)), Some(theirs)) => {
+                        assert!(same(&ours, theirs), "{document} at {at}");
+                    }
+                    (Ok(Found::Missing), None) => {}
+                    (ours, theirs) => panic!("{document} at {at}: {ours:?}, {theirs:?}"),
+                }
+            }
+            for document in broken {
+                let text = String::from_utf8_lossy(document);
+                assert!(serde_json::from_slice::<Value>(document).is_err(), "{text}");
+                assert_eq!(found(document, at), Err(NotJson), "{text} at {at}");
+            }
+        }
+    }
+
+    #[test]
+    fn differs_from_serde_json_on_purpose() {
+        let deep = format!("{}1{}", "[".repeat(128), "]".repeat(128));
+        let deepest = format!("${}", "[0]".repeat(128));
+        let rows = [
+            // An integer is kept exactly or not at all, never rounded.
+            (
+                "18446744073709551616",
+                "$",
+                Some(Value::from(2f64.powi(64))),
+                Found::Unkeepable,
+            ),
+            (
+                "-9223372036854775809",
+                "$",
+                Some(Value::from(-(2f64.powi(63)))),
+                Found::Unkeepable,
+            ),
+            // A problem in a value nobody asked for doesn't matter.
+            (
+                r#"{"big":18446744073709551616,"a":1}"#,
+                "$.a",
+                Some(Value::from(1)),
+                int(1),
+            ),
+            // The grammar allows any exponent, so the body is JSON.
+            ("1e999", "$", None, Found::Unkeepable),
+            // It allows half of a surrogate pair too, which no `String` can
+            // hold.
+            (r#""\ud800""#, "$", None, Found::Unkeepable),
+            (r#""\ude00""#, "$", None, Found::Unkeepable),
+            (r#""\ud800\u0061""#, "$", None, Found::Unkeepable),
+            (r#"{"x":"\ud800","a":1}"#, "$.a", None, int(1)),
+            (r#"{"\ud800":2,"a":1}"#, "$.a", None, int(1)),
+            // A test file reads `-0` as the integer 0.
+            ("-0", "$", Some(Value::from(-0.0)), int(0)),
+            // A byte-order mark at the start is skipped, as in a test file.
+            ("\u{feff}1", "$", None, int(1)),
+            // The limit is 128 levels, as for files and request bodies.
+            // `serde_json` stops at 127.
+            (&deep, &deepest, None, int(1)),
+        ];
+        for (document, at, theirs, ours) in rows {
+            let parsed = serde_json::from_str::<Value>(document).ok();
+            let parsed = parsed.as_ref().and_then(|v| value_at(v, &path(at)));
+            assert_eq!(parsed, theirs.as_ref(), "{document} at {at}");
+            assert_eq!(found(document, at), Ok(ours), "{document} at {at}");
+        }
+    }
+
+    #[test]
+    fn nests_up_to_128_levels() {
+        for (open, close) in [("[", "]"), (r#"{"a":"#, "}")] {
+            let nested = |levels| format!("{}1{}", open.repeat(levels), close.repeat(levels));
+            assert!(matches!(found(nested(128), "$"), Ok(Found::Value(_))));
+            assert_eq!(found(nested(129), "$"), Err(NotJson));
+
+            // Off the wanted path, inside one object more.
+            let beside = |levels| format!(r#"{{"b":1,"deep":{}}}"#, nested(levels));
+            assert_eq!(found(beside(127), "$.b"), Ok(int(1)));
+            assert_eq!(found(beside(128), "$.b"), Err(NotJson));
+
+            assert_eq!(found(open.repeat(1_000_000), "$"), Err(NotJson));
+        }
+        // A path may be longer than any document is deep.
+        let lists = format!("{}1{}", "[".repeat(128), "]".repeat(128));
+        let longer = format!("${}", "[0]".repeat(129));
+        assert_eq!(found(lists, &longer), Ok(Found::Missing));
+    }
+
+    #[test]
+    fn the_last_of_repeated_keys_wins() {
+        assert_eq!(found(r#"{"a":1,"a":2}"#, "$.a"), Ok(int(2)));
+        assert_eq!(found(r#"{"a":{"b":1},"a":3}"#, "$.a.b"), Ok(Found::Missing));
+        assert_eq!(found(r#"{"a":[1],"a":[]}"#, "$.a[0]"), Ok(Found::Missing));
+        assert_eq!(found(r#"{"\u0061":1}"#, "$.a"), Ok(int(1)));
+        assert_eq!(found(r#"{"a":1,"\u0061":2}"#, "$.a"), Ok(int(2)));
+        // So does the last one inside a value that is kept, where it stands.
+        assert_eq!(
+            found(r#"{"a":1,"b":2,"\u0061":3,"c":4}"#, "$"),
+            Ok(Found::Value(object(&[("b", 2), ("a", 3), ("c", 4)])))
+        );
+    }
+
+    #[test]
+    fn paths_can_repeat_and_overlap() {
+        let paths = ["$.user.id", "$", "$.user", "$.user.id"].map(path);
+        let user = object(&[("id", 7)]);
+        let whole = JsonValue::Object(vec![("user".to_owned(), user.clone())]);
+        assert_eq!(
+            read(br#"{"user":{"id":7}}"#, &paths.each_ref(), u64::MAX),
+            Ok(vec![
+                int(7),
+                Found::Value(whole),
+                Found::Value(user),
+                int(7)
+            ])
+        );
+    }
+
+    #[test]
+    fn a_value_is_measured_as_it_was_sent() {
+        let rows = [
+            (r#""abcd""#, 4, string("abcd")),
+            (r#""\u0061""#, 6, string("a")),
+            (r#" {"a": 1} "#, 8, Found::Value(object(&[("a", 1)]))),
+            ("12345", 5, int(12345)),
+        ];
+        for (document, size, value) in rows {
+            let within = |limit| read(document.as_bytes(), &[&path("$")], limit);
+            assert_eq!(within(size), Ok(vec![value]), "{document}");
+            assert_eq!(within(size - 1), Ok(vec![Found::TooLarge]), "{document}");
+        }
+        assert_eq!(
+            read(
+                br#"{"big":"abcde","a":1}"#,
+                &[&path("$.big"), &path("$.a")],
+                4
+            ),
+            Ok(vec![Found::TooLarge, int(1)])
+        );
+    }
+
+    #[test]
+    fn no_cut_of_a_document_panics() {
+        let document = r#"{"é":"a\n\u0061\ud83d\ude00é" , "n":[-1.5e+3,0,true,false,null],"o":{"k":{}},"l":[]}"#;
+        let paths = ["$", "$.n[3]", "$.o.k", "$.l[0]"].map(path);
+        let paths = paths.each_ref();
+        let bytes = document.as_bytes();
+        for end in 0..bytes.len() {
+            assert_eq!(
+                read(&bytes[..end], &paths, u64::MAX),
+                Err(NotJson),
+                "cut at {end}"
+            );
+        }
+        assert!(read(bytes, &paths, u64::MAX).is_ok());
+    }
+}
