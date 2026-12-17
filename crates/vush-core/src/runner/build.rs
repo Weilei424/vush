@@ -3,12 +3,12 @@
 
 use std::fmt;
 
-use crate::plan::{PathSegment, PlanPath, RequestStep, Scenario, Step};
+use crate::plan::{ExtractSource, PathSegment, PlanPath, RequestStep, Scenario, Step};
 
 /// What a runner can't run yet. Each later item of Phase 3 lifts one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Unsupported {
-    /// `extract`.
+    /// `extract` with a `json_path` source.
     Extract,
     /// `expect.body_contains`.
     BodyContains,
@@ -195,7 +195,11 @@ fn check_request(request: &RequestStep, path: &[PathSegment]) -> Result<(), Runn
             &["request", "expect", "json"],
         ));
     }
-    if !request.extract.is_empty() {
+    if request
+        .extract
+        .iter()
+        .any(|extraction| matches!(extraction.source, ExtractSource::JsonPath(_)))
+    {
         return Err(refuse(Unsupported::Extract, path, &["request", "extract"]));
     }
     Ok(())
