@@ -1,0 +1,388 @@
+//! Filling a request's templates in from an iteration's values.
+//!
+//! A string's text is the string itself, and any other value's is compact
+//! JSON, except `null`, which has none. A value is data, so nothing in it is
+//! read as a template. Inside a URL it is percent-encoded, so it can't add a
+//! path segment or a query, unless the test puts it at the start. One limit
+//! stays: a value of `.` or `..` that fills a whole segment still moves the
+//! path, because URL rules read it as a dot segment even when encoded.
+
+use std::borrow::Cow;
+
+use crate::plan::{JsonNumber, JsonTemplate, Template, TemplatePart, VarRef};
+use crate::protocol::JsonValue;
+
+use super::inputs::{Scopes, Variables, Vu};
+
+/// Where the references of one request step read their values.
+pub(super) struct Values<'a> {
+    pub vu: Vu,
+    pub user: &'a Variables,
+    pub scopes: Scopes<'a>,
+}
+
+/// A reference has no value, or one with no text form.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Unset;
+
+impl<'a> Values<'a> {
+    /// The value `var` reads. `vu.id` and `vu.iteration` always have one.
+    fn get(&self, var: &VarRef) -> Result<Cow<'a, JsonValue>, Unset> {
+        let (store, name) = match var {
+            VarRef::Vu(name) => (self.user, name),
+            VarRef::Scenario(name) => (self.scopes.scenario, name),
+            VarRef::Global(name) => (self.scopes.global, name),
+            VarRef::Env(name) => (self.scopes.env, name),
+            VarRef::VuId => return Ok(Cow::Owned(integer(self.vu.id.get().into()))),
+            VarRef::VuIteration => return Ok(Cow::Owned(integer(self.vu.iteration))),
+        };
+        store.get(name).map(Cow::Borrowed).ok_or(Unset)
+    }
+}
+
+/// `value` as a file's numbers are kept: `Int`, or `UInt` above `i64::MAX`.
+fn integer(value: u64) -> JsonValue {
+    JsonValue::Number(match i64::try_from(value) {
+        Ok(value) => JsonNumber::Int(value),
+        Err(_) => JsonNumber::UInt(value),
+    })
+}
+
+/// The template's text, with every value as written: for `query`, `headers`,
+/// `form`, a text body, and a `json` string that isn't exactly one reference.
+pub(super) fn text(template: &Template, values: &Values<'_>) -> Result<String, Unset> {
+    fill(template, values, |_, _| true)
+}
+
+/// For a request's `path`. A reference that is the template's first part
+/// goes in as written, and every other value is percent-encoded.
+pub(super) fn path(template: &Template, values: &Values<'_>) -> Result<String, Unset> {
+    fill(template, values, |index, _| index == 0)
+}
+
+/// For a request's `url` and the plan's `base_url`. A value goes in as
+/// written until the URL's path, query or fragment has started, and is
+/// percent-encoded from there on.
+pub(super) fn url(template: &Template, values: &Values<'_>) -> Result<String, Unset> {
+    fill(template, values, |_, so_far| !past_authority(so_far))
+}
+
+/// A `json` body. A string that is exactly one reference becomes the value
+/// itself, with its type, `null` included. Any other string is text. It
+/// recurses as deep as the plan's own checks did, so the plan's nesting bound
+/// covers it.
+pub(super) fn json(template: &JsonTemplate, values: &Values<'_>) -> Result<JsonValue, Unset> {
+    Ok(match template {
+        JsonTemplate::Null => JsonValue::Null,
+        JsonTemplate::Bool(value) => JsonValue::Bool(*value),
+        JsonTemplate::Number(number) => JsonValue::Number(*number),
+        JsonTemplate::String(template) => match template.parts() {
+            [TemplatePart::Var(var)] => values.get(var)?.into_owned(),
+            _ => JsonValue::String(text(template, values)?),
+        },
+        JsonTemplate::Array(items) => JsonValue::Array(
+            items
+                .iter()
+                .map(|item| json(item, values))
+                .collect::<Result<_, _>>()?,
+        ),
+        JsonTemplate::Object(members) => JsonValue::Object(
+            members
+                .iter()
+                .map(|(key, value)| Ok((key.clone(), json(value, values)?)))
+                .collect::<Result<_, _>>()?,
+        ),
+    })
+}
+
+/// Joins the template's literal text and its values' text. `as_written`
+/// takes the index of a reference's part and the text built so far, and says
+/// whether the value goes in as it is or percent-encoded.
+fn fill(
+    template: &Template,
+    values: &Values<'_>,
+    as_written: impl Fn(usize, &str) -> bool,
+) -> Result<String, Unset> {
+    let mut out = String::new();
+    for (index, part) in template.parts().iter().enumerate() {
+        match part {
+            TemplatePart::Text(literal) => out.push_str(literal),
+            TemplatePart::Var(var) => {
+                let value = values.get(var)?;
+                let text = value_text(&value)?;
+                if as_written(index, &out) {
+                    out.push_str(&text);
+                } else {
+                    push_encoded(&text, &mut out);
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// A value's text. `null` has none, and neither has a value that can't be
+/// written as JSON.
+fn value_text(value: &JsonValue) -> Result<Cow<'_, str>, Unset> {
+    match value {
+        JsonValue::Null => Err(Unset),
+        JsonValue::String(text) => Ok(Cow::Borrowed(text)),
+        _ => {
+            let mut text = String::new();
+            value.write_compact(&mut text).map_err(|_| Unset)?;
+            Ok(Cow::Owned(text))
+        }
+    }
+}
+
+/// Whether the path, query or fragment of the URL that starts with `so_far`
+/// has started: a `/`, `?` or `#` follows its `://`.
+fn past_authority(so_far: &str) -> bool {
+    so_far
+        .split_once("://")
+        .is_some_and(|(_, rest)| rest.contains(['/', '?', '#']))
+}
+
+/// Appends `text` to `out` with every byte percent-encoded, `%` included,
+/// except `A-Z a-z 0-9 - . _ ~`, the bytes a `query` keeps as they are.
+fn push_encoded(text: &str, out: &mut String) {
+    const HEX: [char; 16] = [
+        '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'A', 'B', 'C', 'D', 'E', 'F',
+    ];
+    for byte in text.bytes() {
+        if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
+            out.push(char::from(byte));
+        } else {
+            out.push('%');
+            out.push(HEX[usize::from(byte >> 4)]);
+            out.push(HEX[usize::from(byte & 0xf)]);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::num::NonZeroU32;
+
+    use super::*;
+    use crate::plan::JsonNumber::{Float, Int, UInt};
+
+    fn s(text: &str) -> JsonValue {
+        JsonValue::String(text.to_owned())
+    }
+
+    fn list(items: Vec<JsonValue>) -> JsonValue {
+        JsonValue::Array(items)
+    }
+
+    fn object(members: Vec<(&str, JsonValue)>) -> JsonValue {
+        JsonValue::Object(
+            members
+                .into_iter()
+                .map(|(key, value)| (key.to_owned(), value))
+                .collect(),
+        )
+    }
+
+    fn tpl(text: &str) -> Template {
+        text.parse().unwrap()
+    }
+
+    /// Calls `check` with `pairs` as the user's variables, in user 1's first
+    /// iteration, with empty scopes.
+    fn with_values<T>(pairs: &[(&str, JsonValue)], check: impl FnOnce(&Values<'_>) -> T) -> T {
+        let mut user = Variables::new();
+        for (name, value) in pairs {
+            user.set(*name, value.clone());
+        }
+        let empty = Variables::new();
+        check(&Values {
+            vu: Vu {
+                id: NonZeroU32::MIN,
+                iteration: 0,
+            },
+            user: &user,
+            scopes: Scopes {
+                env: &empty,
+                global: &empty,
+                scenario: &empty,
+            },
+        })
+    }
+
+    #[test]
+    fn each_kind_of_value_has_its_text() {
+        let rows = [
+            (s("a b"), Some("a b")),
+            (JsonValue::Number(Int(7)), Some("7")),
+            (
+                JsonValue::Number(UInt(u64::MAX)),
+                Some("18446744073709551615"),
+            ),
+            (JsonValue::Number(Float(1.5)), Some("1.5")),
+            (JsonValue::Number(Float(1.0)), Some("1")),
+            (JsonValue::Bool(true), Some("true")),
+            (JsonValue::Bool(false), Some("false")),
+            (
+                list(vec![JsonValue::Number(Int(1)), s("a"), JsonValue::Null]),
+                Some(r#"[1,"a",null]"#),
+            ),
+            (
+                object(vec![("b", JsonValue::Number(Int(1))), ("a", list(vec![]))]),
+                Some(r#"{"b":1,"a":[]}"#),
+            ),
+            (JsonValue::Null, None),
+            (JsonValue::Number(Float(f64::NAN)), None),
+        ];
+        for (row, (value, want)) in rows.into_iter().enumerate() {
+            with_values(&[("x", value)], |values| {
+                assert_eq!(
+                    text(&tpl("${x}"), values),
+                    want.map(str::to_owned).ok_or(Unset),
+                    "row {row}"
+                );
+                assert_eq!(
+                    text(&tpl("<${x}>"), values),
+                    want.map(|want| format!("<{want}>")).ok_or(Unset),
+                    "row {row}"
+                );
+            });
+        }
+    }
+
+    #[test]
+    fn a_path_encodes_every_value_but_a_first_one() {
+        let rows = [
+            ("/users/${x}", "a/b?c", "/users/a%2Fb%3Fc"),
+            ("/search?q=${x}", "a&b=c", "/search?q=a%26b%3Dc"),
+            ("/${x}", "é%~", "/%C3%A9%25~"),
+            ("${x}", "/orders/17?full=1", "/orders/17?full=1"),
+            ("${x}${x}", "a/b", "a/ba%2Fb"),
+            ("${e}${x}", "a/b", "a%2Fb"),
+        ];
+        for (template, x, want) in rows {
+            with_values(&[("e", s("")), ("x", s(x))], |values| {
+                assert_eq!(
+                    path(&tpl(template), values).as_deref(),
+                    Ok(want),
+                    "{template}"
+                );
+            });
+        }
+    }
+
+    #[test]
+    fn a_url_encodes_values_once_its_path_starts() {
+        let rows = [
+            (
+                "${x}",
+                vec![("x", "https://api.test/items?page=2")],
+                "https://api.test/items?page=2",
+            ),
+            (
+                "${b}/v1",
+                vec![("b", "https://api.test")],
+                "https://api.test/v1",
+            ),
+            (
+                "https://${h}/v1/${x}",
+                vec![("h", "api.test:8443"), ("x", "a/b")],
+                "https://api.test:8443/v1/a%2Fb",
+            ),
+            (
+                "https://${h}?q=${x}",
+                vec![("h", "api.test"), ("x", "a/b")],
+                "https://api.test?q=a%2Fb",
+            ),
+            (
+                "${b}${x}",
+                vec![("b", "https://api.test/v1/"), ("x", "a/b")],
+                "https://api.test/v1/a%2Fb",
+            ),
+            (
+                "https://${e}${h}/",
+                vec![("e", ""), ("h", "api.test:8443")],
+                "https://api.test:8443/",
+            ),
+        ];
+        for (template, pairs, want) in rows {
+            let pairs: Vec<_> = pairs
+                .into_iter()
+                .map(|(name, value)| (name, s(value)))
+                .collect();
+            with_values(&pairs, |values| {
+                assert_eq!(
+                    url(&tpl(template), values).as_deref(),
+                    Ok(want),
+                    "{template}"
+                );
+            });
+        }
+    }
+
+    #[test]
+    fn a_whole_reference_in_json_keeps_its_type() {
+        let whole = || JsonTemplate::String(tpl("${x}"));
+        let part = || JsonTemplate::String(tpl("n=${x}"));
+        let body = JsonTemplate::Object(vec![
+            ("a".to_owned(), whole()),
+            ("b".to_owned(), JsonTemplate::Array(vec![whole()])),
+            ("c".to_owned(), part()),
+        ]);
+        let rows = [
+            (JsonValue::Number(Int(7)), "n=7"),
+            (JsonValue::Bool(true), "n=true"),
+            (list(vec![JsonValue::Number(Int(1))]), "n=[1]"),
+            (
+                object(vec![("k", JsonValue::Number(Int(1)))]),
+                r#"n={"k":1}"#,
+            ),
+        ];
+        for (value, as_text) in rows {
+            let want = object(vec![
+                ("a", value.clone()),
+                ("b", list(vec![value.clone()])),
+                ("c", s(as_text)),
+            ]);
+            with_values(&[("x", value)], |values| {
+                assert_eq!(json(&body, values), Ok(want), "{as_text}");
+            });
+        }
+        with_values(&[("x", JsonValue::Null)], |values| {
+            assert_eq!(json(&whole(), values), Ok(JsonValue::Null));
+            assert_eq!(json(&part(), values), Err(Unset));
+        });
+    }
+
+    /// `vu.iteration` is `Int` while it fits, as a file's numbers are, and
+    /// `UInt` above that.
+    #[test]
+    fn the_built_in_values_are_integers() {
+        let largest = i64::MAX.unsigned_abs();
+        let empty = Variables::new();
+        for (iteration, want) in [
+            (0, Int(0)),
+            (largest, Int(i64::MAX)),
+            (largest + 1, UInt(largest + 1)),
+        ] {
+            let values = Values {
+                vu: Vu {
+                    id: NonZeroU32::MAX,
+                    iteration,
+                },
+                user: &empty,
+                scopes: Scopes {
+                    env: &empty,
+                    global: &empty,
+                    scenario: &empty,
+                },
+            };
+            let whole = |text| json(&JsonTemplate::String(tpl(text)), &values);
+            assert_eq!(
+                whole("${vu.id}"),
+                Ok(JsonValue::Number(Int(u32::MAX.into())))
+            );
+            assert_eq!(whole("${vu.iteration}"), Ok(JsonValue::Number(want)));
+        }
+    }
+}
