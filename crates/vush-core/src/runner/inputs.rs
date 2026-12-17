@@ -35,9 +35,9 @@ pub struct UserState<S> {
     /// `pool: vu`. Phase 4 fills it, one per user, from
     /// `HttpExecutor::new_session`.
     pub session: S,
-    /// The user's own variables, from `extract` in `vu_setup`, `steps` and
-    /// `vu_teardown`. P3.2 writes them, and Phase 4 keeps or restores them by
-    /// `state`.
+    /// The user's own variables, which `${x}` reads: the names that
+    /// `vu_setup`, `steps` and `vu_teardown` extract. Phase 4 keeps or
+    /// restores them by `state`.
     pub variables: Variables,
 }
 
@@ -65,8 +65,8 @@ pub struct Scopes<'a> {
     pub scenario: &'a Variables,
 }
 
-/// Names, each with a typed value. Nothing writes one in P3.1: the item that
-/// fills each store adds a writer.
+/// Names, each with a typed value. References read a value by its name, and
+/// [`Variables::set`] writes one.
 #[derive(Clone, Default, PartialEq)]
 pub struct Variables {
     map: BTreeMap<String, JsonValue>,
@@ -81,6 +81,12 @@ impl Variables {
     /// The value held under `name`, if any.
     pub fn get(&self, name: &str) -> Option<&JsonValue> {
         self.map.get(name)
+    }
+
+    /// Holds `value` under `name`, in place of any value it had. It doesn't
+    /// check the value's size.
+    pub fn set(&mut self, name: impl Into<String>, value: JsonValue) {
+        self.map.insert(name.into(), value);
     }
 
     /// How many names are set.
@@ -111,12 +117,8 @@ mod tests {
 
     fn sample() -> Variables {
         let mut variables = Variables::new();
-        variables
-            .map
-            .insert("token".into(), JsonValue::String("CANARY-7f3a".into()));
-        variables
-            .map
-            .insert("id".into(), JsonValue::Number(JsonNumber::Int(7)));
+        variables.set("token", JsonValue::String("CANARY-7f3a".into()));
+        variables.set("id", JsonValue::Number(JsonNumber::Int(7)));
         variables
     }
 
@@ -146,6 +148,14 @@ mod tests {
         assert_eq!(variables.get("nope"), None);
         assert_eq!(variables.len(), 2);
         assert!(Variables::new().is_empty());
+    }
+
+    #[test]
+    fn setting_a_name_again_replaces_its_value() {
+        let mut variables = sample();
+        variables.set("id", JsonValue::Null);
+        assert_eq!(variables.get("id"), Some(&JsonValue::Null));
+        assert_eq!(variables.len(), 2);
     }
 
     #[test]
