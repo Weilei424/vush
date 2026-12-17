@@ -1,75 +1,10 @@
 //! The number rule and the typing rule for unquoted YAML values. Both readers
-//! call `parse_number`, so a number reads the same in YAML and JSON.
+//! call `JsonNumber::parse`, so a number reads the same in YAML and JSON.
 
-use vush_core::plan::JsonNumber;
+use vush_core::plan::{JsonNumber, NumberProblem};
 
 /// Message for an unquoted value that YAML versions read differently.
 pub(crate) const AMBIGUOUS_NUMBER: &str = "unquoted value looks like a number, but YAML versions read it differently. Quote it, or write it as a plain decimal";
-
-/// Why a well-formed number can't be kept exactly.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) enum NumberProblem {
-    OutOfRange,
-    TooLarge,
-}
-
-impl NumberProblem {
-    pub(crate) fn message(self) -> &'static str {
-        match self {
-            NumberProblem::OutOfRange => "integer outside the supported range",
-            NumberProblem::TooLarge => "number too large",
-        }
-    }
-}
-
-/// `None` when `text` isn't in JSON's number grammar.
-pub(crate) fn parse_number(text: &str) -> Option<Result<JsonNumber, NumberProblem>> {
-    let bytes = text.as_bytes();
-    // One optional minus sign. JSON's grammar has no leading plus.
-    let mut i = usize::from(bytes.first() == Some(&b'-'));
-    match bytes.get(i)? {
-        b'0' => i += 1,
-        b'1'..=b'9' => i += digits(&bytes[i..]),
-        _ => return None,
-    }
-    let mut is_float = false;
-    if bytes.get(i) == Some(&b'.') {
-        let n = digits(&bytes[i + 1..]);
-        if n == 0 {
-            return None;
-        }
-        i += 1 + n;
-        is_float = true;
-    }
-    if matches!(bytes.get(i), Some(b'e' | b'E')) {
-        let mut j = i + 1;
-        if matches!(bytes.get(j), Some(b'+' | b'-')) {
-            j += 1;
-        }
-        let n = digits(&bytes[j..]);
-        if n == 0 {
-            return None;
-        }
-        i = j + n;
-        is_float = true;
-    }
-    if i != bytes.len() {
-        return None;
-    }
-    if is_float {
-        return Some(match text.parse::<f64>() {
-            Ok(value) if value.is_finite() => Ok(JsonNumber::Float(value)),
-            _ => Err(NumberProblem::TooLarge),
-        });
-    }
-    if let Ok(value) = text.parse::<i64>() {
-        return Some(Ok(JsonNumber::Int(value)));
-    }
-    Some(match text.parse::<u64>() {
-        Ok(value) => Ok(JsonNumber::UInt(value)),
-        Err(_) => Err(NumberProblem::OutOfRange),
-    })
-}
 
 /// Length of the run of ASCII digits at the start of `bytes`.
 fn digits(bytes: &[u8]) -> usize {
@@ -94,7 +29,7 @@ pub(crate) fn classify_plain(text: &str) -> Plain {
         "false" | "False" | "FALSE" => return Plain::Bool(false),
         _ => {}
     }
-    match parse_number(text) {
+    match JsonNumber::parse(text) {
         Some(Ok(number)) => Plain::Number(number),
         Some(Err(problem)) => Plain::BadNumber(problem),
         None if is_ambiguous(text) => Plain::Ambiguous,
@@ -157,73 +92,7 @@ fn is_ambiguous(text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use JsonNumber::{Float, Int, UInt};
-
-    #[test]
-    fn numbers_keep_their_exact_variant() {
-        for (text, want) in [
-            ("0", Int(0)),
-            ("-0", Int(0)),
-            ("2", Int(2)),
-            ("-3", Int(-3)),
-            ("9223372036854775807", Int(i64::MAX)),
-            ("-9223372036854775808", Int(i64::MIN)),
-            ("9223372036854775808", UInt(1 << 63)),
-            ("18446744073709551615", UInt(u64::MAX)),
-            ("2.5", Float(2.5)),
-            ("-2.5", Float(-2.5)),
-            ("0.15", Float(0.15)),
-            ("1e3", Float(1000.0)),
-            ("1E+2", Float(100.0)),
-            ("1e-2", Float(0.01)),
-            ("1e-400", Float(0.0)),
-        ] {
-            assert_eq!(parse_number(text), Some(Ok(want)), "{text}");
-        }
-        // -0.0 compares equal to 0.0, so check the sign separately.
-        let Some(Ok(Float(value))) = parse_number("-0.0") else {
-            panic!("not a float")
-        };
-        assert!(value == 0.0 && value.is_sign_negative());
-    }
-
-    #[test]
-    fn numbers_out_of_range_are_problems_never_floats() {
-        for text in [
-            "18446744073709551616",
-            "-9223372036854775809",
-            "123456789012345678901234567890",
-        ] {
-            assert_eq!(
-                parse_number(text),
-                Some(Err(NumberProblem::OutOfRange)),
-                "{text}"
-            );
-        }
-        for text in ["1e999", "-1e999", "1.5e400"] {
-            assert_eq!(
-                parse_number(text),
-                Some(Err(NumberProblem::TooLarge)),
-                "{text}"
-            );
-        }
-        assert!(
-            NumberProblem::OutOfRange
-                .message()
-                .contains("outside the supported range")
-        );
-        assert!(NumberProblem::TooLarge.message().contains("too large"));
-    }
-
-    #[test]
-    fn text_outside_the_json_grammar_is_not_a_number() {
-        for text in [
-            "", "-", "+5", "010", "-010", "00", ".5", "5.", "1e", "1e+", "1.e3", "0x10", "1_000",
-            ".inf", "NaN", "Infinity", "1 ", " 1", "1.2.3", "٣", "５",
-        ] {
-            assert_eq!(parse_number(text), None, "{text:?}");
-        }
-    }
+    use JsonNumber::{Float, Int};
 
     #[test]
     fn plain_values_follow_the_table() {
