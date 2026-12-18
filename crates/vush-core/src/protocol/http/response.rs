@@ -5,7 +5,7 @@
 //!
 //! `Debug` never shows a header value or a body byte. It shows the status, the
 //! version, header names (through `{:?}`, so control characters are escaped),
-//! the body's size in bytes and `truncated`.
+//! the body's size in bytes, `truncated` and `encoded`.
 
 use std::fmt;
 
@@ -39,6 +39,12 @@ pub struct HttpResponse {
     /// holds only its start. That is not a failure: the status and the
     /// headers are kept.
     pub truncated: bool,
+    /// The body is still in a content coding that the executor didn't
+    /// remove. That happens when `Content-Encoding` names a coding other than
+    /// `identity` and the body wasn't decoded: `http.decompress` is off, the
+    /// status is `206`, or the coding isn't one the executor decodes. That is
+    /// not a failure either: the body is kept as received.
+    pub encoded: bool,
 }
 
 /// The header names of a response, each printed through `{:?}`.
@@ -60,6 +66,7 @@ impl fmt::Debug for HttpResponse {
             .field("headers", &HeaderNames(&self.headers))
             .field("body", &format_args!("<{} bytes>", self.body.len()))
             .field("truncated", &self.truncated)
+            .field("encoded", &self.encoded)
             .finish()
     }
 }
