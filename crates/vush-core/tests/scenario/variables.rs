@@ -25,24 +25,6 @@ fn reading(base_url: Option<&str>, steps: Vec<Step>) -> ScenarioRunner {
     ScenarioRunner::new(Arc::new(WorkloadPlan::new(draft).unwrap()), 0).unwrap()
 }
 
-/// A user whose variables are `pairs`.
-fn user(pairs: &[(&str, JsonValue)]) -> UserState<()> {
-    UserState {
-        session: (),
-        variables: vars(pairs),
-    }
-}
-
-/// User 1's first iteration.
-const FIRST: Vu = Vu {
-    id: NonZeroU32::MIN,
-    iteration: 0,
-};
-
-fn s(text: &str) -> JsonValue {
-    JsonValue::String(text.to_owned())
-}
-
 fn named(name: &str, value: &str) -> Vec<(String, String)> {
     vec![(name.to_owned(), value.to_owned())]
 }
