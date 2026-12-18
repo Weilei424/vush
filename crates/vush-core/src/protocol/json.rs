@@ -89,7 +89,23 @@ impl JsonValue {
     /// limit, so it never recurses deeper than that, however deep the value
     /// is.
     pub fn within_depth(&self) -> bool {
-        nests_within(self, MAX_JSON_DEPTH)
+        self.nests_within(MAX_JSON_DEPTH)
+    }
+
+    /// Whether the value nests at most `levels` levels of arrays and objects,
+    /// counted as [`JsonValue::within_depth`] counts them. It recurses once
+    /// for each array or object it enters, and enters none past `levels`, so
+    /// it never recurses deeper than that, however deep the value is.
+    pub(crate) fn nests_within(&self, levels: usize) -> bool {
+        match self {
+            JsonValue::Array(items) => levels
+                .checked_sub(1)
+                .is_some_and(|inner| items.iter().all(|item| item.nests_within(inner))),
+            JsonValue::Object(members) => levels
+                .checked_sub(1)
+                .is_some_and(|inner| members.iter().all(|(_, item)| item.nests_within(inner))),
+            _ => true,
+        }
     }
 }
 
@@ -133,19 +149,6 @@ fn write_within(value: &JsonValue, levels: usize, out: &mut String) -> Result<()
         }
     }
     Ok(())
-}
-
-/// Whether `value` nests at most `levels` levels of arrays and objects.
-fn nests_within(value: &JsonValue, levels: usize) -> bool {
-    match value {
-        JsonValue::Array(items) => levels
-            .checked_sub(1)
-            .is_some_and(|inner| items.iter().all(|item| nests_within(item, inner))),
-        JsonValue::Object(members) => levels
-            .checked_sub(1)
-            .is_some_and(|inner| members.iter().all(|(_, item)| nests_within(item, inner))),
-        _ => true,
-    }
 }
 
 fn string(text: &str, out: &mut String) {
