@@ -559,6 +559,9 @@ impl Executor {
         let encoding = (self.decompress && parts.status != StatusCode::PARTIAL_CONTENT)
             .then(|| decode::encoding(&parts.headers))
             .flatten();
+        // A body that isn't decoded is kept as received, so it is still in
+        // any coding its `Content-Encoding` names.
+        let encoded = encoding.is_none() && decode::names_a_coding(&parts.headers);
         let capture = progress.capture.insert(Capture::new(self.limit, encoding));
         // Every frame is read, so an HTTP/1.1 connection can be reused. A
         // corrupt compressed body fails at once. The frames read since the
@@ -612,6 +615,7 @@ impl Executor {
             headers,
             body,
             truncated,
+            encoded,
         })
     }
 }
@@ -1340,6 +1344,7 @@ mod tests {
                 headers: vec![],
                 body: b"done".to_vec(),
                 truncated: false,
+                encoded: false,
             })
         };
         let now = Instant::now();
