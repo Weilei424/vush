@@ -1,5 +1,5 @@
 //! Checks on variables: where each reference reads, and the names `extract`
-//! writes.
+//! writes, with the header names it reads them from.
 //!
 //! An `extract` writes the scope of the list it runs in: the file-level hooks
 //! write `global.` names, a scenario's `setup` and `teardown` write its
@@ -12,10 +12,10 @@ use std::collections::HashSet;
 use std::num::NonZeroUsize;
 
 use super::super::error::{PlanError, PlanErrorKind, ReadPlace, VarScope};
-use super::super::step::{Extraction, Step};
+use super::super::step::{ExtractSource, Extraction, Step};
 use super::super::template::{RESERVED, Template, TemplatePart, VarRef, is_name};
 use super::super::workload::PlanDraft;
-use super::{At, push};
+use super::{At, push, values};
 
 /// Where a reference is read. The `usize` is the scenario's index.
 #[derive(Clone, Copy)]
@@ -250,13 +250,22 @@ fn invalid_name(var: &VarRef) -> Option<PlanErrorKind> {
     }
 }
 
-/// Checks that each `extract` name is a variable name and not reserved. `at`
-/// is the `extract` map; problems are reported at the name.
+/// Checks the names each `extract` holds, in order. Its variable name must
+/// be a variable name and not reserved, reported at the name. A `header`
+/// source's name must be a header name, as in `headers`, reported at
+/// `<name>.header`. A header the client sets itself, such as
+/// `Content-Length`, can still be read from a response.
 pub(super) fn extract_names(extract: &[Extraction], at: &At<'_>, errors: &mut Vec<PlanError>) {
     for extraction in extract {
         let name = extraction.var.as_str();
+        let name_at = at.key(name);
         if let Some(kind) = name_problem(name, true) {
-            push(errors, &at.key(name), kind);
+            push(errors, &name_at, kind);
+        }
+        if let ExtractSource::Header(header) = &extraction.source
+            && let Some(kind) = values::header_name_problem(header)
+        {
+            push(errors, &name_at.key("header"), kind);
         }
     }
 }
@@ -761,6 +770,53 @@ mod tests {
                 at(&name("scenario"), reserved.clone()),
                 at(&name("vu"), reserved),
                 at("scenarios[0].steps[1].if.when.all[1].var", invalid),
+            ]
+        );
+    }
+
+    /// Every byte an HTTP token may hold.
+    const TOKEN_BYTES: &str =
+        "!#$%&'*+-.^_`|~0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+
+    /// Codex's second review. A header source names a header as `headers`
+    /// does, an HTTP token of at most 65,535 bytes, and is reported at its
+    /// own `header` key, after its variable name. The forbidden list doesn't
+    /// apply: a response's `Content-Length` can be extracted.
+    #[test]
+    fn extract_header_names_must_be_tokens() {
+        let header = |var: &str, name: &str| Extraction {
+            var: var.to_string(),
+            source: ExtractSource::Header(name.to_string()),
+        };
+        let mut r = get();
+        r.extract = vec![
+            header("a", "X Token"),
+            header("b", ""),
+            header("c", "X-Token:"),
+            header("d", &"x".repeat(65_536)),
+            header("e", "Content-Length"),
+            header("f", "Set-Cookie"),
+            header("g", "x-token"),
+            header("h", TOKEN_BYTES),
+            header("i", &"x".repeat(65_535)),
+            header("1x", "X Token"),
+        ];
+        let mut s = scenario("a");
+        s.steps = vec![step(r)];
+        let source = |var: &str| format!("{REQ}.extract.{var}.header");
+        let invalid = PlanErrorKind::InvalidHeaderName;
+        assert_eq!(
+            errors(&draft(vec![s])),
+            [
+                at(&source("a"), invalid.clone()),
+                at(&source("b"), invalid.clone()),
+                at(&source("c"), invalid.clone()),
+                at(&source("d"), PlanErrorKind::HeaderNameTooLong),
+                at(
+                    &format!("{REQ}.extract.1x"),
+                    PlanErrorKind::InvalidVariableName
+                ),
+                at(&source("1x"), invalid),
             ]
         );
     }
