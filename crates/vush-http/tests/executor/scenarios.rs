@@ -54,6 +54,11 @@ fn optional(step: Step) -> Step {
 
 /// A runner of one scenario with `steps`.
 fn runner(steps: Vec<Step>) -> ScenarioRunner {
+    runner_on(None, steps)
+}
+
+/// A runner of one scenario with `steps`, under the plan's `base_url`.
+fn runner_on(base_url: Option<Template>, steps: Vec<Step>) -> ScenarioRunner {
     let scenario = Scenario {
         name: "s0".to_owned(),
         load: LoadModel::ClosedVus(ClosedVusLoad::Fixed {
@@ -72,7 +77,7 @@ fn runner(steps: Vec<Step>) -> ScenarioRunner {
     };
     let draft = PlanDraft {
         name: "scenarios".to_owned(),
-        base_url: None,
+        base_url,
         http: HttpSettings::default(),
         limits: ResourceLimits::default(),
         max_request_rate: None,
@@ -767,4 +772,72 @@ async fn deep_values_send_nothing() {
         assert!(user.variables.get("x").is_none(), "{levels} levels");
     }
     assert_eq!(*hits.lock().unwrap(), 0);
+}
+
+// ---- An empty host ----
+
+/// Codex's third review of P3.2. With `env.HOST` empty or a tab, the URL
+/// parser skipped the empty authority and read the next segment as the
+/// host, so `http://${env.HOST}/127.0.0.1:<port>/profile` went to the
+/// server that segment names, with its `Authorization`. The same happened
+/// through a `base_url`. Each now fails as `no_response`, its attempt as
+/// `invalid_request` in `prepare`, and the server sees no request.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_empty_host_sends_nothing() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let log = seen.clone();
+    let addr = spawn_h1(move |request| {
+        log.lock().unwrap().push((
+            request.uri().path().to_owned(),
+            header_of(&request, "authorization"),
+        ));
+        async { reply(200, &[], "x") }
+    })
+    .await;
+    let step = |target: RequestTarget| {
+        let mut step = request("GET", String::new());
+        step.target = target;
+        step.headers = vec![("Authorization".to_owned(), template("Bearer secret"))];
+        vec![Step::Request(Box::new(step))]
+    };
+    let by_url = || {
+        let url = format!("http://${{env.HOST}}/{addr}/profile");
+        runner(step(RequestTarget::Url(template(&url))))
+    };
+    let by_base = || {
+        let base = format!("http://${{env.HOST}}/{addr}");
+        let path = RequestTarget::Path(template("/profile"));
+        runner_on(Some(template(&base)), step(path))
+    };
+    let executor = executor(HttpVersion::Http1);
+    for (row, runner, host) in [
+        ("url, empty", by_url(), ""),
+        ("url, tab", by_url(), "\t"),
+        ("base_url, empty", by_base(), ""),
+    ] {
+        let mut user = UserState::new(executor.new_session());
+        let mut reports = Vec::new();
+        let env = env_of(&[("HOST", host)]);
+        let end = tokio::time::timeout(
+            BULK,
+            run_as(&runner, &executor, &mut user, 1, 0, &env, &mut reports),
+        )
+        .await
+        .expect("the iteration didn't end");
+
+        assert_eq!(*seen.lock().unwrap(), Vec::new(), "{row}");
+        let IterationEnd::Failed { failure, .. } = end else {
+            panic!("{row}: expected Failed, got {end:?}");
+        };
+        assert_eq!(failure, StepFailure::NoResponse, "{row}");
+        let attempts = reports[0].record.as_ref().unwrap().attempts();
+        assert_eq!(
+            attempts.last().unwrap().outcome(),
+            Outcome::Failed {
+                kind: FailureKind::InvalidRequest,
+                stage: FailureStage::Prepare
+            },
+            "{row}"
+        );
+    }
 }
