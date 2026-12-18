@@ -428,7 +428,7 @@ This section says what a request becomes on the wire. It holds for every step.
 ### URLs
 
 - A URL is parsed the way browsers parse it. The scheme and host are lowercased, a space in the path becomes `%20`, and a non-ASCII host becomes punycode.
-- The scheme must be `http` or `https`, the host can't be empty, and the URL can't hold a user name or password.
+- The scheme must be `http` or `https`, the host can't be empty, and the URL can't hold a user name or password. The host is checked as the URL parser reads it, so `http:///api.test/x`, or `http://${env.HOST}/x` with an empty `env.HOST`, fails as `invalid_request` and nothing is sent. Tabs and line breaks don't count as a host, since the parser drops them.
 - A whole URL as sent, from its scheme to its query, is at most 65,534 bytes. With `Host` set, the URL with the `Host` value in place of its host and port must also be at most 65,534 bytes, on every HTTP version, because HTTP/2 sends the `Host` as the request's authority. So a `Host` shorter than the URL's host and port never lets a URL over 65,534 bytes through. A URL over either limit fails as `invalid_request`, and nothing is sent. Both limits hold for a redirect's target too, with the `Host` the next request keeps. They are checked only when a request is sent, not by `vush validate`.
 - A fragment (`#...`) is removed, because it is never sent.
 - A `base_url` can't hold a query or a fragment.
