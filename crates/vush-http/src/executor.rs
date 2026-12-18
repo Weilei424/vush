@@ -253,7 +253,9 @@ pub(crate) enum Transport {
 ///   the stream's window, at most 16 MiB, first, because brotli writes its
 ///   ring buffer out only when it fills. A `206` body is never decoded,
 ///   because a range is a slice of the encoded bytes. It and any other body
-///   are kept raw, and the headers are left as received. A corrupt
+///   are kept raw, and the headers are left as received. A raw body whose
+///   `Content-Encoding` names a coding other than `identity` is marked
+///   `encoded`, so no one reads it as decoded content. A corrupt
 ///   compressed body fails as `protocol` in `body`. `decompress` doesn't
 ///   change pool sharing.
 /// - `pool` says where connections live. Under `shared` and `scenario`, all
