@@ -7,18 +7,20 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use vush_core::plan::{
-    ClosedStop, ClosedVusLoad, Expect, HttpSettings, HttpVersion, LoadModel, PlanDraft, RepeatStep,
-    RequestStep, RequestTarget, ResourceLimits, Scenario, StatePolicy, Step, WorkloadPlan,
+    Body, ClosedStop, ClosedVusLoad, Expect, ExtractSource, Extraction, HttpSettings, HttpVersion,
+    JsonTemplate, LoadModel, PlanDraft, RepeatStep, RequestStep, RequestTarget, ResourceLimits,
+    Scenario, StatePolicy, Step, Template, WorkloadPlan,
 };
 use vush_core::protocol::http::HttpExecutor;
-use vush_core::protocol::{FailureKind, FailureStage, Outcome};
+use vush_core::protocol::{ConnectionId, FailureKind, FailureStage, JsonValue, Outcome};
 use vush_core::runner::{
     Iteration, IterationEnd, ScenarioRunner, Scopes, StepFailure, StepReport, UserState, Variables,
     Vu,
 };
 
 use crate::common::{
-    Frozen, RealClock, executor, expire, method, reply, spawn_h1, spawn_silent_after_head, until,
+    Frozen, RealClock, executor, expire, limited, method, reply, spawn_auto, spawn_h1,
+    spawn_silent_after_head, until,
 };
 
 /// A required `GET` of `url`, with a timeout far past any test's clock.
@@ -225,4 +227,356 @@ async fn a_repeat_deadline_cuts_a_silent_response() {
             stage: FailureStage::Headers
         }
     );
+}
+
+// ---- The token flow ----
+
+fn template(text: &str) -> Template {
+    text.parse().unwrap()
+}
+
+/// A required request of `method` to `url`, with nothing else set.
+fn request(method_name: &str, url: String) -> RequestStep {
+    let Step::Request(mut request) = get_step(url) else {
+        unreachable!("get_step builds a request");
+    };
+    request.method = method(method_name);
+    *request
+}
+
+fn extract_json(var: &str, path: &str) -> Extraction {
+    Extraction {
+        var: var.to_owned(),
+        source: ExtractSource::JsonPath(path.parse().unwrap()),
+    }
+}
+
+fn extract_header(var: &str, name: &str) -> Extraction {
+    Extraction {
+        var: var.to_owned(),
+        source: ExtractSource::Header(name.to_owned()),
+    }
+}
+
+/// `POST /login` with the user and password filled in, extracting `token`.
+fn login_step(addr: std::net::SocketAddr) -> Step {
+    let mut login = request("POST", format!("http://{addr}/login"));
+    login.body = Some(Body::Json(JsonTemplate::Object(vec![
+        (
+            "user".to_owned(),
+            JsonTemplate::String(template("user-${vu.id}")),
+        ),
+        (
+            "password".to_owned(),
+            JsonTemplate::String(template("${env.PASSWORD}")),
+        ),
+    ])));
+    login.extract = vec![extract_json("token", "$.auth.token")];
+    Step::Request(Box::new(login))
+}
+
+/// `GET /me` with the token and the user's name in headers.
+fn me_step(addr: std::net::SocketAddr) -> Step {
+    let mut me = request("GET", format!("http://{addr}/me"));
+    me.headers = vec![
+        ("Authorization".to_owned(), template("Bearer ${token}")),
+        ("X-User".to_owned(), template("user-${vu.id}")),
+    ];
+    Step::Request(Box::new(me))
+}
+
+fn env_of(pairs: &[(&str, &str)]) -> Variables {
+    let mut env = Variables::new();
+    for (name, value) in pairs {
+        env.set(*name, JsonValue::String((*value).to_owned()));
+    }
+    env
+}
+
+/// One iteration of `runner` for user `id`, whose state is `user`.
+async fn run_as(
+    runner: &ScenarioRunner,
+    executor: &vush_http::Executor,
+    user: &mut UserState<<vush_http::Executor as HttpExecutor>::Session>,
+    id: u32,
+    env: &Variables,
+    reports: &mut Vec<StepReport>,
+) -> IterationEnd {
+    let empty = Variables::new();
+    let iteration = Iteration {
+        vu: Vu {
+            id: NonZeroU32::new(id).unwrap(),
+            iteration: 0,
+        },
+        user,
+        scopes: Scopes {
+            env,
+            global: &empty,
+            scenario: &empty,
+        },
+    };
+    runner
+        .run_iteration(executor, &RealClock, iteration, &mut |report| {
+            reports.push(report);
+        })
+        .await
+}
+
+fn connections(reports: &[StepReport]) -> Vec<Option<ConnectionId>> {
+    reports
+        .iter()
+        .flat_map(|report| report.record.as_ref().unwrap().attempts())
+        .flat_map(|attempt| attempt.hops())
+        .map(|hop| hop.connection)
+        .collect()
+}
+
+fn header_of(request: &http::Request<hyper::body::Incoming>, name: &str) -> String {
+    request
+        .headers()
+        .get(name)
+        .map(|value| value.to_str().unwrap().to_owned())
+        .unwrap_or_default()
+}
+
+/// The login's answer: the token of whichever user the body names, or `401`
+/// when the password is wrong.
+async fn login_reply(request: http::Request<hyper::body::Incoming>) -> crate::common::Reply {
+    use http_body_util::BodyExt;
+    let body = request.into_body().collect().await.unwrap().to_bytes();
+    let body = String::from_utf8_lossy(&body).into_owned();
+    if !body.contains(r#""password":"pw""#) {
+        return reply(401, &[], "no");
+    }
+    for user in ["user-1", "user-2"] {
+        if body.contains(&format!(r#""user":"{user}""#)) {
+            let json = format!(r#"{{"auth":{{"token":"tok-{user}"}}}}"#);
+            return reply(200, &[("content-type", "application/json")], json);
+        }
+    }
+    reply(400, &[], "who")
+}
+
+/// The token a login returns is sent on the next requests, and the unset
+/// variable of the first step sends nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_login_token_is_sent_on_later_requests() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let log = seen.clone();
+    let addr = spawn_h1(move |request| {
+        let log = log.clone();
+        async move {
+            if request.uri().path() == "/login" {
+                return login_reply(request).await;
+            }
+            log.lock().unwrap().push((
+                header_of(&request, "authorization"),
+                header_of(&request, "x-user"),
+            ));
+            reply(200, &[], "ok")
+        }
+    })
+    .await;
+    let runner = runner(vec![
+        optional(me_step(addr)),
+        login_step(addr),
+        me_step(addr),
+    ]);
+    let executor = executor(HttpVersion::Http1);
+    let env = env_of(&[("PASSWORD", "pw")]);
+    let mut user = UserState::new(executor.new_session());
+    let mut first = Vec::new();
+    let end = run_as(&runner, &executor, &mut user, 1, &env, &mut first).await;
+    assert_eq!(end, IterationEnd::Completed);
+    assert_eq!(
+        failures(&first),
+        [Some(StepFailure::UnsetVariable), None, None]
+    );
+    assert!(first[0].record.is_none());
+    let mut second = Vec::new();
+    let end = run_as(&runner, &executor, &mut user, 1, &env, &mut second).await;
+    assert_eq!(end, IterationEnd::Completed);
+    assert_eq!(failures(&second), [None, None, None]);
+
+    let expected = ("Bearer tok-user-1".to_owned(), "user-1".to_owned());
+    assert_eq!(
+        *seen.lock().unwrap(),
+        [expected.clone(), expected.clone(), expected]
+    );
+}
+
+/// Two users log in at the same moment and then send twenty requests each
+/// over one HTTP/2 connection. Each request carries its own user's token.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_users_on_one_connection_keep_their_own_tokens() {
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let (gate, log) = (barrier.clone(), seen.clone());
+    let addr = spawn_auto(move |request| {
+        let (gate, log) = (gate.clone(), log.clone());
+        async move {
+            if request.uri().path() == "/login" {
+                gate.wait().await;
+                return login_reply(request).await;
+            }
+            log.lock().unwrap().push((
+                header_of(&request, "authorization"),
+                header_of(&request, "x-user"),
+            ));
+            reply(200, &[], "ok")
+        }
+    })
+    .await;
+    let mut me = request("GET", format!("http://{addr}/me"));
+    me.headers = vec![
+        ("Authorization".to_owned(), template("Bearer ${token}")),
+        ("X-User".to_owned(), template("user-${vu.id}")),
+    ];
+    let runner = runner(vec![
+        login_step(addr),
+        Step::Repeat(RepeatStep {
+            count: NonZeroU32::new(20).unwrap(),
+            deadline: Duration::from_secs(60),
+            steps: vec![Step::Request(Box::new(me))],
+        }),
+    ]);
+    let executor = executor(HttpVersion::Http2);
+    let env = env_of(&[("PASSWORD", "pw")]);
+    let mut one = UserState::new(executor.new_session());
+    let mut two = UserState::new(executor.new_session());
+    let (mut reports_one, mut reports_two) = (Vec::new(), Vec::new());
+    let (end_one, end_two) = tokio::join!(
+        run_as(&runner, &executor, &mut one, 1, &env, &mut reports_one),
+        run_as(&runner, &executor, &mut two, 2, &env, &mut reports_two),
+    );
+    assert_eq!(end_one, IterationEnd::Completed);
+    assert_eq!(end_two, IterationEnd::Completed);
+
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 40);
+    for (authorization, user) in seen.iter() {
+        assert_eq!(*authorization, format!("Bearer tok-{user}"));
+    }
+    for user in ["user-1", "user-2"] {
+        assert_eq!(seen.iter().filter(|(_, name)| name == user).count(), 20);
+    }
+    let all: Vec<_> = connections(&reports_one)
+        .into_iter()
+        .chain(connections(&reports_two))
+        .collect();
+    assert_eq!(all.len(), 42);
+    assert!(all[0].is_some());
+    assert!(all.iter().all(|c| *c == all[0]));
+}
+
+/// A body cut at the limit fails an extraction that needs it, and still
+/// serves the header of the same response.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cut_body_fails_json_extraction_on_the_wire() {
+    let body = format!(r#"{{"a":"{}"}}"#, "x".repeat(32));
+    assert_eq!(body.len(), 40);
+    let addr = spawn_h1(move |_| {
+        let body = body.clone();
+        async move { reply(200, &[("x-id", "7")], body) }
+    })
+    .await;
+    let mut from_json = request("GET", format!("http://{addr}/"));
+    from_json.required = false;
+    from_json.extract = vec![extract_json("a", "$.a")];
+    let mut from_header = request("GET", format!("http://{addr}/"));
+    from_header.extract = vec![extract_header("id", "x-id")];
+    let runner = runner(vec![
+        Step::Request(Box::new(from_json)),
+        Step::Request(Box::new(from_header)),
+    ]);
+    let executor = limited(HttpVersion::Http1, 16);
+    let mut user = UserState::new(executor.new_session());
+    let mut reports = Vec::new();
+    let end = run_as(
+        &runner,
+        &executor,
+        &mut user,
+        1,
+        &Variables::new(),
+        &mut reports,
+    )
+    .await;
+    assert_eq!(end, IterationEnd::Completed);
+    assert_eq!(failures(&reports), [Some(StepFailure::Truncated), None]);
+    assert!(user.variables.get("a").is_none());
+    assert!(user.variables.get("id").is_some());
+}
+
+/// A value with a line break can't be a header: nothing is sent.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_value_that_breaks_a_header_sends_nothing() {
+    let hits = Arc::new(Mutex::new(0usize));
+    let count = hits.clone();
+    let addr = spawn_h1(move |_| {
+        *count.lock().unwrap() += 1;
+        async { reply(200, &[], "x") }
+    })
+    .await;
+    let mut step = request("GET", format!("http://{addr}/"));
+    step.headers = vec![("X-Test".to_owned(), template("${env.X}"))];
+    let runner = runner(vec![Step::Request(Box::new(step))]);
+    let executor = executor(HttpVersion::Http1);
+    let mut user = UserState::new(executor.new_session());
+    let mut reports = Vec::new();
+    let env = env_of(&[("X", "a\nb")]);
+    let end = run_as(&runner, &executor, &mut user, 1, &env, &mut reports).await;
+
+    let IterationEnd::Failed { failure, .. } = end else {
+        panic!("expected Failed, got {end:?}");
+    };
+    assert_eq!(failure, StepFailure::NoResponse);
+    let attempts = reports[0].record.as_ref().unwrap().attempts();
+    assert_eq!(
+        attempts.last().unwrap().outcome(),
+        Outcome::Failed {
+            kind: FailureKind::InvalidRequest,
+            stage: FailureStage::Prepare
+        }
+    );
+    assert_eq!(*hits.lock().unwrap(), 0);
+}
+
+/// Extraction reads the response that ended the redirects, not the one
+/// that sent the client on.
+#[tokio::test(flavor = "multi_thread")]
+async fn extraction_reads_the_response_after_a_redirect() {
+    let addr = spawn_h1(|request| {
+        let answer = if request.uri().path() == "/start" {
+            reply(302, &[("location", "/end"), ("x-first", "a")], "")
+        } else {
+            reply(200, &[("x-last", "b")], "done")
+        };
+        async move { answer }
+    })
+    .await;
+    let mut last = request("GET", format!("http://{addr}/start"));
+    last.extract = vec![extract_header("last", "x-last")];
+    let mut first = request("GET", format!("http://{addr}/start"));
+    first.required = false;
+    first.extract = vec![extract_header("first", "x-first")];
+    let runner = runner(vec![
+        Step::Request(Box::new(last)),
+        Step::Request(Box::new(first)),
+    ]);
+    let executor = executor(HttpVersion::Http1);
+    let mut user = UserState::new(executor.new_session());
+    let mut reports = Vec::new();
+    let end = run_as(
+        &runner,
+        &executor,
+        &mut user,
+        1,
+        &Variables::new(),
+        &mut reports,
+    )
+    .await;
+    assert_eq!(end, IterationEnd::Completed);
+    assert_eq!(failures(&reports), [None, Some(StepFailure::Extract)]);
+    assert!(user.variables.get("last").is_some());
+    assert!(user.variables.get("first").is_none());
 }
