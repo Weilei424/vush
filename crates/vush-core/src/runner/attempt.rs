@@ -258,6 +258,7 @@ mod tests {
                     headers: Vec::new(),
                     body: Vec::new(),
                     truncated: false,
+                    encoded: false,
                 }),
             }
         }
