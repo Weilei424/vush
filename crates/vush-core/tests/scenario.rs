@@ -417,6 +417,7 @@ fn responded(status: u16, headers: Vec<(String, Vec<u8>)>, body: &str, took: Dur
             headers,
             body: body.as_bytes().to_vec(),
             truncated: false,
+            encoded: false,
         }),
     })
 }
