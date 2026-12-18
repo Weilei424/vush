@@ -45,7 +45,9 @@ pub(super) struct NotJson;
 /// - Lists and objects nest at most [`MAX_JSON_DEPTH`] levels. A deeper body
 ///   is [`NotJson`].
 /// - When an object repeats a key, the last one wins, both on a path and
-///   inside a value that is kept. Keys are compared with their escapes read.
+///   inside a value that is kept. But a list or object is kept only when
+///   every number, string and key in it can be, even one under a key that
+///   repeats later. Keys are compared with their escapes read.
 /// - A value no path leads to only has to be valid JSON, so a huge number or
 ///   half of a surrogate pair in one doesn't matter.
 pub(super) fn read(body: &[u8], paths: &[&JsonPath], limit: u64) -> Result<Vec<Found>, NotJson> {
