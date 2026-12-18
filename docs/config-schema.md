@@ -77,7 +77,7 @@ Each reference must be readable where it is used, and the table shows which can 
 
 `base_url` can only read `${env.…}`, because it's used before any setup runs.
 
-Validation checks every reference against this table, including the `var` field of a `when` condition. A name is also checked by where it is set: some `extract` that the table above makes visible here must set it. Where in a list the `extract` is, and whether its step is optional, are checked when the test runs. How a value is encoded when it is substituted into a URL or a JSON body is not specified yet, and this page will state it once it is.
+Validation checks every reference against this table, including the `var` field of a `when` condition. A name is also checked by where it is set: some `extract` that the table above makes visible here must set it. Where in a list the `extract` is, and whether its step is optional, are checked when the test runs. How a value is written into a request is in [Values from variables](#values-from-variables).
 
 ## JSON paths
 
@@ -187,7 +187,7 @@ With `decompress: false`, nothing is asked for and nothing is decoded. A request
 |---|---|---|---|---|
 | `max_request_rate` | rate | none | At file level, a budget across all scenarios. On a scenario, that scenario's own budget. Both can apply at once. A scenario does not inherit the file-level value as its own. Above zero | 5 |
 | `max_variables` | integer | `256` | Per user. A scenario's value overrides the file's | 3 |
-| `max_variable_size` | size | `64KiB` | Per variable value. A scenario's value overrides the file's | 3 |
+| `max_variable_size` | size | `64KiB` | Per variable value, counted as its bytes in the response, without a string's quotes. A larger value fails the step. A scenario's value overrides the file's | 3 |
 | `max_cookies` | integer, 0 to 3000 | `64` | Per user and per hook run. A scenario's value overrides the file's. `0` keeps none. A full jar drops expired cookies first, then the one least recently sent or set | 2 |
 | `hook_timeout` | duration | `60s` | For one whole hook run. A hard limit, as a `repeat`'s `deadline` is on a loop. Longer than zero. A scenario's value overrides the file's | 3 |
 
@@ -328,7 +328,7 @@ A step list holds steps in order. A step is a map with exactly one key, which na
 
 Header names are HTTP tokens: letters, digits and any of `! # $ % & ' * + - . ^ _` the backtick, `|` and `~`. A header name is at most 65,535 bytes long, the most the HTTP library sends. The client sets `content-length`, `transfer-encoding`, `connection`, `keep-alive`, `proxy-connection`, `upgrade` and `te` itself, so a request can't set them, in any letter case. `Host`, `Authorization` and `Cookie` can be set, except on a `TRACE` request, which can't set `Authorization`, `Proxy-Authorization` or `Cookie`. `Host` is a host with an optional port, such as `api.test`, `10.0.0.1:8080` or `[::1]:8443`. The host is a name, an IPv4 address, or an IPv6 address in brackets, with no zone ID. A name uses ASCII letters, digits and any of `- . _ ~ ! $ & ' ( ) * + , ; =`, so it holds no user name or password, and no `%`. Unlike a URL's host, a `Host` name isn't converted to punycode, so write a non-ASCII name in its punycode form (`xn--…`). The port, if any, is `:` and a number from 0 to 65535. A request can set `Host` once, in any letter case. `Host` is checked after its leading and trailing spaces and tabs are dropped. `vush validate` checks a literal `Host` and a repeated `Host`. A `Host` value holding `${...}` is checked when the request is sent: one that breaks the rule fails as `invalid_request`, and nothing is sent. Under HTTP/2, `Host` is sent as the request's authority (`:authority`), not as a header, and the connection still goes to the URL's host. A header value can't hold control characters except tab. Leading and trailing spaces and tabs are dropped from a header value before it is sent, on every HTTP version, and inner ones are kept.
 
-A failed required step ends the current iteration at once, wherever it is. Nothing after it runs: not in its own list, not in any `repeat` around it, and not in `steps`. A failed optional step (`required: false`) lets the iteration continue, and leaves its extractions unset.
+A failed required step ends the current iteration at once, wherever it is. Nothing after it runs: not in its own list, not in any `repeat` around it, and not in `steps`. A failed optional step (`required: false`) lets the iteration continue. A step that fails, for any reason and required or not, clears every variable it extracts, so no later step uses an old value by accident (see [`extract`](#extract)).
 
 #### `retry`
 
@@ -355,7 +355,15 @@ Retries are off unless you add a `retry` block. An attempt is retried when it en
 - `json_path: <JSON path>`: a value from a JSON response body
 - `header: <name>`: a response header
 
-If the value is missing, the step fails. Where the value is written depends on where the step runs (see [Variables](#variables)).
+Where the value is written depends on where the step runs (see [Variables](#variables)). Extraction runs last, after the status check, and reads the step's final response. A header on a redirect that was followed can't be extracted.
+
+- **A header:** the value of the first header with that name, in any letter case. It must be UTF-8, and it becomes a string. An empty value is a value.
+- **A JSON path:** the value at the path, with its type: a string, a number, a boolean, a list, an object or `null`. A `null` is stored, but using it as text later fails the step as `unset_variable`. Body text is read as one JSON document in UTF-8, nothing but spaces may follow it, and a byte-order mark at the start is skipped. `Content-Type` isn't checked. If a key repeats, the last one is used. A body nested more than 128 levels deep isn't read as JSON.
+- **What can't be kept:** an integer that doesn't fit in 64 bits, a number too large to hold, text that isn't valid Unicode, and a value larger than `max_variable_size`.
+
+A step fails as `extract` when a header is missing or isn't UTF-8, when the body isn't valid JSON (an empty body, or one kept compressed, included), when the path finds nothing (a missing field, an index past the end, or a field of something that isn't an object), or when the value can't be kept. A body cut at `max_response_size` fails every JSON extraction of the step as `truncated`, even when the value came before the cut. A header extraction doesn't care about the cut. Extractions are judged in order, and the first that fails gives the category.
+
+A step that passes writes all its variables at once, replacing the old ones. A step that fails writes none and clears all of them, so a failed token refresh leaves no token, even one that may still work. The request is built before it is sent, so a step can send the old token and extract the new one. A step a limit kept from starting changes no variable.
 
 ```yaml
 extract:
@@ -461,7 +469,40 @@ When the body is dropped, every header about it is dropped too, in any letter ca
 
 ### Values from variables
 
-What a variable supplies is checked when the request is sent, with the same rules as a literal value. A request that breaks one fails as `invalid_request`, and nothing is sent.
+What a variable supplies is checked when the request is sent, with the same rules as a literal value. A request that breaks one fails as `invalid_request`, and nothing is sent. A reference with no value fails the step as `unset_variable`, and nothing is sent.
+
+**As text.** Each value becomes text, as follows:
+
+| Value | Text |
+|---|---|
+| string | itself |
+| number | as a `json` body writes it: `7`, `1.5`, and `1` for `1.0` |
+| boolean | `true` or `false` |
+| list or object | compact JSON, members in their order |
+| `null` | none: the step fails as `unset_variable` |
+
+`query` and `form` values are then encoded as literal ones are. A value is data, so a `${` inside it is never read as a reference.
+
+**In a `json` body.** A string that is exactly one reference, such as `"${id}"`, becomes the value itself, with its type. Any other string is text. A number is never turned into a string this way, so to send one as text, put it in a `body` or inside longer text.
+
+**In a URL.** A value is percent-encoded once the path has started, so it can't add a path segment or a query. Percent-encoded means every byte except `A-Z a-z 0-9 - . _ ~`, the same set `query` uses, and a `%` in the value is encoded too.
+
+- In a `path`, a reference that is the template's first part goes in as written. Every later one is encoded.
+- In a `url` or `base_url`, a value goes in as written until the path, query or fragment has started: a `/`, `?` or `#` after the `://`. From there on it is encoded.
+
+| Template | Value | Result |
+|---|---|---|
+| `/users/${id}` | `a/b?c` | `/users/a%2Fb%3Fc` |
+| `/search?q=${term}` | `a&b=c` | `/search?q=a%26b%3Dc` |
+| `${location}` (a `path`) | `/orders/17?full=1` | as written |
+| `${next_link}` (a `url`) | `https://api.test/items?page=2` | as written |
+| `${env.BASE_URL}/v1` | `https://api.test` | `https://api.test/v1` |
+| `https://${env.HOST}/v1/${id}` | `api.test:8443`, `a/b` | `https://api.test:8443/v1/a%2Fb` |
+
+Two limits:
+
+- A value of `.` or `..` that fills a whole path segment still moves the path, because URL rules read `%2E` the same way as a dot.
+- A `url` taken from a response can name any host, and the step's headers, `Authorization` included, go to that host.
 
 ### HTTP versions
 
