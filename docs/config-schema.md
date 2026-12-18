@@ -179,6 +179,8 @@ With `decompress: true`, Vush asks for compressed bodies and decodes them.
 
 With `decompress: false`, nothing is asked for and nothing is decoded. A request's own `Accept-Encoding` is still sent, and its body comes back as received.
 
+A body Vush doesn't decode, for any of these reasons, is still in the coding its `Content-Encoding` names. When that names a coding other than `identity`, a JSON [`extract`](#extract) from the body fails as `extract`.
+
 ## `limits`
 
 `limits` is allowed at file level and on a scenario.
@@ -361,7 +363,7 @@ Where the value is written depends on where the step runs (see [Variables](#vari
 - **A JSON path:** the value at the path, with its type: a string, a number, a boolean, a list, an object or `null`. A `null` is stored, but using it as text later fails the step as `unset_variable`. Body text is read as one JSON document in UTF-8, only whitespace (spaces, tabs and line breaks) may come before or after it, and a byte-order mark at the start is skipped. `Content-Type` isn't checked. If a key repeats, the last one is used. A body nested more than 128 levels deep isn't read as JSON.
 - **What can't be kept:** an integer that doesn't fit in 64 bits, a number too large to hold, text that isn't valid Unicode, and a value larger than `max_variable_size`.
 
-A step fails as `extract` when a header is missing or isn't UTF-8, when the body isn't valid JSON (an empty body, or one kept compressed, included), when the path finds nothing (a missing field, an index past the end, or a field of something that isn't an object), or when the value can't be kept. A body cut at `max_response_size` fails every JSON extraction of the step as `truncated`, even when the value came before the cut. A header extraction doesn't care about the cut. Extractions are judged in order, and the first that fails gives the category.
+A step fails as `extract` when a header is missing or isn't UTF-8, when the body isn't valid JSON (an empty body included), when the path finds nothing (a missing field, an index past the end, or a field of something that isn't an object), or when the value can't be kept. A body cut at `max_response_size` fails every JSON extraction of the step as `truncated`, even when the value came before the cut. A body still in a content coding, and not cut, fails every JSON extraction of the step as `extract`, even when its bytes would parse as JSON. That is a body whose `Content-Encoding` names a coding other than `identity`, and that Vush didn't decode because `http.decompress` is off, the response is a `206`, or the coding isn't `gzip`, `x-gzip` or `br` (see [Compression](#compression)). A header extraction doesn't care about the cut or the coding. Extractions are judged in order, and the first that fails gives the category.
 
 A step that passes writes all its variables at once, replacing the old ones. A step that fails writes none and clears all of them, so a failed token refresh leaves no token, even one that may still work. The request is built before it is sent, so a step can send the old token and extract the new one. A step a limit kept from starting changes no variable.
 
@@ -488,7 +490,7 @@ What a variable supplies is checked when the request is sent, with the same rule
 **In a URL.** A value is percent-encoded once the path has started, so it can't add a path segment or a query. Percent-encoded means every byte except `A-Z a-z 0-9 - . _ ~`, the same set `query` uses, and a `%` in the value is encoded too.
 
 - In a `path`, a reference that is the template's first part goes in as written. Every later one is encoded.
-- In a `url` or `base_url`, a value goes in as written until the path, query or fragment has started: a `/`, `?` or `#` after the `://`. From there on it is encoded.
+- In a `url` or `base_url`, a value goes in as written until the path, query or fragment has started: a `/`, `\`, `?` or `#` after the `://`. A `\` counts because URL parsing reads it as `/` in an `http` or `https` URL. From there on it is encoded.
 
 | Template | Value | Result |
 |---|---|---|
