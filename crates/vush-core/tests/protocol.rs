@@ -346,6 +346,7 @@ fn debug_escapes_control_characters_in_names() {
         headers: vec![(name.clone(), Vec::new())],
         body: Vec::new(),
         truncated: false,
+        encoded: false,
     };
     for debug in [format!("{request:?}"), format!("{response:?}")] {
         assert!(!debug.chars().any(char::is_control), "{debug}");
@@ -457,6 +458,7 @@ fn http_response(status: u16) -> HttpResponse {
         headers: vec![("content-type".to_string(), b"text/plain".to_vec())],
         body: b"ok".to_vec(),
         truncated: false,
+        encoded: false,
     }
 }
 
@@ -579,6 +581,7 @@ fn response_and_hop_debug_hide_every_value() {
         )],
         body,
         truncated: false,
+        encoded: false,
     };
     let debug = format!("{response:?}");
     assert_hidden(&debug);
@@ -609,6 +612,7 @@ fn response_debug_handles_raw_header_bytes_and_empty_bodies() {
         headers: vec![("x-bin".to_string(), vec![0xff, 0xfe])],
         body: Vec::new(),
         truncated: false,
+        encoded: false,
     };
     let debug = format!("{response:?}");
     assert!(debug.contains("x-bin") && debug.contains("204"), "{debug}");
