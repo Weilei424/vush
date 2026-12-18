@@ -31,9 +31,14 @@ pub(super) fn extract(
                     Some(found) => found,
                     None => from_json.insert(json(extractions, response, limit)?.into_iter()),
                 };
-                match found.next() {
-                    Some(Found::Value(value)) => Ok(value),
-                    _ => Err(StepFailure::Extract),
+                match found
+                    .next()
+                    .expect("read gives one result for each json_path")
+                {
+                    Found::Value(value) => Ok(value),
+                    Found::Missing | Found::TooLarge | Found::Unkeepable => {
+                        Err(StepFailure::Extract)
+                    }
                 }
             }
         })
