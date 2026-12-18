@@ -47,7 +47,9 @@ pub(super) fn extract(
 
 /// What each `json_path` of `extractions` finds in the body, in their order.
 /// It fails as `truncated` when the body was cut, even if every value came
-/// before the cut, and as `extract` when the body isn't JSON.
+/// before the cut, and as `extract` when the body is still encoded or isn't
+/// JSON. An encoded body isn't JSON, even when its bytes would parse as
+/// JSON.
 fn json(
     extractions: &[Extraction],
     response: &HttpResponse,
@@ -55,6 +57,9 @@ fn json(
 ) -> Result<Vec<Found>, StepFailure> {
     if response.truncated {
         return Err(StepFailure::Truncated);
+    }
+    if response.encoded {
+        return Err(StepFailure::Extract);
     }
     let paths: Vec<&JsonPath> = extractions
         .iter()
