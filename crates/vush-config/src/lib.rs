@@ -31,7 +31,7 @@ use std::fs::File;
 use std::io::Read;
 use std::path::Path;
 
-use vush_core::plan::{PlanErrorKind, WorkloadPlan};
+use vush_core::plan::{PathSegment, PlanErrorKind, PlanPath, WorkloadPlan};
 
 use crate::error::Errors;
 
@@ -127,10 +127,12 @@ pub fn parse(text: &str, format: Format) -> Result<WorkloadPlan, Vec<ConfigError
                         | PlanErrorKind::UnsupportedMethod
                         | PlanErrorKind::VariableNotReadable { .. }
                         | PlanErrorKind::VariableNotSet { .. }) => (kind.to_string(), false),
+                        kind @ (PlanErrorKind::InvalidHeaderName
+                        | PlanErrorKind::HeaderNameTooLong) => {
+                            (kind.to_string(), !is_extract_header(&error.path))
+                        }
                         kind @ (PlanErrorKind::InvalidVariableName
                         | PlanErrorKind::ReservedVariableName
-                        | PlanErrorKind::InvalidHeaderName
-                        | PlanErrorKind::HeaderNameTooLong
                         | PlanErrorKind::ForbiddenHeader
                         | PlanErrorKind::RepeatedHostHeader
                         | PlanErrorKind::TraceCredentials
@@ -149,6 +151,21 @@ pub fn parse(text: &str, format: Format) -> Result<WorkloadPlan, Vec<ConfigError
         }
     }
     Err(errors.into_sorted())
+}
+
+/// Whether `path` ends with `extract`, a variable's name, then `header`: the
+/// place of an extraction's header name. There the name is the value of
+/// `header`, so an error about it points at the value. In `headers` the
+/// name is the key, so an error there points at the key, even for a header
+/// named `header`.
+fn is_extract_header(path: &PlanPath) -> bool {
+    let is_key =
+        |segment: &PathSegment, key: &str| matches!(segment, PathSegment::Key(k) if k == key);
+    matches!(
+        path.segments(),
+        [.., extract, PathSegment::Key(_) | PathSegment::TruncatedKey { .. }, header]
+            if is_key(extract, "extract") && is_key(header, "header")
+    )
 }
 
 /// Reads a test from a file, choosing the format from its extension.
@@ -316,6 +333,67 @@ scenarios:
                 column: 13
             })
         );
+    }
+
+    /// Codex's third review of P3.2. An `extract` header name is the value
+    /// of `header`, so an error about it points at the value, here on the
+    /// line after the key.
+    #[test]
+    fn extract_header_name_errors_point_at_the_value() {
+        let text = "\
+schema_version: 1
+name: n
+scenarios:
+  - name: a
+    load: {model: closed_vus, vus: 1, duration: 1s}
+    steps:
+      - request:
+          method: GET
+          url: http://localhost/
+          extract:
+            token:
+              header:
+                \"X Token\"
+";
+        let errors = parse(text, Format::Yaml).unwrap_err();
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert_eq!(
+            errors[0].path,
+            "scenarios[0].steps[0].request.extract.token.header"
+        );
+        assert_eq!(
+            errors[0].message,
+            PlanErrorKind::InvalidHeaderName.to_string()
+        );
+        assert_eq!(
+            errors[0].location,
+            Some(Location {
+                line: 13,
+                column: 17
+            })
+        );
+    }
+
+    /// A path whose keys are `keys`, under the first scenario's first step.
+    fn step_path(keys: &[&str]) -> PlanPath {
+        let mut segments = vec![
+            PathSegment::for_key("scenarios"),
+            PathSegment::Index(0),
+            PathSegment::for_key("steps"),
+            PathSegment::Index(0),
+            PathSegment::for_key("request"),
+        ];
+        segments.extend(keys.iter().map(|key| PathSegment::for_key(key)));
+        PlanPath::new(segments)
+    }
+
+    #[test]
+    fn only_an_extract_header_name_is_the_value() {
+        assert!(is_extract_header(&step_path(&[
+            "extract", "token", "header"
+        ])));
+        assert!(!is_extract_header(&step_path(&["headers", "header"])));
+        assert!(!is_extract_header(&step_path(&["headers", "Bad Name"])));
     }
 
     #[test]
