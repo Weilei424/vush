@@ -7,8 +7,9 @@ use std::fmt;
 /// removed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum StepFailure {
-    /// A `${...}` or a `when`'s `var` reads a name that has no value. Nothing
-    /// is sent.
+    /// A `${...}` or a `when`'s `var` reads a name that has no value. A value
+    /// with no text form, such as `null` used as text, fails the same way.
+    /// Nothing is sent.
     UnsetVariable,
     /// The step's last attempt ended without a complete response.
     NoResponse,
@@ -22,7 +23,9 @@ pub enum StepFailure {
     /// A check or an extraction needed part of the body that was cut at
     /// `max_response_size`.
     Truncated,
-    /// An extraction found no value, or found one too large to keep.
+    /// An extraction found no value, or found one too large to keep, or one
+    /// that can't be kept: a header that isn't UTF-8, a body that isn't
+    /// JSON, or a number that can't be held exactly.
     Extract,
     /// A limit cut the step short, or ended the iteration or hook run.
     Deadline,
