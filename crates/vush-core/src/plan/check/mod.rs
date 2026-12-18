@@ -2427,13 +2427,21 @@ mod tests {
     }
 
     /// Codex's third review of P3.2. The URL parser ends the authority at a
-    /// `\` too, so an `@` after one is in the path, not a user name.
+    /// `\` too, so an `@` after one is in the path, not a user name. Before
+    /// the authority, it skips every `/` and `\` after the `://`, so an `@`
+    /// after those is still a user name.
     #[test]
     fn a_backslash_ends_the_authority_for_credentials() {
         let ok = r"http://api.test\a@b";
         assert_eq!(errors(&with_url(ok)), [], "{ok}");
         assert_eq!(errors(&with_base_url(ok)), [], "{ok}");
-        for bad in [r"http://u@api.test\x", "http://u@api.test/x"] {
+        for bad in [
+            r"http://u@api.test\x",
+            "http://u@api.test/x",
+            "http:///u:p@h/x",
+            r"http://\u:p@h/x",
+            r"http://\/u@h",
+        ] {
             assert_eq!(
                 errors(&with_url(bad)),
                 [at(&format!("{REQ}.url"), PlanErrorKind::CredentialsInUrl)],
