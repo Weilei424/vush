@@ -3,9 +3,11 @@
 //! A string's text is the string itself, and any other value's is compact
 //! JSON, except `null`, which has none. A value is data, so nothing in it is
 //! read as a template. Inside a URL it is percent-encoded, so it can't add a
-//! path segment or a query, unless the test puts it at the start. One limit
-//! stays: a value of `.` or `..` that fills a whole segment still moves the
-//! path, because URL rules read it as a dot segment even when encoded.
+//! path segment or a query. A value goes in as written only when it starts a
+//! `path`, or comes before a `url`'s or `base_url`'s path, query or fragment
+//! has started. One limit stays: a value of `.` or `..` that fills a whole
+//! segment still moves the path, because URL rules read it as a dot segment
+//! even when encoded.
 
 use std::borrow::Cow;
 
@@ -295,6 +297,11 @@ mod tests {
                 "https://api.test?q=a%2Fb",
             ),
             (
+                "https://${h}#${x}",
+                vec![("h", "api.test"), ("x", "a/b")],
+                "https://api.test#a%2Fb",
+            ),
+            (
                 "${b}${x}",
                 vec![("b", "https://api.test/v1/"), ("x", "a/b")],
                 "https://api.test/v1/a%2Fb",
@@ -331,6 +338,8 @@ mod tests {
         ]);
         let rows = [
             (JsonValue::Number(Int(7)), "n=7"),
+            // A string that looks like a number stays a string.
+            (s("7"), "n=7"),
             (JsonValue::Bool(true), "n=true"),
             (list(vec![JsonValue::Number(Int(1))]), "n=[1]"),
             (
