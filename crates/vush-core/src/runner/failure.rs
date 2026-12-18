@@ -8,8 +8,10 @@ use std::fmt;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum StepFailure {
     /// A `${...}` or a `when`'s `var` reads a name that has no value. A value
-    /// with no text form, such as `null` used as text, fails the same way.
-    /// Nothing is sent.
+    /// with no text form, such as `null` used as text, fails the same way,
+    /// and so does a value too deep to send: one nested past
+    /// [`MAX_JSON_DEPTH`](crate::protocol::MAX_JSON_DEPTH) levels, which only
+    /// a library caller can set. Nothing is sent.
     UnsetVariable,
     /// The step's last attempt ended without a complete response.
     NoResponse,
