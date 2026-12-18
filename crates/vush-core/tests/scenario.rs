@@ -685,6 +685,25 @@ fn vars(pairs: &[(&str, JsonValue)]) -> Variables {
     variables
 }
 
+/// A string value.
+fn s(text: &str) -> JsonValue {
+    JsonValue::String(text.to_owned())
+}
+
+/// A user whose variables are `pairs`.
+fn user(pairs: &[(&str, JsonValue)]) -> UserState<()> {
+    UserState {
+        session: (),
+        variables: vars(pairs),
+    }
+}
+
+/// User 1's first iteration.
+const FIRST: Vu = Vu {
+    id: NonZeroU32::MIN,
+    iteration: 0,
+};
+
 /// The step an iteration failed at and why, or `None` when it completed.
 fn ending(end: IterationEnd) -> Option<(usize, StepFailure)> {
     match end {
