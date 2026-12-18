@@ -618,6 +618,21 @@ mod tests {
                 Some(Value::from(1)),
                 int(1),
             ),
+            // Every member of a kept object is built before repeats are
+            // dropped, so an earlier member that can't be kept fails the
+            // whole value, though a later one replaces it.
+            (
+                r#"{"a":18446744073709551616,"a":1}"#,
+                "$",
+                Some(serde_json::json!({"a": 1})),
+                Found::Unkeepable,
+            ),
+            (
+                r#"{"a":18446744073709551616,"a":1}"#,
+                "$.a",
+                Some(Value::from(1)),
+                int(1),
+            ),
             // The grammar allows any exponent, so the body is JSON.
             ("1e999", "$", None, Found::Unkeepable),
             // It allows half of a surrogate pair too, which no `String` can
