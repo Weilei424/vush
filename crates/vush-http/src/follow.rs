@@ -156,6 +156,7 @@ mod tests {
                 .collect(),
             body: Vec::new(),
             truncated: false,
+            encoded: false,
         }
     }
 
