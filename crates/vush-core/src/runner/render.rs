@@ -5,9 +5,10 @@
 //! read as a template. Inside a URL it is percent-encoded, so it can't add a
 //! path segment or a query. A value goes in as written only when it starts a
 //! `path`, or comes before a `url`'s or `base_url`'s path, query or fragment
-//! has started. One limit stays: a value of `.` or `..` that fills a whole
-//! segment still moves the path, because URL rules read it as a dot segment
-//! even when encoded.
+//! has started, at a `/`, `\`, `?` or `#` after its `://`. The URL parser
+//! reads `\` as `/` in an `http` or `https` URL, so it counts too. One limit
+//! stays: a value of `.` or `..` that fills a whole segment still moves the
+//! path, because URL rules read it as a dot segment even when encoded.
 
 use std::borrow::Cow;
 
@@ -23,7 +24,8 @@ pub(super) struct Values<'a> {
     pub scopes: Scopes<'a>,
 }
 
-/// A reference has no value, or one with no text form.
+/// A reference has no value, or one with no text form, or one nested too
+/// deep to send.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Unset;
 
@@ -63,8 +65,8 @@ pub(super) fn path(template: &Template, values: &Values<'_>) -> Result<String, U
 }
 
 /// For a request's `url` and the plan's `base_url`. A value goes in as
-/// written until the URL's path, query or fragment has started, and is
-/// percent-encoded from there on.
+/// written until the URL's path, query or fragment has started, at a `/`,
+/// `\`, `?` or `#` after its `://`, and is percent-encoded from there on.
 pub(super) fn url(template: &Template, values: &Values<'_>) -> Result<String, Unset> {
     fill(template, values, |_, so_far| !past_authority(so_far))
 }
@@ -73,13 +75,24 @@ pub(super) fn url(template: &Template, values: &Values<'_>) -> Result<String, Un
 /// itself, with its type, `null` included. Any other string is text. It
 /// recurses as deep as the plan's own checks did, so the plan's nesting bound
 /// covers it.
+///
+/// Copying a value recurses once per level, and only a library caller can
+/// store one deeper than [`MAX_JSON_DEPTH`](crate::protocol::MAX_JSON_DEPTH),
+/// which can't be sent. So a whole reference to such a value is `Unset`, and
+/// is refused before it is copied.
 pub(super) fn json(template: &JsonTemplate, values: &Values<'_>) -> Result<JsonValue, Unset> {
     Ok(match template {
         JsonTemplate::Null => JsonValue::Null,
         JsonTemplate::Bool(value) => JsonValue::Bool(*value),
         JsonTemplate::Number(number) => JsonValue::Number(*number),
         JsonTemplate::String(template) => match template.parts() {
-            [TemplatePart::Var(var)] => values.get(var)?.into_owned(),
+            [TemplatePart::Var(var)] => {
+                let value = values.get(var)?;
+                if !value.within_depth() {
+                    return Err(Unset);
+                }
+                value.into_owned()
+            }
             _ => JsonValue::String(text(template, values)?),
         },
         JsonTemplate::Array(items) => JsonValue::Array(
@@ -138,11 +151,12 @@ fn value_text(value: &JsonValue) -> Result<Cow<'_, str>, Unset> {
 }
 
 /// Whether the path, query or fragment of the URL that starts with `so_far`
-/// has started: a `/`, `?` or `#` follows its `://`.
+/// has started: a `/`, `\`, `?` or `#` follows its `://`. The URL parser
+/// reads `\` as `/` in an `http` or `https` URL, so it starts the path too.
 fn past_authority(so_far: &str) -> bool {
     so_far
         .split_once("://")
-        .is_some_and(|(_, rest)| rest.contains(['/', '?', '#']))
+        .is_some_and(|(_, rest)| rest.contains(['/', '\\', '?', '#']))
 }
 
 /// Appends `text` to `out` with every byte percent-encoded, `%` included,
@@ -168,6 +182,7 @@ mod tests {
 
     use super::*;
     use crate::plan::JsonNumber::{Float, Int, UInt};
+    use crate::protocol::MAX_JSON_DEPTH;
 
     fn s(text: &str) -> JsonValue {
         JsonValue::String(text.to_owned())
@@ -197,19 +212,48 @@ mod tests {
         for (name, value) in pairs {
             user.set(*name, value.clone());
         }
+        with_user(&user, check)
+    }
+
+    /// The same, with `user` as the user's variables.
+    fn with_user<T>(user: &Variables, check: impl FnOnce(&Values<'_>) -> T) -> T {
         let empty = Variables::new();
         check(&Values {
             vu: Vu {
                 id: NonZeroU32::MIN,
                 iteration: 0,
             },
-            user: &user,
+            user,
             scopes: Scopes {
                 env: &empty,
                 global: &empty,
                 scenario: &empty,
             },
         })
+    }
+
+    /// `"x"` inside `levels` lists, built with a loop.
+    fn deep(levels: usize) -> JsonValue {
+        let mut value = s("x");
+        for _ in 0..levels {
+            value = list(vec![value]);
+        }
+        value
+    }
+
+    /// Drops `value`, which [`deep`] built, one level at a time, with a
+    /// loop, since dropping it whole recurses once per level.
+    fn take_apart(mut value: JsonValue) {
+        loop {
+            let inner = match &mut value {
+                JsonValue::Array(items) => items.pop(),
+                _ => None,
+            };
+            match inner {
+                Some(inner) => value = inner,
+                None => return,
+            }
+        }
     }
 
     #[test]
@@ -301,6 +345,17 @@ mod tests {
                 vec![("h", "api.test"), ("x", "a/b")],
                 "https://api.test#a%2Fb",
             ),
+            // The URL parser reads `\` as `/` in an `http` or `https` URL.
+            (
+                r"http://127.0.0.1\items\${x}",
+                vec![("x", "a/b?c")],
+                r"http://127.0.0.1\items\a%2Fb%3Fc",
+            ),
+            (
+                r"https://${h}\${x}",
+                vec![("h", "api.test"), ("x", "a/b")],
+                r"https://api.test\a%2Fb",
+            ),
             (
                 "${b}${x}",
                 vec![("b", "https://api.test/v1/"), ("x", "a/b")],
@@ -361,6 +416,39 @@ mod tests {
             assert_eq!(json(&whole(), values), Ok(JsonValue::Null));
             assert_eq!(json(&part(), values), Err(Unset));
         });
+    }
+
+    /// Codex's case. Copying a value recurses once per level, so a whole
+    /// reference to one nested 3,000 levels aborted the process on a 2 MiB
+    /// stack. A value nested past `MAX_JSON_DEPTH` can't be sent, so it is
+    /// refused before it is copied, and one nested exactly that deep is
+    /// kept. The values are built and taken apart with loops, so dropping
+    /// them can't overflow either.
+    #[test]
+    fn a_whole_reference_too_deep_to_send_is_unset() {
+        std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(|| {
+                let whole = JsonTemplate::String(tpl("${x}"));
+                for (levels, kept) in [(3_000, false), (MAX_JSON_DEPTH, true)] {
+                    let mut user = Variables::new();
+                    user.set("x", deep(levels));
+                    let got = with_user(&user, |values| json(&whole, values));
+                    let value = user.take("x").expect("`x` is set");
+                    if kept {
+                        assert_eq!(got.as_ref(), Ok(&value), "{levels} levels");
+                    } else {
+                        assert_eq!(got, Err(Unset), "{levels} levels");
+                    }
+                    take_apart(value);
+                    if let Ok(copy) = got {
+                        take_apart(copy);
+                    }
+                }
+            })
+            .expect("the thread starts")
+            .join()
+            .expect("no stack overflow");
     }
 
     /// `vu.iteration` is `Int` while it fits, as a file's numbers are, and
