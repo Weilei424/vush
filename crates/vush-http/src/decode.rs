@@ -81,6 +81,20 @@ pub(crate) fn encoding(headers: &HeaderMap) -> Option<Encoding> {
     }
 }
 
+/// Whether some `Content-Encoding` header names a coding other than
+/// `identity`. Each header's value is split on commas, each item trimmed,
+/// and empty items ignored. `identity` matches in any ASCII case. A body
+/// that isn't decoded is still encoded when this holds.
+pub(crate) fn names_a_coding(headers: &HeaderMap) -> bool {
+    headers.get_all(CONTENT_ENCODING).iter().any(|value| {
+        value
+            .as_bytes()
+            .split(|&byte| byte == b',')
+            .map(<[u8]>::trim_ascii)
+            .any(|item| !item.is_empty() && !item.eq_ignore_ascii_case(b"identity"))
+    })
+}
+
 /// The compressed stream is broken, or ends early.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Corrupt;
@@ -601,6 +615,27 @@ mod tests {
         ];
         for (values, want) in chosen {
             assert!(encoding(&headers(values)) == want, "{values:?}");
+        }
+    }
+
+    #[test]
+    fn a_coding_other_than_identity_is_found_in_any_header() {
+        let rows = [
+            (&["gzip"][..], true),
+            (&["zstd"], true),
+            (&["gzip, br"], true),
+            (&["identity, gzip"], true),
+            (&["identity", "br"], true),
+            (&["identity"], false),
+            (&[" IDENTITY "], false),
+            (&["identity, , Identity"], false),
+            (&["identity", "identity"], false),
+            (&[","], false),
+            (&[""], false),
+            (&[], false),
+        ];
+        for (values, want) in rows {
+            assert_eq!(names_a_coding(&headers(values)), want, "{values:?}");
         }
     }
 
