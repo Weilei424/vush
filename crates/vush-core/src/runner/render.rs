@@ -13,7 +13,7 @@
 use std::borrow::Cow;
 
 use crate::plan::{JsonNumber, JsonTemplate, Template, TemplatePart, VarRef};
-use crate::protocol::JsonValue;
+use crate::protocol::{JsonValue, MAX_JSON_DEPTH};
 
 use super::inputs::{Scopes, Variables, Vu};
 
@@ -25,7 +25,8 @@ pub(super) struct Values<'a> {
 }
 
 /// A reference has no value, or one with no text form, or one nested too
-/// deep to send.
+/// deep to send. In a `json` body, a value is too deep when it would nest
+/// the body past [`MAX_JSON_DEPTH`] levels where it is placed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Unset;
 
@@ -73,14 +74,31 @@ pub(super) fn url(template: &Template, values: &Values<'_>) -> Result<String, Un
 
 /// A `json` body. A string that is exactly one reference becomes the value
 /// itself, with its type, `null` included. Any other string is text. It
-/// recurses as deep as the plan's own checks did, so the plan's nesting bound
-/// covers it.
+/// recurses once for each list or object of the template, as the plan's own
+/// checks did, so the plan's nesting bound covers it.
 ///
-/// Copying a value recurses once per level, and only a library caller can
-/// store one deeper than [`MAX_JSON_DEPTH`](crate::protocol::MAX_JSON_DEPTH),
-/// which can't be sent. So a whole reference to such a value is `Unset`, and
-/// is refused before it is copied.
+/// A value that would nest the body past [`MAX_JSON_DEPTH`] levels where it
+/// is placed is too deep to send, so a whole reference to one is `Unset`.
+/// It is refused before it is copied, since copying recurses once per
+/// level, and the check walks no more levels than the body has left there.
+/// So the template's levels and the value's together recurse no deeper than
+/// the template alone or [`MAX_JSON_DEPTH`], whichever is deeper.
 pub(super) fn json(template: &JsonTemplate, values: &Values<'_>) -> Result<JsonValue, Unset> {
+    json_within(template, values, MAX_JSON_DEPTH)
+}
+
+/// [`json`], with `levels` the lists and objects the body may still nest
+/// where `template` is placed: 0 once the template is [`MAX_JSON_DEPTH`]
+/// levels deep, however much deeper it goes. Lists and objects are built
+/// with plain loops, not `collect`, which in a debug build about doubles
+/// each level's stack frame, so the 1,000 levels `WorkloadPlan::new` is
+/// tested to still render on a 2 MiB stack.
+fn json_within(
+    template: &JsonTemplate,
+    values: &Values<'_>,
+    levels: usize,
+) -> Result<JsonValue, Unset> {
+    let inner = levels.saturating_sub(1);
     Ok(match template {
         JsonTemplate::Null => JsonValue::Null,
         JsonTemplate::Bool(value) => JsonValue::Bool(*value),
@@ -88,25 +106,27 @@ pub(super) fn json(template: &JsonTemplate, values: &Values<'_>) -> Result<JsonV
         JsonTemplate::String(template) => match template.parts() {
             [TemplatePart::Var(var)] => {
                 let value = values.get(var)?;
-                if !value.within_depth() {
+                if !value.nests_within(levels) {
                     return Err(Unset);
                 }
                 value.into_owned()
             }
             _ => JsonValue::String(text(template, values)?),
         },
-        JsonTemplate::Array(items) => JsonValue::Array(
-            items
-                .iter()
-                .map(|item| json(item, values))
-                .collect::<Result<_, _>>()?,
-        ),
-        JsonTemplate::Object(members) => JsonValue::Object(
-            members
-                .iter()
-                .map(|(key, value)| Ok((key.clone(), json(value, values)?)))
-                .collect::<Result<_, _>>()?,
-        ),
+        JsonTemplate::Array(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                out.push(json_within(item, values, inner)?);
+            }
+            JsonValue::Array(out)
+        }
+        JsonTemplate::Object(members) => {
+            let mut out = Vec::with_capacity(members.len());
+            for (key, value) in members {
+                out.push((key.clone(), json_within(value, values, inner)?));
+            }
+            JsonValue::Object(out)
+        }
     })
 }
 
@@ -182,7 +202,6 @@ mod tests {
 
     use super::*;
     use crate::plan::JsonNumber::{Float, Int, UInt};
-    use crate::protocol::MAX_JSON_DEPTH;
 
     fn s(text: &str) -> JsonValue {
         JsonValue::String(text.to_owned())
@@ -449,6 +468,83 @@ mod tests {
             .expect("the thread starts")
             .join()
             .expect("no stack overflow");
+    }
+
+    /// The nesting `WorkloadPlan::new` documents as tested on a 2 MiB stack.
+    const TESTED_NESTING: usize = 1_000;
+
+    /// A whole `"${x}"` inside `levels` one-item lists, built with a loop.
+    fn reference_in(levels: usize) -> JsonTemplate {
+        let mut template = JsonTemplate::String(tpl("${x}"));
+        for _ in 0..levels {
+            template = JsonTemplate::Array(vec![template]);
+        }
+        template
+    }
+
+    /// Codex's second review. A value may nest only as many levels as the
+    /// body has left where it is placed, so the body never nests past
+    /// `MAX_JSON_DEPTH`. Each kept row's body is `"x"` inside 128 lists.
+    #[test]
+    fn a_whole_reference_may_nest_only_the_levels_left() {
+        let rows = [
+            (0, deep(128), true),
+            (127, deep(1), true),
+            (127, deep(2), false),
+            (128, s("x"), true),
+            (128, list(vec![]), false),
+            (5, deep(3_000), false),
+        ];
+        for (row, (levels, value, kept)) in rows.into_iter().enumerate() {
+            let template = reference_in(levels);
+            let mut user = Variables::new();
+            user.set("x", value);
+            let got = with_user(&user, |values| json(&template, values));
+            take_apart(user.take("x").expect("`x` is set"));
+            let want = if kept {
+                Ok(deep(MAX_JSON_DEPTH))
+            } else {
+                Err(Unset)
+            };
+            assert_eq!(got, want, "row {row}");
+        }
+    }
+
+    /// Codex's second review. A whole reference inside 1,000 lists, to a
+    /// value nested 128 levels, aborted the process on a 2 MiB stack: the
+    /// template's levels and the value's were walked one on top of the
+    /// other. No level is left there, so the value is refused at its first
+    /// list, and a string is kept. The 1,000-level body is checked and
+    /// taken apart with loops.
+    #[test]
+    fn a_whole_reference_deep_in_the_template_holds_on_a_small_stack() {
+        std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(|| {
+                let template = reference_in(TESTED_NESTING);
+                for (value, kept) in [(deep(MAX_JSON_DEPTH), false), (s("x"), true)] {
+                    let mut user = Variables::new();
+                    user.set("x", value);
+                    let got = with_user(&user, |values| json(&template, values));
+                    take_apart(user.take("x").expect("`x` is set"));
+                    let Ok(body) = got else {
+                        assert!(!kept, "a string is kept");
+                        continue;
+                    };
+                    assert!(kept, "a value nested 128 levels is unset");
+                    let (mut at, mut levels) = (&body, 0);
+                    while let JsonValue::Array(items) = at {
+                        assert_eq!(items.len(), 1);
+                        at = &items[0];
+                        levels += 1;
+                    }
+                    assert_eq!((levels, at), (TESTED_NESTING, &s("x")));
+                    take_apart(body);
+                }
+            })
+            .expect("the thread starts")
+            .join()
+            .expect("the checks on the thread pass");
     }
 
     /// `vu.iteration` is `Int` while it fits, as a file's numbers are, and
