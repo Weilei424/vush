@@ -93,7 +93,8 @@ impl JsonValue {
     }
 }
 
-/// [`JsonValue::write_compact`], with `levels` the arrays and objects `value` may still nest.
+/// [`JsonValue::write_compact`], with `levels` the arrays and objects
+/// `value` may still nest.
 fn write_within(value: &JsonValue, levels: usize, out: &mut String) -> Result<(), Unencodable> {
     match value {
         JsonValue::Null => out.push_str("null"),
@@ -165,41 +166,39 @@ fn string(text: &str, out: &mut String) {
     out.push('"');
 }
 
-/// `1` inside `levels` arrays, or objects with the key `a`, built with a
-/// loop.
-#[cfg(test)]
-pub(crate) fn nested(levels: usize, object: bool) -> JsonValue {
-    let mut value = JsonValue::Number(JsonNumber::Int(1));
-    for _ in 0..levels {
-        value = if object {
-            JsonValue::Object(vec![("a".to_owned(), value)])
-        } else {
-            JsonValue::Array(vec![value])
-        };
-    }
-    value
-}
-
-/// Drops `value`, which [`nested`] built, one level at a time, with a
-/// loop, since dropping it whole recurses once per level.
-#[cfg(test)]
-pub(crate) fn take_apart(mut value: JsonValue) {
-    loop {
-        let inner = match &mut value {
-            JsonValue::Array(items) => items.pop(),
-            JsonValue::Object(members) => members.pop().map(|(_, item)| item),
-            _ => None,
-        };
-        match inner {
-            Some(inner) => value = inner,
-            None => return,
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `1` inside `levels` arrays, or objects with the key `a`, built with a
+    /// loop.
+    fn nested(levels: usize, object: bool) -> JsonValue {
+        let mut value = JsonValue::Number(JsonNumber::Int(1));
+        for _ in 0..levels {
+            value = if object {
+                JsonValue::Object(vec![("a".to_owned(), value)])
+            } else {
+                JsonValue::Array(vec![value])
+            };
+        }
+        value
+    }
+
+    /// Drops `value`, which [`nested`] built, one level at a time, with a
+    /// loop, since dropping it whole recurses once per level.
+    fn take_apart(mut value: JsonValue) {
+        loop {
+            let inner = match &mut value {
+                JsonValue::Array(items) => items.pop(),
+                JsonValue::Object(members) => members.pop().map(|(_, item)| item),
+                _ => None,
+            };
+            match inner {
+                Some(inner) => value = inner,
+                None => return,
+            }
+        }
+    }
 
     #[test]
     fn json_is_compact_with_exact_numbers_and_escapes() {
