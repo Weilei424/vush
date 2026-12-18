@@ -85,7 +85,11 @@ impl Variables {
     }
 
     /// Holds `value` under `name`, in place of any value it had. It doesn't
-    /// check the value's size.
+    /// check the value's size or depth. A value nested past
+    /// [`MAX_JSON_DEPTH`](crate::protocol::MAX_JSON_DEPTH) levels can't be
+    /// sent: a reference to it fails the step as `unset_variable`. Its depth
+    /// is the caller's to bound, since copying and dropping a value each
+    /// recurse once per level.
     pub fn set(&mut self, name: impl Into<String>, value: JsonValue) {
         self.map.insert(name.into(), value);
     }
@@ -104,6 +108,15 @@ impl Variables {
     /// Whether no name is set.
     pub fn is_empty(&self) -> bool {
         self.map.is_empty()
+    }
+}
+
+#[cfg(test)]
+impl Variables {
+    /// Takes `name` and its value out, and gives the value, so a test can
+    /// take a deep one apart a level at a time instead of dropping it whole.
+    pub(crate) fn take(&mut self, name: &str) -> Option<JsonValue> {
+        self.map.remove(name)
     }
 }
 
