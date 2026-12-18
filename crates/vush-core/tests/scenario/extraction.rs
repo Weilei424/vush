@@ -43,18 +43,6 @@ fn twice(step: Step, backoff: Duration) -> Step {
     })
 }
 
-fn s(text: &str) -> JsonValue {
-    JsonValue::String(text.to_owned())
-}
-
-/// A user whose `t` is `"old"`.
-fn old() -> UserState<()> {
-    UserState {
-        session: (),
-        variables: vars(&[("t", s("old"))]),
-    }
-}
-
 /// A `200` whose `X-Token` is `token`.
 fn token(token: &str) -> Reply {
     answer(200, &[("x-token", token)], "")
@@ -98,10 +86,7 @@ fn run_nth(
         fake,
         timer,
         user,
-        Vu {
-            id: NonZeroU32::MIN,
-            iteration,
-        },
+        Vu { iteration, ..FIRST },
         Scopes {
             env: &empty,
             global: &empty,
@@ -137,7 +122,7 @@ fn a_header_is_kept_for_later_steps() {
         answer(200, &[("x-token", "first"), ("x-token", "second")], ""),
         ok(200, Duration::ZERO),
     ]);
-    let mut user = old();
+    let mut user = user(&[("t", s("old"))]);
     let (end, reports) = run_first(&runner, &fake, &fake.timer(), &mut user);
     assert_eq!(failures(&reports), [None, None]);
     assert_eq!(end, IterationEnd::Completed);
@@ -155,7 +140,7 @@ fn a_header_that_cant_be_kept_fails_the_step() {
     ];
     for (case, reply) in rows {
         let fake = Fake::new(vec![reply]);
-        let mut user = old();
+        let mut user = user(&[("t", s("old"))]);
         let (end, reports) = run_first(&runner, &fake, &fake.timer(), &mut user);
         assert_eq!(failures(&reports), [Some(StepFailure::Extract)], "{case}");
         assert!(reports[0].record.is_some(), "{case}");
@@ -164,7 +149,7 @@ fn a_header_that_cant_be_kept_fails_the_step() {
     }
 
     let fake = Fake::new(vec![token("")]);
-    let mut user = old();
+    let mut user = user(&[("t", s("old"))]);
     let (end, reports) = run_first(&runner, &fake, &fake.timer(), &mut user);
     assert_eq!(failures(&reports), [None]);
     assert_eq!(end, IterationEnd::Completed);
@@ -182,7 +167,7 @@ fn a_header_at_the_size_limit_is_kept() {
     ];
     for (sent, failure, kept) in rows {
         let fake = Fake::new(vec![token(sent)]);
-        let mut user = old();
+        let mut user = user(&[("t", s("old"))]);
         let (_, reports) = run_first(&runner, &fake, &fake.timer(), &mut user);
         assert_eq!(failures(&reports), [failure], "{sent}");
         assert_eq!(user.variables.get("t"), kept.as_ref(), "{sent}");
@@ -194,10 +179,7 @@ fn extractions_are_all_or_nothing() {
     let step = takes(takes(get("/a"), "a", "X-A"), "b", "X-B");
     let runner = runner(vec![step]);
     let fake = Fake::new(vec![answer(200, &[("x-a", "new")], "")]);
-    let mut user = UserState {
-        session: (),
-        variables: vars(&[("a", s("old a")), ("b", s("old b"))]),
-    };
+    let mut user = user(&[("a", s("old a")), ("b", s("old b"))]);
     let (_, reports) = run_first(&runner, &fake, &fake.timer(), &mut user);
     assert_eq!(failures(&reports), [Some(StepFailure::Extract)]);
     assert_eq!(user.variables.get("a"), None);
@@ -227,7 +209,7 @@ fn a_failed_step_clears_its_variables() {
     for (step, replies, failure) in rows {
         let runner = runner(vec![optional(takes_t(step))]);
         let fake = Fake::new(replies);
-        let mut user = old();
+        let mut user = user(&[("t", s("old"))]);
         let (end, reports) = run_first(&runner, &fake, &fake.timer(), &mut user);
         assert_eq!(failures(&reports), [Some(failure)]);
         assert_eq!(end, IterationEnd::Completed, "{failure}");
@@ -241,7 +223,7 @@ fn a_failed_step_clears_its_variables() {
         FailureStage::Body,
         secs(10),
     )]);
-    let mut user = old();
+    let mut user = user(&[("t", s("old"))]);
     let (end, reports) = run_first(&runner, &fake, &fake.timer(), &mut user);
     assert_eq!(failures(&reports), [Some(StepFailure::Deadline)]);
     assert_eq!(ending(end), Some((0, StepFailure::Deadline)));
@@ -254,7 +236,7 @@ fn a_step_that_never_started_changes_nothing() {
     let steps = vec![wait(second), takes_t(get("/a"))];
     let runner = runner(vec![repeat(1, second, steps)]);
     let fake = Fake::new(vec![]);
-    let mut user = old();
+    let mut user = user(&[("t", s("old"))]);
     let (end, reports) = run_first(&runner, &fake, &fake.timer(), &mut user);
     assert!(reports.is_empty());
     assert_eq!(ending(end), Some((0, StepFailure::Deadline)));
@@ -265,7 +247,7 @@ fn a_step_that_never_started_changes_nothing() {
 fn a_refresh_sends_the_old_token_and_keeps_the_new_one() {
     let runner = runner(vec![takes_t(header_step("${t}")), header_step("${t}")]);
     let fake = Fake::new(vec![token("new"), ok(200, Duration::ZERO)]);
-    let (end, _) = run_first(&runner, &fake, &fake.timer(), &mut old());
+    let (end, _) = run_first(&runner, &fake, &fake.timer(), &mut user(&[("t", s("old"))]));
     assert_eq!(end, IterationEnd::Completed);
     assert_eq!(authorizations(&fake), ["old", "new"]);
 }
@@ -274,16 +256,26 @@ fn a_refresh_sends_the_old_token_and_keeps_the_new_one() {
 fn only_the_last_attempt_is_read() {
     let runner = runner(vec![twice(takes_t(get("/a")), Duration::ZERO)]);
     let rows = [
-        (token("second"), None, Some(s("second"))),
-        (answer(200, &[], ""), Some(StepFailure::Extract), None),
+        (
+            "a token on the last attempt",
+            token("second"),
+            None,
+            Some(s("second")),
+        ),
+        (
+            "no token on the last attempt",
+            answer(200, &[], ""),
+            Some(StepFailure::Extract),
+            None,
+        ),
     ];
-    for (last, failure, kept) in rows {
+    for (label, last, failure, kept) in rows {
         let fake = Fake::new(vec![answer(503, &[("x-token", "first")], ""), last]);
-        let mut user = old();
+        let mut user = user(&[("t", s("old"))]);
         let (_, reports) = run_first(&runner, &fake, &fake.timer(), &mut user);
-        assert_eq!(outcomes(&reports[0]).len(), 2);
-        assert_eq!(failures(&reports), [failure]);
-        assert_eq!(user.variables.get("t"), kept.as_ref());
+        assert_eq!(outcomes(&reports[0]).len(), 2, "{label}");
+        assert_eq!(failures(&reports), [failure], "{label}");
+        assert_eq!(user.variables.get("t"), kept.as_ref(), "{label}");
     }
 }
 
@@ -297,31 +289,37 @@ fn a_dropped_response_has_nothing_to_extract() {
         r.expect.status = StatusMatch::OneOf(vec![503]);
     });
     let rows = [
-        (takes_t(step.clone()), Some(StepFailure::Deadline), None),
-        (step, None, Some(s("old"))),
+        (
+            "a step that extracts",
+            takes_t(step.clone()),
+            Some(StepFailure::Deadline),
+            None,
+        ),
+        ("a step that doesn't", step, None, Some(s("old"))),
     ];
-    for (step, failure, kept) in rows {
+    for (label, step, failure, kept) in rows {
         let runner = runner(vec![repeat(1, secs(3), vec![step])]);
         let fake = Fake::new(vec![ok(503, secs(1))]);
-        let mut user = old();
+        let mut user = user(&[("t", s("old"))]);
         let (end, reports) = run_first(&runner, &fake, &fake.costly_timer(secs(5)), &mut user);
         assert_eq!(
             outcomes(&reports[0]),
             [Outcome::Response {
                 status: 503,
                 truncated: false,
-            }]
+            }],
+            "{label}"
         );
-        assert_eq!(failures(&reports), [failure]);
-        assert_eq!(ending(end), Some((0, StepFailure::Deadline)));
-        assert_eq!(user.variables.get("t"), kept.as_ref());
+        assert_eq!(failures(&reports), [failure], "{label}");
+        assert_eq!(ending(end), Some((0, StepFailure::Deadline)), "{label}");
+        assert_eq!(user.variables.get("t"), kept.as_ref(), "{label}");
     }
 }
 
 #[test]
 fn a_variable_lasts_into_the_next_iteration() {
     let runner = runner(vec![header_step("${t}"), takes_t(get("/a"))]);
-    let mut user = old();
+    let mut user = user(&[("t", s("old"))]);
     for (iteration, new, sent) in [(0, "one", "old"), (1, "two", "one")] {
         let fake = Fake::new(vec![ok(200, Duration::ZERO), token(new)]);
         let (end, _) = run_nth(&runner, &fake, &fake.timer(), &mut user, iteration);
@@ -336,7 +334,7 @@ fn each_round_reads_the_newest_value() {
     let step = optional(takes_t(header_step("${t}")));
     let runner = runner(vec![repeat(3, Duration::from_secs(60), vec![step])]);
     let fake = Fake::new(vec![token("one"), ok(500, Duration::ZERO)]);
-    let (end, reports) = run_first(&runner, &fake, &fake.timer(), &mut old());
+    let (end, reports) = run_first(&runner, &fake, &fake.timer(), &mut user(&[("t", s("old"))]));
     assert_eq!(authorizations(&fake), ["old", "one"]);
     assert_eq!(
         failures(&reports),
@@ -354,13 +352,10 @@ fn dropping_an_iteration_changes_no_variable() {
     let runner = runner(vec![get("/a"), takes_t(get("/b"))]);
     let fake = Fake::new(vec![ok(200, Duration::ZERO), Reply::Stall]);
     let timer = fake.timer();
-    let mut user = old();
+    let mut user = user(&[("t", s("old"))]);
     let empty = Variables::new();
     let iteration = Iteration {
-        vu: Vu {
-            id: NonZeroU32::MIN,
-            iteration: 0,
-        },
+        vu: FIRST,
         user: &mut user,
         scopes: Scopes {
             env: &empty,
@@ -393,7 +388,7 @@ fn json_values_keep_their_type() {
     let runner = runner(vec![first, post_json(&members), header_step("${z}")]);
     let body = r#"{"s":"a","n":7,"b":true,"l":[1],"o":{"k":1},"z":null}"#;
     let fake = Fake::new(vec![answer(200, &[], body), ok(200, Duration::ZERO)]);
-    let (end, reports) = run_first(&runner, &fake, &fake.timer(), &mut old());
+    let (end, reports) = run_first(&runner, &fake, &fake.timer(), &mut user(&[("t", s("old"))]));
 
     let int = |value| JsonValue::Number(JsonNumber::Int(value));
     let sent = [
@@ -431,7 +426,7 @@ fn json_that_cant_be_extracted_fails_the_step() {
     for (case, body) in rows {
         let reply = altered(answer(200, &[], ""), |r| r.body = body.to_vec());
         let fake = Fake::new(vec![reply]);
-        let mut user = old();
+        let mut user = user(&[("t", s("old"))]);
         let (end, reports) = run_first(&runner, &fake, &fake.timer(), &mut user);
         assert_eq!(failures(&reports), [Some(StepFailure::Extract)], "{case}");
         assert!(reports[0].record.is_some(), "{case}");
@@ -461,7 +456,7 @@ fn a_cut_body_is_truncated_for_json_only() {
         let runner = runner(vec![step]);
         let reply = answer(200, &[("x-token", "new")], r#"{"a":1}"#);
         let fake = Fake::new(vec![altered(reply, |r| r.truncated = true)]);
-        let (_, reports) = run_first(&runner, &fake, &fake.timer(), &mut old());
+        let (_, reports) = run_first(&runner, &fake, &fake.timer(), &mut user(&[("t", s("old"))]));
         assert_eq!(failures(&reports), [failure], "{case}");
     }
 }
@@ -479,30 +474,38 @@ fn a_step_can_extract_from_both() {
         ),
         ok(200, Duration::ZERO),
     ]);
-    let (end, _) = run_first(&runner, &fake, &fake.timer(), &mut old());
+    let (end, _) = run_first(&runner, &fake, &fake.timer(), &mut user(&[("t", s("old"))]));
     assert_eq!(end, IterationEnd::Completed);
     assert_eq!(authorizations(&fake), ["header first second"]);
 }
 
 #[test]
 fn a_json_value_at_the_size_limit_is_kept() {
-    let mut found = scenario(vec![reads(get("/a"), "t", "$")]);
-    found.limits.max_variable_size = ByteSize(8);
-    let runner = ScenarioRunner::new(plan(None, vec![found]), 0).unwrap();
     let one = JsonValue::Object(vec![(
         "a".to_owned(),
         JsonValue::Number(JsonNumber::Int(1)),
     )]);
+    // The scenario's limit is 8 bytes.
     let rows = [
-        (r#"{"a": 1}"#, None, Some(one)),
-        (r#"{"a": 10}"#, Some(StepFailure::Extract), None),
+        ("$", r#"{"a": 1}"#, None, Some(one)),
+        ("$", r#"{"a": 10}"#, Some(StepFailure::Extract), None),
+        ("$.s", r#"{"s": "abcdefgh"}"#, None, Some(s("abcdefgh"))),
+        (
+            "$.s",
+            r#"{"s": "abcdefghi"}"#,
+            Some(StepFailure::Extract),
+            None,
+        ),
     ];
-    for (body, failure, kept) in rows {
+    for (at, body, failure, kept) in rows {
+        let mut found = scenario(vec![reads(get("/a"), "t", at)]);
+        found.limits.max_variable_size = ByteSize(8);
+        let runner = ScenarioRunner::new(plan(None, vec![found]), 0).unwrap();
         let fake = Fake::new(vec![answer(200, &[], body)]);
-        let mut user = old();
+        let mut user = user(&[("t", s("old"))]);
         let (_, reports) = run_first(&runner, &fake, &fake.timer(), &mut user);
-        assert_eq!(failures(&reports), [failure], "{body}");
-        assert_eq!(user.variables.get("t"), kept.as_ref(), "{body}");
+        assert_eq!(failures(&reports), [failure], "{body} at {at}");
+        assert_eq!(user.variables.get("t"), kept.as_ref(), "{body} at {at}");
     }
 }
 
@@ -520,7 +523,7 @@ fn no_output_shows_a_response_value() {
     let last = reads(get("/a"), "x", "$.s.missing");
     let runner = runner(vec![first, second, last]);
     let fake = Fake::new(vec![reply(), reply(), reply()]);
-    let mut user = old();
+    let mut user = user(&[("t", s("old"))]);
     let (end, reports) = run_first(&runner, &fake, &fake.timer(), &mut user);
 
     // The values were sent, so the output had them to show.
