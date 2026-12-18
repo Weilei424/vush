@@ -75,6 +75,26 @@ fn http_only(text: &str) -> Result<&str, Failure> {
     }
 }
 
+/// `text`, an `http://` or `https://` URL that [`http_only`] passed, unless
+/// its authority is empty as the URL parser reads it. For these schemes the
+/// parser skips every `/` and `\` after the scheme and reads the next
+/// segment as the host, and it drops every tab, LF and CR first. So
+/// `http:///evil.com/x`, or `http://${env.HOST}/evil.com/x` with an empty
+/// `env.HOST`, would go to `evil.com`, a host the template never named, with
+/// the request's headers. The check after parsing can't see this, because by
+/// then the parser has found a host. The authority is empty when nothing but
+/// tabs, LFs and CRs follows the `://`, or when the first other character is
+/// `/`, `\`, `?` or `#`.
+fn named_host(text: &str) -> Result<&str, Failure> {
+    let (_, rest) = text
+        .split_once("://")
+        .expect("http_only passed the text, so it holds `://`");
+    match rest.chars().find(|c| !matches!(c, '\t' | '\n' | '\r')) {
+        None | Some('/' | '\\' | '?' | '#') => Err(invalid(text::URL_NO_HOST)),
+        Some(_) => Ok(text),
+    }
+}
+
 /// `url` as the `http::Uri` that goes on the wire, or `None` when that type
 /// can't hold it, as when it is longer than its 65,534-byte limit
 /// ([`URL_MAX_BYTES`]). `prepare` and `follow` both check a URL through it.
@@ -112,12 +132,12 @@ pub(crate) fn fits_with_host(url: &Url, uri: &Uri, host: &str) -> bool {
 /// start with `http://` or `https://` in any letter case, as the plan asks of
 /// a literal one, before it is parsed: the parser would read a spelling such
 /// as `https:host`, `http:/host` or one with leading spaces as an `http` or
-/// `https` URL.
+/// `https` URL. Its authority can't be empty either, as [`named_host`] says.
 pub(crate) fn request_url(request: &HttpRequest) -> Result<Url, Failure> {
     let mut url = match &request.url {
-        RequestUrl::Absolute(text) => parse(http_only(text)?)?,
+        RequestUrl::Absolute(text) => parse(named_host(http_only(text)?)?)?,
         RequestUrl::Joined { base, path } => {
-            let base = parse(http_only(base)?)?;
+            let base = parse(named_host(http_only(base)?)?)?;
             if base.query().is_some() || base.fragment().is_some() {
                 return Err(invalid(text::BASE_URL_QUERY_OR_FRAGMENT));
             }
@@ -476,6 +496,59 @@ mod tests {
                 request_url(&joined(text, "/p")).unwrap().as_str(),
                 format!("{want}p"),
                 "{text} as a base"
+            );
+        }
+    }
+
+    /// Codex's third review of P3.2. For `http` and `https`, the URL parser
+    /// skips every `/` and `\` after the scheme and drops every tab, LF and
+    /// CR, so with an empty authority it would read the next segment as the
+    /// host. A URL or a base like that is refused before it is parsed.
+    #[test]
+    fn an_empty_authority_is_refused_before_parsing() {
+        let no_host = invalid("the URL has no host");
+        for text in [
+            "http:///evil.com/profile",
+            "HTTPS:///evil.com",
+            "http://\t/evil.com/p",
+            "http://\n/evil.com",
+            "http://\r\n/evil.com",
+            r"http://\evil.com/p",
+            r"https://\\evil.com/x",
+            "http://?x",
+            "http://#x",
+            "http://",
+        ] {
+            assert_eq!(
+                request_url(&absolute(text)).unwrap_err(),
+                no_host,
+                "{text:?}"
+            );
+        }
+        for base in ["http:///api", "http://\t/api"] {
+            assert_eq!(
+                request_url(&joined(base, "x")).unwrap_err(),
+                no_host,
+                "{base:?} as a base"
+            );
+        }
+        for (text, want) in [
+            ("http://api.test/x", "http://api.test/x"),
+            (r"http://api.test\x", "http://api.test/x"),
+        ] {
+            assert_eq!(
+                request_url(&absolute(text)).unwrap().as_str(),
+                want,
+                "{text:?}"
+            );
+        }
+        for (path, want) in [(r"\x", "http://api.test//x"), ("/x", "http://api.test/x")] {
+            assert_eq!(
+                request_url(&joined("http://api.test", path))
+                    .unwrap()
+                    .as_str(),
+                want,
+                "{path:?} joined"
             );
         }
     }
