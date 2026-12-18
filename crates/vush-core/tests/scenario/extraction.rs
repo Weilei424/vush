@@ -461,6 +461,50 @@ fn a_cut_body_is_truncated_for_json_only() {
     }
 }
 
+/// A body still in a content coding isn't JSON, even when its bytes parse
+/// as JSON, so a JSON extraction from it fails as `extract` and clears its
+/// variable. A header extraction doesn't care, and a cut body is still
+/// `truncated` first.
+#[test]
+fn an_encoded_body_fails_json_extraction_only() {
+    let json = |step| reads(step, "a", "$.a");
+    let rows = [
+        (
+            "JSON",
+            json(get("/a")),
+            false,
+            Some(StepFailure::Extract),
+            None,
+        ),
+        (
+            "a header",
+            takes(get("/a"), "a", "X-Token"),
+            false,
+            None,
+            Some(s("new")),
+        ),
+        (
+            "JSON from a cut body",
+            json(get("/a")),
+            true,
+            Some(StepFailure::Truncated),
+            None,
+        ),
+    ];
+    for (case, step, truncated, failure, kept) in rows {
+        let runner = runner(vec![step]);
+        let reply = answer(200, &[("x-token", "new")], r#"{"a":1}"#);
+        let fake = Fake::new(vec![altered(reply, |r| {
+            r.encoded = true;
+            r.truncated = truncated;
+        })]);
+        let mut user = user(&[("a", s("old"))]);
+        let (_, reports) = run_first(&runner, &fake, &fake.timer(), &mut user);
+        assert_eq!(failures(&reports), [failure], "{case}");
+        assert_eq!(user.variables.get("a"), kept.as_ref(), "{case}");
+    }
+}
+
 #[test]
 fn a_step_can_extract_from_both() {
     let first = reads(get("/a"), "a", "$.a");
