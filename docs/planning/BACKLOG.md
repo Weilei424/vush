@@ -577,11 +577,15 @@
   - [x] The JSON reader, and `extract` from JSON (plan Task 5).
   - [x] The token flow and user isolation over the real executor (plan Task 6).
   - [x] Documents (plan Task 7).
+  - [x] Fixes from Codex's first review of P3.2 (2026-12-17, on `755febc`):
+    - A body the executor didn't decode, because `http.decompress` is off, the response is a `206` or the coding isn't one Vush decodes, kept its `Content-Encoding`, so core couldn't tell it wasn't JSON. A `206` labelled `gzip` whose bytes were `{"token":"abc"}` gave a token that the next request sent. The response now has an `encoded` flag, set when a body wasn't decoded and its `Content-Encoding` names a coding other than `identity`, and a JSON extraction from such a body fails as `extract`.
+    - A whole `"${x}"` in a `json` body copied the value before any depth check, and copying recurses once per level, so a value a library caller nested 3,000 levels deep overflowed the stack. A value nested past 128 levels now fails the step as `unset_variable` before it is copied.
+    - In a `url` or `base_url`, a value after a `\` went in as written, but the URL parser reads `\` as `/`, so a value could add a path segment or a query. A `\` after the `://` now starts the path, so later values are percent-encoded.
   - [ ] CI green on all four runners after the user pushes (plan Task 8).
 - [ ] P3.3 Add status/content/JSON assertions and distinct failure categories.
   - From P2.5:
     - Decide how `expect` treats a `truncated` body. P3.2 settled `extract`: any JSON extraction from one fails as `truncated`.
-    - Decide how `expect` treats a body kept raw because its `Content-Encoding` wasn't decoded. P3.2 settled `extract`: such a body isn't JSON, so a JSON extraction fails as `extract`.
+    - Decide how `expect` treats a body kept raw because its `Content-Encoding` wasn't decoded. P3.2 settled `extract`: the executor marks such a body `encoded`, a JSON extraction from it fails as `extract`, and `expect.json` can use the same flag.
     - Decide whether bodies that no step reads can be counted and dropped instead of kept, like k6's `discardResponseBodies`.
   - From P3.1:
     - Run `body_contains`, then each `json` check, after P3.1's status check, and produce `body_contains`, `json` and `truncated`. Lift the runner's `BodyContains` and `JsonChecks` refusals.
