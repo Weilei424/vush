@@ -291,6 +291,19 @@ fn is_token_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte)
 }
 
+/// What is wrong with a header name, if anything: it must be an HTTP token,
+/// then be at most [`MAX_HEADER_NAME_BYTES`] long. Only the first problem is
+/// given. Whether the client sets the header itself isn't asked here.
+pub(super) fn header_name_problem(name: &str) -> Option<PlanErrorKind> {
+    if name.is_empty() || !name.bytes().all(is_token_byte) {
+        Some(PlanErrorKind::InvalidHeaderName)
+    } else if name.len() > MAX_HEADER_NAME_BYTES {
+        Some(PlanErrorKind::HeaderNameTooLong)
+    } else {
+        None
+    }
+}
+
 /// Checks one header. `at` is the header's own place, `...headers.<name>`:
 /// a bad name is reported there and so is a bad literal value. A name is
 /// checked for its bytes, then its length, then whether the client sets it,
@@ -301,10 +314,8 @@ fn is_token_byte(byte: u8) -> bool {
 /// checked when the request is sent. Only the first problem of a value is
 /// reported.
 pub(super) fn header(name: &str, value: &Template, at: &At<'_>, errors: &mut Vec<PlanError>) {
-    if name.is_empty() || !name.bytes().all(is_token_byte) {
-        push(errors, at, PlanErrorKind::InvalidHeaderName);
-    } else if name.len() > MAX_HEADER_NAME_BYTES {
-        push(errors, at, PlanErrorKind::HeaderNameTooLong);
+    if let Some(kind) = header_name_problem(name) {
+        push(errors, at, kind);
     } else if FORBIDDEN_HEADERS
         .iter()
         .any(|forbidden| name.eq_ignore_ascii_case(forbidden))
