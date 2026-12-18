@@ -2,10 +2,12 @@
 //! process.
 
 use std::num::{NonZeroU32, NonZeroU64};
+use std::path::Path;
 use std::pin::pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use rustls::RootCertStore;
 use vush_core::plan::{
     Body, ClosedStop, ClosedVusLoad, Expect, ExtractSource, Extraction, HttpSettings, HttpVersion,
     JsonTemplate, LoadModel, PlanDraft, RepeatStep, RequestStep, RequestTarget, ResourceLimits,
@@ -19,8 +21,8 @@ use vush_core::runner::{
 };
 
 use crate::common::{
-    BULK, Frozen, RealClock, executor, expire, limited, method, reply, spawn_auto, spawn_h1,
-    spawn_silent_after_head, until,
+    BULK, Frozen, MIB, NO_DIR, RealClock, executor, expire, limited, method, reply, settings,
+    spawn_auto, spawn_h1, spawn_silent_after_head, until,
 };
 
 /// A required `GET` of `url`, with a timeout far past any test's clock.
@@ -585,4 +587,93 @@ async fn extraction_reads_the_response_after_a_redirect() {
     assert_eq!(failures(&reports), [None, Some(StepFailure::Extract)]);
     assert!(user.variables.get("last").is_some());
     assert!(user.variables.get("first").is_none());
+}
+
+/// Codex's case. The URL parser reads `\` as `/` in an `http` URL, so a
+/// value after one is in the path and is percent-encoded: the server sees
+/// one segment, not two and a query.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_value_after_a_backslash_is_encoded_on_the_wire() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let log = seen.clone();
+    let addr = spawn_h1(move |request| {
+        log.lock().unwrap().push(request.uri().to_string());
+        async { reply(200, &[], "x") }
+    })
+    .await;
+    let step = request("GET", format!(r"http://{addr}\items\${{env.ID}}"));
+    let runner = runner(vec![Step::Request(Box::new(step))]);
+    let executor = executor(HttpVersion::Http1);
+    let mut user = UserState::new(executor.new_session());
+    let mut reports = Vec::new();
+    let env = env_of(&[("ID", "a/b?c")]);
+    let end = run_as(&runner, &executor, &mut user, 1, 0, &env, &mut reports).await;
+    assert_eq!(end, IterationEnd::Completed);
+    assert_eq!(*seen.lock().unwrap(), ["/items/a%2Fb%3Fc"]);
+}
+
+/// Codex's case. A `206` is never decoded, so its body is still in `gzip`
+/// even though its bytes are valid JSON. The login's JSON extraction fails
+/// as `extract`, so no token is set, and the next step, which sends it,
+/// fails as `unset_variable` and sends nothing: the server never sees
+/// `Bearer abc`.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_encoded_body_gives_no_token_on_the_wire() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let log = seen.clone();
+    let addr = spawn_h1(move |request| {
+        let path = request.uri().path().to_owned();
+        let answer = if path == "/login" {
+            reply(206, &[("content-encoding", "gzip")], r#"{"token":"abc"}"#)
+        } else {
+            reply(200, &[], "ok")
+        };
+        log.lock()
+            .unwrap()
+            .push((path, header_of(&request, "authorization")));
+        async move { answer }
+    })
+    .await;
+    let mut login = request("POST", format!("http://{addr}/login"));
+    login.required = false;
+    login.extract = vec![extract_json("token", "$.token")];
+    let runner = runner(vec![Step::Request(Box::new(login)), me_step(addr)]);
+    let settings = HttpSettings {
+        decompress: true,
+        ..settings(HttpVersion::Http1, MIB)
+    };
+    let executor = vush_http::Executor::with_roots(
+        &settings,
+        &ResourceLimits::default(),
+        Path::new(NO_DIR),
+        RootCertStore::empty(),
+    )
+    .unwrap();
+    let mut user = UserState::new(executor.new_session());
+    let mut reports = Vec::new();
+    let end = run_as(
+        &runner,
+        &executor,
+        &mut user,
+        1,
+        0,
+        &Variables::new(),
+        &mut reports,
+    )
+    .await;
+
+    assert_eq!(
+        *seen.lock().unwrap(),
+        [("/login".to_owned(), String::new())]
+    );
+    assert_eq!(
+        failures(&reports),
+        [Some(StepFailure::Extract), Some(StepFailure::UnsetVariable)]
+    );
+    let IterationEnd::Failed { step, failure } = end else {
+        panic!("expected Failed, got {end:?}");
+    };
+    assert_eq!(step, reports[1].step);
+    assert_eq!(failure, StepFailure::UnsetVariable);
+    assert!(user.variables.get("token").is_none());
 }
