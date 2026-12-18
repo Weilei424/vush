@@ -179,7 +179,7 @@ With `decompress: true`, Vush asks for compressed bodies and decodes them.
 
 With `decompress: false`, nothing is asked for and nothing is decoded. A request's own `Accept-Encoding` is still sent, and its body comes back as received.
 
-A body Vush doesn't decode, for any of these reasons, is still in the coding its `Content-Encoding` names. When that names a coding other than `identity`, a JSON [`extract`](#extract) from the body fails as `extract`.
+A body Vush doesn't decode, for any of these reasons, is still in the coding its `Content-Encoding` names. When that names a coding other than `identity`, a JSON [`extract`](#extract) from the body fails as `extract`, or as `truncated` if the body was also cut at `max_response_size`.
 
 ## `limits`
 
