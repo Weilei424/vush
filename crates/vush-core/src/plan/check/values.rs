@@ -358,10 +358,11 @@ fn is_scheme(text: &str) -> bool {
 /// Only the literal text before the first `${` is read, and the whole value
 /// when it has no reference. An empty value has no parts and is literal too,
 /// so it fails the scheme check. The authority, where a user name or
-/// password would be, ends at the first `/`, `\`, `?` or `#` after the
-/// `://`. A `\` counts because the URL parser reads it as `/` in `http` and
-/// `https` URLs, so an `@` after one is in the path. `at` is the URL's own
-/// place.
+/// password would be, is read as the URL parser reads it in `http` and
+/// `https` URLs: every `/` and `\` right after the `://` is skipped, and it
+/// ends at the next `/`, `\`, `?` or `#`. So an `@` after a `\` that follows
+/// a host is in the path, and one in `http:///u@h` is a user name. `at` is
+/// the URL's own place.
 pub(super) fn url(template: &Template, is_base: bool, at: &At<'_>, errors: &mut Vec<PlanError>) {
     let prefix = literal_prefix(template);
     let whole_literal = matches!(template.parts(), [] | [TemplatePart::Text(_)]);
@@ -375,6 +376,7 @@ pub(super) fn url(template: &Template, is_base: bool, at: &At<'_>, errors: &mut 
         push(errors, at, PlanErrorKind::UnsupportedScheme);
     }
     if let Some((_, rest)) = prefix.split_once("://") {
+        let rest = rest.trim_start_matches(['/', '\\']);
         let authority = rest.split(['/', '\\', '?', '#']).next().unwrap_or(rest);
         if authority.contains('@') {
             push(errors, at, PlanErrorKind::CredentialsInUrl);
