@@ -253,6 +253,7 @@ fn answered(status: u16, total_secs: u64) -> HttpHop {
             headers: Vec::new(),
             body: Vec::new(),
             truncated: false,
+            encoded: false,
         }),
     }
 }
