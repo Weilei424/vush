@@ -14,7 +14,9 @@ use vush_core::plan::{
     Scenario, StatePolicy, Step, Template, WorkloadPlan,
 };
 use vush_core::protocol::http::HttpExecutor;
-use vush_core::protocol::{ConnectionId, FailureKind, FailureStage, JsonValue, Outcome};
+use vush_core::protocol::{
+    ConnectionId, FailureKind, FailureStage, JsonValue, MAX_JSON_DEPTH, Outcome,
+};
 use vush_core::runner::{
     Iteration, IterationEnd, ScenarioRunner, Scopes, StepFailure, StepReport, UserState, Variables,
     Vu,
@@ -676,4 +678,93 @@ async fn an_encoded_body_gives_no_token_on_the_wire() {
     assert_eq!(step, reports[1].step);
     assert_eq!(failure, StepFailure::UnsetVariable);
     assert!(user.variables.get("token").is_none());
+}
+
+// ---- Values too deep where they are placed ----
+
+/// The nesting `WorkloadPlan::new` documents as tested on a 2 MiB stack.
+const TESTED_NESTING: usize = 1_000;
+
+/// A whole `"${x}"` inside `levels` one-item lists, built with a loop.
+fn reference_in(levels: usize) -> JsonTemplate {
+    let mut body = JsonTemplate::String(template("${x}"));
+    for _ in 0..levels {
+        body = JsonTemplate::Array(vec![body]);
+    }
+    body
+}
+
+/// `"x"` inside `levels` lists, built with a loop.
+fn deep(levels: usize) -> JsonValue {
+    let mut value = JsonValue::String("x".to_owned());
+    for _ in 0..levels {
+        value = JsonValue::Array(vec![value]);
+    }
+    value
+}
+
+/// Codex's second review. A `json` body whose whole `"${x}"` sat 1,000
+/// lists deep, the nesting `WorkloadPlan::new` is tested to, with the
+/// user's `x` nested 128 levels, aborted the process on a 2 MiB stack. 122
+/// lists, which a file can reach, around the same `x` made a body the
+/// executor refused as `invalid_request`. Both fail as `unset_variable`
+/// now, and the server sees no request. The test runs on a 2 MiB thread,
+/// with a one-thread runtime of its own.
+#[test]
+fn a_value_too_deep_where_it_is_placed_sends_nothing() {
+    std::thread::Builder::new()
+        .stack_size(2 * 1024 * 1024)
+        .spawn(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(deep_values_send_nothing());
+        })
+        .expect("the thread starts")
+        .join()
+        .expect("the checks on the thread pass");
+}
+
+async fn deep_values_send_nothing() {
+    let hits = Arc::new(Mutex::new(0usize));
+    let count = hits.clone();
+    let addr = spawn_h1(move |_| {
+        *count.lock().unwrap() += 1;
+        async { reply(200, &[], "x") }
+    })
+    .await;
+    let executor = executor(HttpVersion::Http1);
+    for levels in [TESTED_NESTING, 122] {
+        let mut step = request("POST", format!("http://{addr}/"));
+        step.body = Some(Body::Json(reference_in(levels)));
+        // The step extracts `x` as well, as a token refresh does, so the
+        // plan finds `x` set. The user's `x` is set by hand.
+        step.extract = vec![extract_header("x", "x-next")];
+        let runner = runner(vec![Step::Request(Box::new(step))]);
+        let mut user = UserState::new(executor.new_session());
+        user.variables.set("x", deep(MAX_JSON_DEPTH));
+        let mut reports = Vec::new();
+        let env = Variables::new();
+        let end = tokio::time::timeout(
+            BULK,
+            run_as(&runner, &executor, &mut user, 1, 0, &env, &mut reports),
+        )
+        .await
+        .expect("the iteration didn't end");
+
+        let IterationEnd::Failed { step, failure } = end else {
+            panic!("{levels} levels: expected Failed, got {end:?}");
+        };
+        assert_eq!(step, reports[0].step, "{levels} levels");
+        assert_eq!(failure, StepFailure::UnsetVariable, "{levels} levels");
+        assert_eq!(
+            failures(&reports),
+            [Some(StepFailure::UnsetVariable)],
+            "{levels} levels"
+        );
+        assert!(reports[0].record.is_none(), "{levels} levels");
+        assert!(user.variables.get("x").is_none(), "{levels} levels");
+    }
+    assert_eq!(*hits.lock().unwrap(), 0);
 }
