@@ -344,6 +344,50 @@ async fn without_decompress_nothing_changes() {
     assert_eq!(got.body, stream);
 }
 
+/// A body is marked `encoded` when it wasn't decoded and a
+/// `Content-Encoding` names a coding other than `identity`: `decompress` is
+/// off, the status is `206`, or the coding isn't one Vush decodes. A
+/// decoded body, and one in no coding, isn't.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_body_left_in_a_coding_is_marked_encoded() {
+    let gz = gzip(HELLO);
+    let zs = vec![0x28, 0xb5, 0x2f, 0xfd, 0x00, 0x01, 0xff, 0x7f];
+    let hi = HELLO.to_vec();
+    // The case, the status, the `Content-Encoding`, `decompress`, the body
+    // sent, the body kept, and `encoded`.
+    let rows = [
+        ("gzip, decoded", 200, Some("gzip"), true, &gz, &hi, false),
+        ("gzip, off", 200, Some("gzip"), false, &gz, &gz, true),
+        ("gzip, 206", 206, Some("gzip"), true, &gz, &gz, true),
+        ("zstd", 200, Some("zstd"), true, &zs, &zs, true),
+        ("identity", 200, Some("identity"), true, &hi, &hi, false),
+        ("Identity", 200, Some("Identity"), true, &hi, &hi, false),
+        ("no header", 200, None, true, &hi, &hi, false),
+        ("gzip, br", 200, Some("gzip, br"), true, &gz, &gz, true),
+    ];
+    for (case, status, encoding, decompress, sent, kept, encoded) in rows {
+        let sent = sent.clone();
+        let addr = spawn_auto(move |_: Request<Incoming>| {
+            let headers: Vec<_> = encoding
+                .map(|value| ("content-encoding", value))
+                .into_iter()
+                .collect();
+            ready(reply(status, &headers, sent.clone()))
+        })
+        .await;
+        let hop = send(
+            &decoding(HttpVersion::Http1, decompress, RootCertStore::empty()),
+            &get(format!("http://{addr}/")),
+        )
+        .await;
+        let got = response(&hop);
+        assert_eq!(got.status, status, "{case}");
+        assert_eq!(got.body, *kept, "{case}");
+        assert!(!got.truncated, "{case}");
+        assert_eq!(got.encoded, encoded, "{case}");
+    }
+}
+
 /// Reads until the end of a request head. It gives `false` if the stream
 /// ends first.
 async fn read_head(stream: &TcpStream) -> bool {
