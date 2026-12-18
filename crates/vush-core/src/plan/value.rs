@@ -243,7 +243,8 @@ pub enum JsonNumber {
 }
 
 impl JsonNumber {
-    /// `None` when `text` isn't in JSON's number grammar.
+    /// `None` when `text` isn't a JSON number. `Err` when it is one, but
+    /// can't be held exactly: see [`NumberProblem`].
     pub fn parse(text: &str) -> Option<Result<JsonNumber, NumberProblem>> {
         let (length, is_float) = Self::scan(text.as_bytes())?;
         if length != text.len() {
@@ -309,11 +310,16 @@ fn digits(bytes: &[u8]) -> usize {
 /// Why a well-formed number can't be kept exactly.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum NumberProblem {
+    /// An integer outside what `i64` and `u64` hold.
     OutOfRange,
+    /// A number too large for a finite `f64`.
     TooLarge,
 }
 
 impl NumberProblem {
+    /// Plain text for a number that [`JsonNumber::parse`] gave `Err` for,
+    /// which is a JSON number that can't be held exactly. Text that isn't a
+    /// JSON number gives `None` there, and has no problem to describe.
     pub fn message(self) -> &'static str {
         match self {
             NumberProblem::OutOfRange => "integer outside the supported range",
