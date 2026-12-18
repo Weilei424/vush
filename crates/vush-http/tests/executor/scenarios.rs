@@ -19,7 +19,7 @@ use vush_core::runner::{
 };
 
 use crate::common::{
-    Frozen, RealClock, executor, expire, limited, method, reply, spawn_auto, spawn_h1,
+    BULK, Frozen, RealClock, executor, expire, limited, method, reply, spawn_auto, spawn_h1,
     spawn_silent_after_head, until,
 };
 
@@ -293,12 +293,14 @@ fn env_of(pairs: &[(&str, &str)]) -> Variables {
     env
 }
 
-/// One iteration of `runner` for user `id`, whose state is `user`.
+/// The iteration numbered `iteration` of `runner` for user `id`, whose state
+/// is `user`.
 async fn run_as(
     runner: &ScenarioRunner,
     executor: &vush_http::Executor,
     user: &mut UserState<<vush_http::Executor as HttpExecutor>::Session>,
     id: u32,
+    iteration: u64,
     env: &Variables,
     reports: &mut Vec<StepReport>,
 ) -> IterationEnd {
@@ -306,7 +308,7 @@ async fn run_as(
     let iteration = Iteration {
         vu: Vu {
             id: NonZeroU32::new(id).unwrap(),
-            iteration: 0,
+            iteration,
         },
         user,
         scopes: Scopes {
@@ -340,7 +342,8 @@ fn header_of(request: &http::Request<hyper::body::Incoming>, name: &str) -> Stri
 }
 
 /// The login's answer: the token of whichever user the body names, or `401`
-/// when the password is wrong.
+/// when the password is wrong. It matches the compact body text the JSON
+/// writer produces, with no spaces after `:` or `,`.
 async fn login_reply(request: http::Request<hyper::body::Incoming>) -> crate::common::Reply {
     use http_body_util::BodyExt;
     let body = request.into_body().collect().await.unwrap().to_bytes();
@@ -386,7 +389,7 @@ async fn a_login_token_is_sent_on_later_requests() {
     let env = env_of(&[("PASSWORD", "pw")]);
     let mut user = UserState::new(executor.new_session());
     let mut first = Vec::new();
-    let end = run_as(&runner, &executor, &mut user, 1, &env, &mut first).await;
+    let end = run_as(&runner, &executor, &mut user, 1, 0, &env, &mut first).await;
     assert_eq!(end, IterationEnd::Completed);
     assert_eq!(
         failures(&first),
@@ -394,7 +397,7 @@ async fn a_login_token_is_sent_on_later_requests() {
     );
     assert!(first[0].record.is_none());
     let mut second = Vec::new();
-    let end = run_as(&runner, &executor, &mut user, 1, &env, &mut second).await;
+    let end = run_as(&runner, &executor, &mut user, 1, 1, &env, &mut second).await;
     assert_eq!(end, IterationEnd::Completed);
     assert_eq!(failures(&second), [None, None, None]);
 
@@ -427,17 +430,12 @@ async fn two_users_on_one_connection_keep_their_own_tokens() {
         }
     })
     .await;
-    let mut me = request("GET", format!("http://{addr}/me"));
-    me.headers = vec![
-        ("Authorization".to_owned(), template("Bearer ${token}")),
-        ("X-User".to_owned(), template("user-${vu.id}")),
-    ];
     let runner = runner(vec![
         login_step(addr),
         Step::Repeat(RepeatStep {
             count: NonZeroU32::new(20).unwrap(),
             deadline: Duration::from_secs(60),
-            steps: vec![Step::Request(Box::new(me))],
+            steps: vec![me_step(addr)],
         }),
     ]);
     let executor = executor(HttpVersion::Http2);
@@ -445,10 +443,16 @@ async fn two_users_on_one_connection_keep_their_own_tokens() {
     let mut one = UserState::new(executor.new_session());
     let mut two = UserState::new(executor.new_session());
     let (mut reports_one, mut reports_two) = (Vec::new(), Vec::new());
-    let (end_one, end_two) = tokio::join!(
-        run_as(&runner, &executor, &mut one, 1, &env, &mut reports_one),
-        run_as(&runner, &executor, &mut two, 2, &env, &mut reports_two),
-    );
+    // The server holds each login until both have arrived, so a login that
+    // fails would leave the other waiting there for good.
+    let both = tokio::time::timeout(BULK, async {
+        tokio::join!(
+            run_as(&runner, &executor, &mut one, 1, 0, &env, &mut reports_one),
+            run_as(&runner, &executor, &mut two, 2, 0, &env, &mut reports_two),
+        )
+    })
+    .await;
+    let (end_one, end_two) = both.expect("the two users didn't finish");
     assert_eq!(end_one, IterationEnd::Completed);
     assert_eq!(end_two, IterationEnd::Completed);
 
@@ -497,6 +501,7 @@ async fn a_cut_body_fails_json_extraction_on_the_wire() {
         &executor,
         &mut user,
         1,
+        0,
         &Variables::new(),
         &mut reports,
     )
@@ -524,7 +529,7 @@ async fn a_value_that_breaks_a_header_sends_nothing() {
     let mut user = UserState::new(executor.new_session());
     let mut reports = Vec::new();
     let env = env_of(&[("X", "a\nb")]);
-    let end = run_as(&runner, &executor, &mut user, 1, &env, &mut reports).await;
+    let end = run_as(&runner, &executor, &mut user, 1, 0, &env, &mut reports).await;
 
     let IterationEnd::Failed { failure, .. } = end else {
         panic!("expected Failed, got {end:?}");
@@ -571,6 +576,7 @@ async fn extraction_reads_the_response_after_a_redirect() {
         &executor,
         &mut user,
         1,
+        0,
         &Variables::new(),
         &mut reports,
     )
