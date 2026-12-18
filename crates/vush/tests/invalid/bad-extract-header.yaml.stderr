@@ -1,0 +1,5 @@
+error: a header name can only use letters, digits and !#$%&'*+-.^_`|~
+  --> bad-extract-header.yaml:13:15
+   = at scenarios[0].steps[0].request.extract.token.header
+
+bad-extract-header.yaml: not valid, 1 problem
