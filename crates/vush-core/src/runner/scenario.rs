@@ -86,12 +86,18 @@ impl ScenarioRunner {
     ///   `iteration.vu`. The whole request and that text are filled in
     ///   before the first attempt, so a check reads the variables as they
     ///   were before the step, and every retry sends that same request. A
-    ///   step that reads a name with no value, or a `null` as text, fails as
-    ///   `unset_variable`: nothing is sent, and its report has no record. The
-    ///   plan's `base_url` is read only for a request that uses `path`.
+    ///   step with a reference that can't be filled fails as
+    ///   `unset_variable`: nothing is sent, and its report has no record. A
+    ///   reference can't be filled when its name has no value, when text is
+    ///   wanted and its value has none (a `null`, or a value that can't be
+    ///   written as JSON), when it would nest a `json` body past 128 levels,
+    ///   or when it is a whole `"${x}"` in `equals` or `not_equals` whose
+    ///   value nests past 128 levels or holds a number that isn't finite.
+    ///   The plan's `base_url` is read only for a request that uses `path`.
     /// - **Checks.** A step's final response is judged by its status, then
-    ///   its `body_contains`, and the first that fails gives the step's
-    ///   category.
+    ///   its `body_contains`, then each of its `expect.json` checks in
+    ///   order, and the first that fails gives the step's category. Its
+    ///   `extract` comes after them.
     /// - **Variables.** A step's `extract` takes its values from the step's
     ///   final response, once its checks passed. A step that passes writes
     ///   all of them to `iteration.user.variables`, and one that fails, for
