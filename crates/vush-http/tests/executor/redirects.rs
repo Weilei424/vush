@@ -1,15 +1,15 @@
 //! Redirects followed by core's `run_attempt` through the real executor.
 
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use http_body_util::BodyExt;
 use hyper::body::Frame;
-use hyper::header::{CONTENT_LENGTH, HeaderValue};
+use hyper::header::{CONTENT_LENGTH, HOST, HeaderValue};
 
 use vush_core::plan::HttpVersion;
 use vush_core::protocol::http::{HttpExecutor, HttpRequest};
@@ -342,6 +342,40 @@ async fn a_location_too_long_to_send_ends_on_the_first_hop() {
     );
     assert!(result.response.is_none());
     assert_eq!(received.load(Ordering::SeqCst), 1);
+}
+
+/// Codex's fourth review of P3.2. The URL parser skips the empty authority
+/// in `http:///127.0.0.1:<port>/next` and reads the next segment as the
+/// host, so the redirect went back to the server. It now fails as
+/// `invalid_redirect` on the first hop, and the server never sees `/next`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_location_with_an_empty_authority_ends_on_the_first_hop() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let log = seen.clone();
+    let addr = spawn_h1(move |request| {
+        let path = request.uri().path().to_owned();
+        log.lock().unwrap().push(path.clone());
+        let host = request.headers()[HOST].to_str().unwrap().to_owned();
+        async move {
+            match path.as_str() {
+                "/a" => reply(302, &[("location", &format!("http:///{host}/next"))], ""),
+                _ => reply(200, &[], ""),
+            }
+        }
+    })
+    .await;
+    let executor = executor(HttpVersion::Auto);
+    let result = attempt(&executor, get(format!("http://{addr}/a")), 5).await;
+    assert_eq!(result.record.hops().len(), 1);
+    assert_eq!(
+        result.record.outcome(),
+        Outcome::Failed {
+            kind: FailureKind::InvalidRedirect,
+            stage: FailureStage::Prepare
+        }
+    );
+    assert!(result.response.is_none());
+    assert_eq!(*seen.lock().unwrap(), ["/a"]);
 }
 
 #[tokio::test(flavor = "multi_thread")]
