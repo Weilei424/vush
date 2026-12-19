@@ -244,17 +244,16 @@ pub enum JsonNumber {
 
 impl JsonNumber {
     /// `None` when `text` isn't a JSON number. `Err` when it is one, but
-    /// can't be held exactly: see [`NumberProblem`].
+    /// can't be held exactly: see [`NumberProblem`]. A number with a
+    /// fraction or an exponent is read as the nearest `f64`, however many
+    /// digits it has.
     pub fn parse(text: &str) -> Option<Result<JsonNumber, NumberProblem>> {
         let (length, is_float) = Self::scan(text.as_bytes())?;
         if length != text.len() {
             return None;
         }
         if is_float {
-            return Some(match text.parse::<f64>() {
-                Ok(value) if value.is_finite() => Ok(JsonNumber::Float(value)),
-                _ => Err(NumberProblem::TooLarge),
-            });
+            return Some(float(text));
         }
         if let Ok(value) = text.parse::<i64>() {
             return Some(Ok(JsonNumber::Int(value)));
@@ -305,6 +304,78 @@ impl JsonNumber {
 /// Length of the run of ASCII digits at the start of `bytes`.
 fn digits(bytes: &[u8]) -> usize {
     bytes.iter().take_while(|b| b.is_ascii_digit()).count()
+}
+
+/// The JSON number `text`, which has a fraction or an exponent, as the
+/// nearest `f64`, or `TooLarge` when that isn't finite.
+///
+/// Rust's parser reads such text exactly when its exponent, without leading
+/// zeros, is below 100,000, so that text goes to it as it is. It stops
+/// reading a larger exponent at about 655,360, but the digits before it can
+/// make up for more: `0.`, 699,999 zeros and `1e700000` is exactly 1. So
+/// for those, the value is first written as `0.d…d` times 10 to the power
+/// `scale`, with a first digit that isn't 0. At a `scale` of 310 or more it
+/// is at least 10^309, too large; at -324 or less it is below 10^-324,
+/// which rounds to zero. Between, that form, with its small exponent, goes
+/// to Rust's parser.
+fn float(text: &str) -> Result<JsonNumber, NumberProblem> {
+    let (significand, exponent) = text.split_once(['e', 'E']).unwrap_or((text, ""));
+    let (minus, exponent) = match exponent.strip_prefix('-') {
+        Some(exponent) => (true, exponent),
+        None => (false, exponent.strip_prefix('+').unwrap_or(exponent)),
+    };
+    let exponent = exponent.trim_start_matches('0');
+    if exponent.len() < 6 {
+        return nearest(text);
+    }
+    // Saturating at `i64::MAX`, which is far past both limits, whatever a
+    // text's length adds to it below.
+    let magnitude = exponent.bytes().fold(0_i64, |sum, digit| {
+        sum.saturating_mul(10)
+            .saturating_add(i64::from(digit - b'0'))
+    });
+    let exponent = if minus { -magnitude } else { magnitude };
+    let (negative, significand) = match significand.strip_prefix('-') {
+        Some(significand) => (true, significand),
+        None => (false, significand),
+    };
+    let zero = Ok(JsonNumber::Float(if negative { -0.0 } else { 0.0 }));
+    let (whole, fraction) = significand.split_once('.').unwrap_or((significand, ""));
+    let digits = whole.bytes().chain(fraction.bytes());
+    let Some(first) = digits.clone().position(|digit| digit != b'0') else {
+        return zero;
+    };
+    // Where the point goes, counted from just before the first digit that
+    // isn't 0. A text's length fits `i64`.
+    let point = whole.len() as i64 - first as i64;
+    let scale = exponent.saturating_add(point);
+    if scale >= 310 {
+        return Err(NumberProblem::TooLarge);
+    }
+    if scale <= -324 {
+        return zero;
+    }
+    let mut normal = String::with_capacity(text.len() + 24);
+    if negative {
+        normal.push('-');
+    }
+    normal.push_str("0.");
+    normal.extend(digits.skip(first).map(char::from));
+    // Trailing zeros change nothing, and the first digit, which isn't 0,
+    // stops the trim.
+    normal.truncate(normal.trim_end_matches('0').len());
+    normal.push('e');
+    normal.push_str(&scale.to_string());
+    nearest(&normal)
+}
+
+/// `text`, which Rust's parser reads exactly, as the nearest `f64`, or
+/// `TooLarge` when that isn't finite.
+fn nearest(text: &str) -> Result<JsonNumber, NumberProblem> {
+    match text.parse::<f64>() {
+        Ok(value) if value.is_finite() => Ok(JsonNumber::Float(value)),
+        _ => Err(NumberProblem::TooLarge),
+    }
 }
 
 /// Why a well-formed number can't be kept exactly.
@@ -584,6 +655,54 @@ mod tests {
                 .contains("outside the supported range")
         );
         assert!(NumberProblem::TooLarge.message().contains("too large"));
+    }
+
+    /// Codex's first review of P3.3. Rust's parser stops reading an
+    /// exponent at about 655,360, so a long number whose digits make up for
+    /// a larger exponent read wrongly: `0.`, 699,999 zeros and `1e700000`,
+    /// which is exactly 1, read as 0. A float now reads as its nearest
+    /// `f64`, however many digits it has.
+    #[test]
+    fn a_long_number_reads_as_its_nearest_f64() {
+        let zeros = "0".repeat(699_999);
+        let some = "0".repeat(100_000);
+        let too_large = Err(NumberProblem::TooLarge);
+        let rows = [
+            (format!("0.{zeros}1e700000"), Ok(Float(1.0))),
+            (format!("-0.{zeros}1e700000"), Ok(Float(-1.0))),
+            (format!("1{zeros}e-699999"), Ok(Float(1.0))),
+            (format!("0.{zeros}1e699999"), Ok(Float(0.1))),
+            (format!("1e0{zeros}1"), Ok(Float(10.0))),
+            ("1e700000".to_owned(), too_large),
+            ("1e-700000".to_owned(), Ok(Float(0.0))),
+            ("1e99999999999999999999999".to_owned(), too_large),
+            ("1e-99999999999999999999999".to_owned(), Ok(Float(0.0))),
+            ("0e99999999999999999999999".to_owned(), Ok(Float(0.0))),
+            // The edges of a finite `f64`, reached through a long exponent.
+            (
+                format!("0.{some}17976931348623157e100309"),
+                Ok(Float(f64::MAX)),
+            ),
+            (format!("0.{some}18e100309"), too_large),
+            (format!("0.{some}1e100310"), too_large),
+            (format!("5{some}e-100324"), Ok(Float(f64::from_bits(1)))),
+            (format!("1{some}e-100325"), Ok(Float(0.0))),
+            // Ordinary numbers read as they did.
+            ("0.1".to_owned(), Ok(Float(0.1))),
+            ("1e-400".to_owned(), Ok(Float(0.0))),
+            ("1.7976931348623157e308".to_owned(), Ok(Float(f64::MAX))),
+            ("1.8e308".to_owned(), too_large),
+        ];
+        for (row, (text, want)) in rows.into_iter().enumerate() {
+            assert_eq!(JsonNumber::parse(&text), Some(want), "row {row}");
+        }
+        // A zero keeps its sign.
+        for text in ["-0e99999999999999999999999", "-1e-700000"] {
+            let Some(Ok(Float(value))) = JsonNumber::parse(text) else {
+                panic!("{text} is a float");
+            };
+            assert!(value == 0.0 && value.is_sign_negative(), "{text}");
+        }
     }
 
     #[test]
