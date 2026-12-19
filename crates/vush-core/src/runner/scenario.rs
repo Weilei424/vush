@@ -81,15 +81,19 @@ impl ScenarioRunner {
     ///   deadline the runner gives `send` is an instant on `timer`'s clock.
     ///   The runner can't check any of these: a session from another
     ///   executor fails `send` as `invalid_request`.
-    /// - **References.** A request's `${...}` references read the user's
-    ///   variables, `iteration.scopes` and `iteration.vu`. The whole request
-    ///   is built before its first attempt, and every retry sends that same
-    ///   request. A step that reads a name with no value, or a `null` as
-    ///   text, fails as `unset_variable`: nothing is sent, and its report has
-    ///   no record. The plan's `base_url` is read only for a request that
-    ///   uses `path`.
+    /// - **References.** A request's `${...}` references, and those of its
+    ///   `expect` text, read the user's variables, `iteration.scopes` and
+    ///   `iteration.vu`. The whole request and that text are filled in
+    ///   before the first attempt, so a check reads the variables as they
+    ///   were before the step, and every retry sends that same request. A
+    ///   step that reads a name with no value, or a `null` as text, fails as
+    ///   `unset_variable`: nothing is sent, and its report has no record. The
+    ///   plan's `base_url` is read only for a request that uses `path`.
+    /// - **Checks.** A step's final response is judged by its status, then
+    ///   its `body_contains`, and the first that fails gives the step's
+    ///   category.
     /// - **Variables.** A step's `extract` takes its values from the step's
-    ///   final response, once its status passed. A step that passes writes
+    ///   final response, once its checks passed. A step that passes writes
     ///   all of them to `iteration.user.variables`, and one that fails, for
     ///   any reason, required or not, clears every variable it extracts. Both
     ///   happen before the step is reported. A step that never started
