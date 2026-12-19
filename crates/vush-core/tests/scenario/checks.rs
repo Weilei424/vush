@@ -419,6 +419,23 @@ fn fractions_are_read_as_the_nearest_f64() {
     }
 }
 
+/// Codex's first review of P3.3. Rust's parser misreads an exponent past
+/// about 655,360, so `0.`, 699,999 zeros and `1e700000`, which is exactly
+/// 1, read as 0: `equals: 1` failed and `equals: 0` passed. It is read as
+/// the nearest `f64` now, however many digits it has.
+#[test]
+fn a_long_number_is_read_as_its_nearest_f64() {
+    let text = format!(r#"{{"n":0.{}1e700000}}"#, "0".repeat(699_999));
+    let rows = [
+        (JsonNumber::Int(1), None),
+        (JsonNumber::Int(0), Some(StepFailure::Json)),
+    ];
+    for (number, failure) in rows {
+        let step = json_check("$.n", equals_number(number));
+        assert_eq!(judged(step, body(&text)), failure, "{number:?}");
+    }
+}
+
 #[test]
 fn a_string_is_compared_after_its_escapes_are_read() {
     let reply = || body(r#"{"e":"\u0041\/"}"#);
@@ -579,6 +596,28 @@ fn a_list_or_object_variable_compares_in_full() {
             failure,
             "row {row}"
         );
+    }
+}
+
+/// Codex's first review of P3.3. Each `equals: "${l}"` copied `l` before
+/// the request was sent, and every copy lived through it, even when the
+/// status then failed. Each now holds the stored list itself. 64 checks of
+/// one list of 4,096 numbers pass on a body with that list, and a `500`
+/// fails at its status.
+#[test]
+fn many_checks_can_name_one_large_variable() {
+    let numbers: Vec<String> = (0..4_096).map(|n| n.to_string()).collect();
+    let text = format!(r#"{{"l":[{}]}}"#, numbers.join(","));
+    let mut step = get("/a");
+    for _ in 0..64 {
+        step = checking(step, "$.l", equals("${l}"));
+    }
+    let runner = reading(&["l"], vec![step]);
+    let l = JsonValue::Array((0..4_096).map(int).collect());
+    for (status, failure) in [(200, None), (500, Some(StepFailure::Status))] {
+        let mut user = user(&[("l", l.clone())]);
+        let reply = answer(status, &[], &text);
+        assert_eq!(judged_as(&runner, reply, &mut user), failure, "{status}");
     }
 }
 
