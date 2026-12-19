@@ -607,7 +607,7 @@
   - [x] Typed comparisons and `expect.json` (plan Task 2).
   - [x] One read for checks and extractions, with no copy (plan Task 3).
   - [x] Checks over the real executor (plan Task 4).
-  - [ ] Documents (plan Task 5).
+  - [x] Documents (plan Task 5).
   - [ ] CI green on all four runners after the user pushes (plan Task 6).
 - [ ] P3.4 Add structured `if/else` and conditions. Think time (`wait`) and bounded loops (`repeat`) moved to P3.1 on 2026-12-12.
   - From P3.1: an `if` whose `when` reads a name with no value ends the iteration with `unset_variable`. Lift the runner's `If` refusal, and with it `Unsupported`.
@@ -620,6 +620,7 @@
     - Decide whether a hook run returns `IterationEnd` or a type of the same shape, and which step a run names when `hook_timeout` and a `repeat` inside it both ran out.
 - [ ] P3.6 Enforce body, variable, loop and hook bounds; test auth-flow and failing-flow cases. Enforcing `max_variable_size` moved to P3.2 on 2026-12-16.
   - Decide how `max_variables` relates to the names a scenario extracts. P1.3 doesn't compare them.
+  - From P3.3: a step's JSON checks and extractions are built from one read and held together, so several checks on the same large string each hold a copy until the step is judged (each bounded by `max_response_size`), and extraction values are built before the checks are judged. Decide whether that needs a bound of its own or lazy building.
   - From P3.2:
     - A scenario's `extract` keys already fix how many names a user can hold. Decide whether a built request needs a size limit, since one template can use a large value many times.
     - `vush validate` passes a literal `url` or `base_url` whose authority is empty, such as `http:///x`. The adapter refuses it when sending, as `invalid_request`, and nothing goes out. Decide whether the plan check should refuse it first.
