@@ -3,13 +3,11 @@
 
 use std::fmt;
 
-use crate::plan::{PathSegment, PlanPath, RequestStep, Scenario, Step};
+use crate::plan::{PathSegment, PlanPath, Scenario, Step};
 
 /// What a runner can't run yet. Each later item of Phase 3 lifts one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Unsupported {
-    /// `expect.json`.
-    JsonChecks,
     /// An `if` step.
     If,
 }
@@ -37,7 +35,6 @@ impl fmt::Display for RunnerError {
             Self::NoScenario => f.write_str("the plan has no scenario at that index"),
             Self::Unsupported { feature, path } => {
                 let what = match feature {
-                    Unsupported::JsonChecks => "`expect.json`",
                     Unsupported::If => "an `if` step",
                 };
                 write!(f, "{path}: {what} can't run yet")
@@ -156,8 +153,7 @@ fn number(
         let own = table.sizes.len();
         table.sizes.push(0);
         match step {
-            Step::Request(request) => check_request(request, path)?,
-            Step::Wait(_) => {}
+            Step::Request(_) | Step::Wait(_) => {}
             Step::If(_) => return Err(refuse(Unsupported::If, path, &["if"])),
             Step::Repeat(block) => {
                 path.push(PathSegment::Key("repeat".to_owned()));
@@ -169,18 +165,6 @@ fn number(
         }
         table.sizes[own] = table.sizes.len() - own - 1;
         path.pop();
-    }
-    Ok(())
-}
-
-/// Checks a request step whose own place is `path`.
-fn check_request(request: &RequestStep, path: &[PathSegment]) -> Result<(), RunnerError> {
-    if !request.expect.json.is_empty() {
-        return Err(refuse(
-            Unsupported::JsonChecks,
-            path,
-            &["request", "expect", "json"],
-        ));
     }
     Ok(())
 }
