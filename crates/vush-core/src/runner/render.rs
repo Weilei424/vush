@@ -1,4 +1,5 @@
-//! Filling a request's templates in from an iteration's values.
+//! Filling a request's templates, and its checks', in from an iteration's
+//! values.
 //!
 //! A string's text is the string itself, and any other value's is compact
 //! JSON, except `null`, which has none. A value is data, so nothing in it is
@@ -128,6 +129,39 @@ fn json_within(
             JsonValue::Object(out)
         }
     })
+}
+
+/// A value a check compares with, in `equals` and `not_equals`. A template
+/// that is exactly one reference gives the value itself, with its type,
+/// `null` included. Any other template gives its text as a string, by
+/// [`text`]'s rules.
+///
+/// A whole reference to a value nested past [`MAX_JSON_DEPTH`] levels, or
+/// holding a number that isn't finite, is `Unset`, so comparing it can't
+/// overflow the stack or meet a NaN. It is refused before it is copied, and
+/// the check of its numbers walks no deeper than that limit.
+pub(super) fn typed(template: &Template, values: &Values<'_>) -> Result<JsonValue, Unset> {
+    match template.parts() {
+        [TemplatePart::Var(var)] => {
+            let value = values.get(var)?;
+            if !value.nests_within(MAX_JSON_DEPTH) || !finite(&value) {
+                return Err(Unset);
+            }
+            Ok(value.into_owned())
+        }
+        _ => text(template, values).map(JsonValue::String),
+    }
+}
+
+/// Whether every number in `value` is finite. It recurses once for each
+/// list or object it enters, so `value`'s nesting must be bounded first.
+fn finite(value: &JsonValue) -> bool {
+    match value {
+        JsonValue::Number(JsonNumber::Float(number)) => number.is_finite(),
+        JsonValue::Array(items) => items.iter().all(finite),
+        JsonValue::Object(members) => members.iter().all(|(_, item)| finite(item)),
+        _ => true,
+    }
 }
 
 /// Joins the template's literal text and its values' text. `as_written`
@@ -545,6 +579,37 @@ mod tests {
             .expect("the thread starts")
             .join()
             .expect("the checks on the thread pass");
+    }
+
+    #[test]
+    fn a_comparison_value_keeps_its_type_within_bounds() {
+        let rows = [
+            (
+                "${x}",
+                JsonValue::Number(Int(5)),
+                Ok(JsonValue::Number(Int(5))),
+            ),
+            ("${x}", JsonValue::Null, Ok(JsonValue::Null)),
+            ("${x}", s("5"), Ok(s("5"))),
+            ("x${x}", JsonValue::Number(Int(5)), Ok(s("x5"))),
+            ("x${x}", JsonValue::Null, Err(Unset)),
+            ("${x}", deep(MAX_JSON_DEPTH), Ok(deep(MAX_JSON_DEPTH))),
+            ("${x}", deep(MAX_JSON_DEPTH + 1), Err(Unset)),
+            ("${x}", JsonValue::Number(Float(f64::NAN)), Err(Unset)),
+            (
+                "${x}",
+                object(vec![(
+                    "a",
+                    list(vec![JsonValue::Number(Float(f64::INFINITY))]),
+                )]),
+                Err(Unset),
+            ),
+        ];
+        for (row, (template, value, want)) in rows.into_iter().enumerate() {
+            with_values(&[("x", value)], |values| {
+                assert_eq!(typed(&tpl(template), values), want, "row {row}");
+            });
+        }
     }
 
     /// `vu.iteration` is `Int` while it fits, as a file's numbers are, and
