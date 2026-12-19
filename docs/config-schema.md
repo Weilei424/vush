@@ -179,7 +179,7 @@ With `decompress: true`, Vush asks for compressed bodies and decodes them.
 
 With `decompress: false`, nothing is asked for and nothing is decoded. A request's own `Accept-Encoding` is still sent, and its body comes back as received.
 
-A body Vush doesn't decode, for any of these reasons, is still in the coding its `Content-Encoding` names. When that names a coding other than `identity`, a JSON [`extract`](#extract) from the body fails as `extract`, or as `truncated` if the body was also cut at `max_response_size`.
+A body Vush doesn't decode, for any of these reasons, is still in the coding its `Content-Encoding` names. When that names a coding other than `identity`, a JSON [`extract`](#extract) from the body fails as `extract`, `body_contains` fails as `body_contains`, and a `json` check fails as `json`, or each fails as `truncated` if the body was also cut at `max_response_size` (see [`expect`](#expect)).
 
 ## `limits`
 
@@ -189,7 +189,7 @@ A body Vush doesn't decode, for any of these reasons, is still in the coding its
 |---|---|---|---|---|
 | `max_request_rate` | rate | none | At file level, a budget across all scenarios. On a scenario, that scenario's own budget. Both can apply at once. A scenario does not inherit the file-level value as its own. Above zero | 5 |
 | `max_variables` | integer | `256` | Per user. A scenario's value overrides the file's | 3 |
-| `max_variable_size` | size | `64KiB` | Per variable value, counted as its bytes in the response, without a string's quotes. A larger value fails the step. A scenario's value overrides the file's | 3 |
+| `max_variable_size` | size | `64KiB` | Per variable value, counted as its bytes in the response, without a string's quotes. A larger value fails the step. It also bounds the copy of a list or object compared in full with a variable in `equals` or `not_equals` (see [Comparisons](#comparisons)). A scenario's value overrides the file's | 3 |
 | `max_cookies` | integer, 0 to 3000 | `64` | Per user and per hook run. A scenario's value overrides the file's. `0` keeps none. A full jar drops expired cookies first, then the one least recently sent or set | 2 |
 | `hook_timeout` | duration | `60s` | For one whole hook run. A hard limit, as a `repeat`'s `deadline` is on a loop. Longer than zero. A scenario's value overrides the file's | 3 |
 
@@ -383,8 +383,8 @@ How the body's state decides each check:
 
 **`json`:**
 
-- When a step has a JSON check, the body is read once, with the paths of every JSON check and JSON extraction of the step. The extractions take their values from that read, with the rules under [`extract`](#extract) unchanged. A step with JSON extractions and no JSON check reads as before.
-- A check stores nothing, so `max_variable_size` doesn't apply to it, except to the one copy of a list or object compared in full with a variable (see [Comparisons](#comparisons)). A check on a list or object, such as `exists: true`, never copies it.
+- When a step has a JSON check, the body is read once, with the paths of every JSON check and JSON extraction of the step. The extractions take their values from that read, with the rules under [`extract`](#extract) unchanged. With no JSON check, the body is read once, when the first JSON extraction's turn comes (see [`extract`](#extract)).
+- A check stores nothing, so `max_variable_size` doesn't apply to it, except to the one copy of a list or object compared in full with a variable (see [Comparisons](#comparisons)). A string or number a check reads is copied whatever its size, bounded only by `max_response_size`. A check on a list or object, such as `exists: true`, never copies it.
 - A cut body fails every JSON check as `truncated`, even when the value came before the cut. A compressed or non-JSON body fails as `json`, even for `exists: false`.
 
 A step a `repeat`'s deadline cut short that would fail fails as `deadline`, and a step that passed stays passed.
@@ -445,7 +445,7 @@ Comparisons are typed, and nothing is converted. In `expect.json`, a failed comp
 - **`contains`** passes when the string holds the text. An empty text passes for any string, and the table decides every other value. It never looks inside a list for an item.
 - **What can't be held** is an integer outside 64 bits, a number too large for a finite `f64`, and a string with half of a surrogate pair.
 
-**Values from variables.** A whole `"${x}"` in `equals` or `not_equals` keeps the variable's type: a number compares as a number, a boolean as a boolean, and `null` as `null`. Everything else is text: a template with any other text, such as `"Bearer ${t}"`, and every `contains` and `body_contains`. Values become text as described under [Variables](#variables), and a `null` there fails the step as `unset_variable`.
+**Variables in comparisons.** A whole `"${x}"` in `equals` or `not_equals` keeps the variable's type: a number compares as a number, a boolean as a boolean, and `null` as `null`. Everything else is text: a template with any other text, such as `"Bearer ${t}"`, and every `contains` and `body_contains`. Values become text as described under [Values from variables](#values-from-variables), and a `null` there fails the step as `unset_variable`.
 
 A whole `"${x}"` holding a list or object compares in full: a list's items equal in order, and an object's keys the same with equal values in any order. A repeated key in the response counts once, the last one. A list or object that can't be kept, because a number, string or key in it can't be held (even one under a key that repeats later, as in `{"a":1e999,"a":1}`), fails `equals` and `not_equals` alike as `json`. The response's value is copied for this only when its text, as the response sent it, fits `max_variable_size`. A larger one fails the check as `json`. Against a response scalar, a list or object is simply not equal, and a response list or object against a scalar is not equal and is never read in full.
 
