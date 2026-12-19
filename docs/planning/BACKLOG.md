@@ -605,7 +605,7 @@
     - **Dropping unread bodies**, like k6's `discardResponseBodies`, moves to Phase 7, to be measured first.
   - [x] `body_contains`, filled before sending (plan Task 1).
   - [x] Typed comparisons and `expect.json` (plan Task 2).
-  - [ ] One read for checks and extractions, with no copy (plan Task 3).
+  - [x] One read for checks and extractions, with no copy (plan Task 3).
   - [ ] Checks over the real executor (plan Task 4).
   - [ ] Documents (plan Task 5).
   - [ ] CI green on all four runners after the user pushes (plan Task 6).
