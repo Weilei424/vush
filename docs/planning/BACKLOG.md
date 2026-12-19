@@ -615,7 +615,11 @@
     - Decide whether a hook run returns `IterationEnd` or a type of the same shape, and which step a run names when `hook_timeout` and a `repeat` inside it both ran out.
 - [ ] P3.6 Enforce body, variable, loop and hook bounds; test auth-flow and failing-flow cases. Enforcing `max_variable_size` moved to P3.2 on 2026-12-16.
   - Decide how `max_variables` relates to the names a scenario extracts. P1.3 doesn't compare them.
-  - From P3.2: a scenario's `extract` keys already fix how many names a user can hold. Decide whether a built request needs a size limit, since one template can use a large value many times.
+  - From P3.2:
+    - A scenario's `extract` keys already fix how many names a user can hold. Decide whether a built request needs a size limit, since one template can use a large value many times.
+    - `vush validate` passes a literal `url` or `base_url` whose authority is empty, such as `http:///x`. The adapter refuses it when sending, as `invalid_request`, and nothing goes out. Decide whether the plan check should refuse it first.
+    - The same goes for an empty authority written before a reference, such as `http://\${env.H}` or `http:///${env.H}`. It fails safe: the adapter refuses it as `invalid_request` before parsing, so the value never becomes the host. Decide whether the plan check should refuse it too.
+    - A joined `path` that starts with `\`, such as `\health` on `http://api.test`, sends `//health`: the join removes only a leading `/`, and the URL parser reads `\` as `/`. The host can't change, and this predates P3.2. Decide whether the join should remove a leading `\` too, or refuse it.
 
 ## Phase 4 Execution Checklist — Stateful VUs and closed scheduling
 
