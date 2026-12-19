@@ -2368,9 +2368,22 @@ mod tests {
         );
     }
 
+    /// A template's literal start must still be able to become `http://` or
+    /// `https://`, as the URL sent must. So a broken `://` before a
+    /// reference is refused, even one the parser would read as `http://`
+    /// with a user name and password in it.
     #[test]
     fn urls_must_be_http_or_https() {
-        for bad in ["ftp://h/x", "localhost:8080/x", "example.com/x"] {
+        for bad in [
+            "ftp://h/x",
+            "localhost:8080/x",
+            "example.com/x",
+            "example.com/${env.X}",
+            " http://${env.H}",
+            "http:/\t/u:p@h/${env.X}",
+            "http:\t//u:p@h/${env.X}",
+            r"http:\\u:p@h/${env.X}",
+        ] {
             assert_eq!(
                 errors(&with_url(bad)),
                 [at(&format!("{REQ}.url"), PlanErrorKind::UnsupportedScheme)],
@@ -2387,6 +2400,10 @@ mod tests {
             "http://h",
             "${env.BASE}/x",
             "http${env.S}://h",
+            "htt${env.S}",
+            "http:${env.S}",
+            "HTTPS:/${env.S}",
+            "HTTP://${env.H}/x",
         ] {
             assert!(errors(&with_url(ok)).is_empty(), "{ok}");
             assert!(errors(&with_base_url(ok)).is_empty(), "{ok}");
