@@ -603,7 +603,7 @@
     - **Values in checks** are filled before the request is sent, so a missing name sends nothing and fails as `unset_variable`.
     - **One read.** P3.2's reader serves a step's JSON checks and extractions in one pass, and gives a check only the kind of a list or object, never a copy. A list or object compared in full with a variable is copied only within `max_variable_size`.
     - **Dropping unread bodies**, like k6's `discardResponseBodies`, moves to Phase 7, to be measured first.
-  - [ ] `body_contains`, filled before sending (plan Task 1).
+  - [x] `body_contains`, filled before sending (plan Task 1).
   - [ ] Typed comparisons and `expect.json` (plan Task 2).
   - [ ] One read for checks and extractions, with no copy (plan Task 3).
   - [ ] Checks over the real executor (plan Task 4).
