@@ -6,9 +6,9 @@ use crate::protocol::JsonValue;
 use crate::protocol::http::HttpResponse;
 
 use super::compare::{Expected, Seen, holds};
-use super::extract::extract;
+use super::extract::{extract, json_paths};
 use super::failure::StepFailure;
-use super::read::{Found, NotJson, read};
+use super::read::{Found, NotJson, Want, read};
 
 /// A step's `expect` past its status, with its references filled in before
 /// the request is sent. It holds values from variables, so it has no
@@ -33,6 +33,10 @@ impl Checks<'_> {
 /// `extractions` from it. It gives those values, in order, or the first
 /// failure: nothing after a failed check runs. `limit` is the scenario's
 /// `max_variable_size`.
+///
+/// A step with a JSON check reads its body once, when the first JSON
+/// check's turn comes, for its checks and its extractions together. One
+/// with none leaves the reading to [`extract`].
 pub(super) fn judge(
     response: &HttpResponse,
     checks: &Checks<'_>,
@@ -42,10 +46,12 @@ pub(super) fn judge(
     if let Some(text) = &checks.body_contains {
         body_contains(response, text.as_bytes())?;
     }
-    if !checks.json.is_empty() {
-        json(response, &checks.json)?;
-    }
-    extract(extractions, response, limit)
+    let read = if checks.json.is_empty() {
+        None
+    } else {
+        Some(json(response, &checks.json, extractions, limit)?)
+    };
+    extract(extractions, response, limit, read)
 }
 
 /// Passes when `response`'s body holds the bytes `text`, and fails as
@@ -69,38 +75,58 @@ fn body_contains(response: &HttpResponse, text: &[u8]) -> Result<(), StepFailure
 /// cut off could change the answer. A body still compressed isn't JSON,
 /// even when its bytes would parse as JSON, so it fails as `json`, and so
 /// does any other body that isn't JSON, even for `exists: false`.
-fn json(response: &HttpResponse, checks: &[(&JsonPath, Expected)]) -> Result<(), StepFailure> {
+///
+/// It reads the body once, for `checks` and for each `json_path` of
+/// `extractions`, and gives what those paths found, in their order, for
+/// [`extract`]. A check keeps nothing past this call, so it copies a null,
+/// boolean, number or string whatever its size, but of a list or object
+/// only the kind. Only a check that compares a list or object in full gets
+/// a copy, when its text fits `limit`, and fails as `json` otherwise.
+fn json(
+    response: &HttpResponse,
+    checks: &[(&JsonPath, Expected)],
+    extractions: &[Extraction],
+    limit: u64,
+) -> Result<Vec<Found>, StepFailure> {
     if response.truncated {
         return Err(StepFailure::Truncated);
     }
     if response.encoded {
         return Err(StepFailure::Json);
     }
-    let paths: Vec<&JsonPath> = checks.iter().map(|(path, _)| *path).collect();
-    // A check keeps nothing past this call, so it has no size limit of its
-    // own. What the reader copies, the body's size bounds.
-    let found = read(&response.body, &paths, u64::MAX).map_err(|NotJson| StepFailure::Json)?;
+    let wants: Vec<(&JsonPath, Want)> = checks
+        .iter()
+        .map(|(path, expected)| {
+            let want = if expected.wants_whole() {
+                Want::Whole(limit)
+            } else {
+                Want::Look
+            };
+            (*path, want)
+        })
+        .chain(json_paths(extractions).map(|path| (path, Want::Keep(limit))))
+        .collect();
+    let mut found = read(&response.body, &wants).map_err(|NotJson| StepFailure::Json)?;
+    let taken = found.split_off(checks.len());
     let all = checks
         .iter()
         .zip(&found)
-        .all(|((_, expected), found)| holds(seen(found, expected), expected));
-    if all { Ok(()) } else { Err(StepFailure::Json) }
+        .all(|((_, expected), found)| holds(seen(found), expected));
+    if all {
+        Ok(taken)
+    } else {
+        Err(StepFailure::Json)
+    }
 }
 
-/// What a check that expects `expected` sees in `found`. A list or object
-/// is given in full only to a check that compares one in full.
-fn seen<'v>(found: &'v Found, expected: &Expected) -> Seen<'v> {
+/// What a check sees in `found`.
+fn seen(found: &Found) -> Seen<'_> {
     match found {
         Found::Missing => Seen::Missing,
+        Found::Value(value) => Seen::Value(value),
+        Found::List => Seen::List,
+        Found::Object => Seen::Object,
         Found::TooLarge | Found::Unkeepable => Seen::Unheld,
-        Found::Value(value) => match value {
-            JsonValue::Array(_) | JsonValue::Object(_) if expected.wants_whole() => {
-                Seen::Value(value)
-            }
-            JsonValue::Array(_) => Seen::List,
-            JsonValue::Object(_) => Seen::Object,
-            _ => Seen::Value(value),
-        },
     }
 }
 
@@ -145,7 +171,77 @@ fn contains(body: &[u8], text: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use super::super::read::reads;
     use super::*;
+    use crate::plan::{ExtractSource, JsonNumber};
+    use crate::protocol::http::WireVersion;
+
+    /// A whole `200` whose body is `body`, with no header.
+    fn response(body: &str) -> HttpResponse {
+        HttpResponse {
+            status: 200,
+            version: WireVersion::Http11,
+            headers: vec![],
+            body: body.as_bytes().to_vec(),
+            truncated: false,
+            encoded: false,
+        }
+    }
+
+    fn extraction(var: &str, source: ExtractSource) -> Extraction {
+        Extraction {
+            var: var.to_owned(),
+            source,
+        }
+    }
+
+    #[test]
+    fn checks_and_extractions_share_one_read() {
+        let a: JsonPath = "$.a".parse().unwrap();
+        let seven = JsonValue::Number(JsonNumber::Int(7));
+        let response = response(r#"{"a":7}"#);
+        // What `judge` gives, and how many times it read the body.
+        let counted = |checks: &Checks<'_>, extractions: &[Extraction]| {
+            let before = reads();
+            let judged = judge(&response, checks, extractions, 64);
+            (judged, reads() - before)
+        };
+        let checking = |expected| Checks {
+            body_contains: None,
+            json: vec![(&a, expected)],
+        };
+        let from_a = extraction("v", ExtractSource::JsonPath(a.clone()));
+        let header = extraction("h", ExtractSource::Header("x".to_owned()));
+
+        // A JSON check and a JSON extraction on one path.
+        let passes = checking(Expected::Equals(seven.clone()));
+        let extractions = [from_a.clone()];
+        let judged = counted(&passes, &extractions);
+        assert_eq!(judged, (Ok(vec![seven.clone()]), 1));
+        let fails = checking(Expected::Equals(JsonValue::Null));
+        let judged = counted(&fails, &extractions);
+        assert_eq!(judged, (Err(StepFailure::Json), 1));
+        // The check reads for the extraction after a header that fails.
+        let extractions = [header.clone(), from_a.clone()];
+        let judged = counted(&passes, &extractions);
+        assert_eq!(judged, (Err(StepFailure::Extract), 1));
+
+        // Only JSON extractions.
+        let none = Checks {
+            body_contains: None,
+            json: vec![],
+        };
+        let whole = extraction("w", ExtractSource::JsonPath("$".parse().unwrap()));
+        let extractions = [from_a.clone(), whole];
+        let object = JsonValue::Object(vec![("a".to_owned(), seven.clone())]);
+        let judged = counted(&none, &extractions);
+        assert_eq!(judged, (Ok(vec![seven, object]), 1));
+
+        // A header extraction that fails before any JSON path, with no JSON
+        // check, spares the read.
+        let extractions = [header, from_a];
+        assert_eq!(counted(&none, &extractions), (Err(StepFailure::Extract), 0));
+    }
 
     #[test]
     fn contains_is_linear() {
