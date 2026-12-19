@@ -355,15 +355,22 @@ fn float(text: &str) -> Result<JsonNumber, NumberProblem> {
     if scale <= -324 {
         return zero;
     }
-    let mut normal = String::with_capacity(text.len() + 24);
+    // The digits from the first that isn't 0 to the last that isn't 0:
+    // zeros past the last change nothing, so they are neither copied nor
+    // counted in the space the copy takes.
+    let significant = digits
+        .clone()
+        .skip(first)
+        .enumerate()
+        .filter(|&(_, digit)| digit != b'0')
+        .last()
+        .map_or(0, |(at, _)| at + 1);
+    let mut normal = String::with_capacity(significant + 24);
     if negative {
         normal.push('-');
     }
     normal.push_str("0.");
-    normal.extend(digits.skip(first).map(char::from));
-    // Trailing zeros change nothing, and the first digit, which isn't 0,
-    // stops the trim.
-    normal.truncate(normal.trim_end_matches('0').len());
+    normal.extend(digits.skip(first).take(significant).map(char::from));
     normal.push('e');
     normal.push_str(&scale.to_string());
     nearest(&normal)
