@@ -7,21 +7,24 @@ use crate::protocol::JsonValue;
 use crate::protocol::http::HttpResponse;
 
 use super::failure::StepFailure;
-use super::read::{Found, NotJson, read};
+use super::read::{Found, NotJson, Want, read};
 
 /// The value each of `extractions` takes from `response`, in their order, or
 /// why the first one that failed did. `limit` is the scenario's
 /// `max_variable_size`: the most bytes a value may have, as the response
 /// sent it.
 ///
-/// The body is read once for every `json_path`, when the first one's turn
-/// comes, so a header that fails before it spares the read.
+/// `read` holds what each `json_path` found, in their order, when the step's
+/// checks already read the body for them with [`Want::Keep`] of `limit`.
+/// With `None`, the body is read once for every `json_path`, when the first
+/// one's turn comes, so a header that fails before it spares the read.
 pub(super) fn extract(
     extractions: &[Extraction],
     response: &HttpResponse,
     limit: u64,
+    read: Option<Vec<Found>>,
 ) -> Result<Vec<JsonValue>, StepFailure> {
-    let mut from_json: Option<IntoIter<Found>> = None;
+    let mut from_json: Option<IntoIter<Found>> = read.map(Vec::into_iter);
     extractions
         .iter()
         .map(|extraction| match &extraction.source {
@@ -38,6 +41,9 @@ pub(super) fn extract(
                     Found::Value(value) => Ok(value),
                     Found::Missing | Found::TooLarge | Found::Unkeepable => {
                         Err(StepFailure::Extract)
+                    }
+                    Found::List | Found::Object => {
+                        unreachable!("an extraction's path is read with `Want::Keep`")
                     }
                 }
             }
@@ -61,14 +67,20 @@ fn json(
     if response.encoded {
         return Err(StepFailure::Extract);
     }
-    let paths: Vec<&JsonPath> = extractions
+    let wants: Vec<(&JsonPath, Want)> = json_paths(extractions)
+        .map(|path| (path, Want::Keep(limit)))
+        .collect();
+    read(&response.body, &wants).map_err(|NotJson| StepFailure::Extract)
+}
+
+/// The path of each of `extractions` that reads the body, in their order.
+pub(super) fn json_paths(extractions: &[Extraction]) -> impl Iterator<Item = &JsonPath> {
+    extractions
         .iter()
         .filter_map(|extraction| match &extraction.source {
             ExtractSource::JsonPath(path) => Some(path),
             ExtractSource::Header(_) => None,
         })
-        .collect();
-    read(&response.body, &paths, limit).map_err(|NotJson| StepFailure::Extract)
 }
 
 /// The value of the first header named `name`, in any ASCII letter case, as
