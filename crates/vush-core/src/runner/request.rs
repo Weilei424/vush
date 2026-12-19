@@ -21,10 +21,12 @@ use super::step::{StepPolicy, StepResult, Timer, run_step};
 /// record and why it failed, if it did. The response is dropped before it
 /// returns.
 ///
-/// The whole request, and the values its checks expect, are built before
-/// the first attempt, so a check reads the variables as they were before
-/// the step. Every retry sends that same request and is judged against
-/// those same values. When a reference in either can't be filled, the step
+/// The whole request, and the values its checks expect, are built once,
+/// before the first attempt, so a check reads the variables as they were
+/// before the step. Every retry sends that same request, and the step is
+/// judged once, on its last attempt's response. A whole `"${x}"` in
+/// `equals` or `not_equals` borrows the stored value until then, so it is
+/// never copied. When a reference in either can't be filled, the step
 /// fails as `unset_variable`: nothing is sent, and there is no record. A
 /// reference can't be filled when its name has no value, when text is
 /// wanted and its value has none (a `null`, or a value that can't be
@@ -121,15 +123,16 @@ fn write_or_clear(
 }
 
 /// The request `step` sends and the checks its response must pass, with
-/// every reference filled in from `values`. `base` is the plan's
+/// every reference filled in from `values`. The checks borrow `step`'s
+/// paths and the stored values they compare with. `base` is the plan's
 /// `base_url`, which only a `path` joins to, so a missing value in it fails
 /// no other step. A `path` always has a `base`: the plan requires a
 /// `base_url` for one.
-fn build<'s>(
-    step: &'s RequestStep,
+fn build<'a>(
+    step: &'a RequestStep,
     base: Option<&Template>,
-    values: &Values<'_>,
-) -> Result<(HttpRequest, Checks<'s>), Unset> {
+    values: &Values<'a>,
+) -> Result<(HttpRequest, Checks<'a>), Unset> {
     let url = match &step.target {
         RequestTarget::Url(url) => RequestUrl::Absolute(render::url(url, values)?),
         RequestTarget::Path(path) => RequestUrl::Joined {
