@@ -606,7 +606,7 @@
   - [x] `body_contains`, filled before sending (plan Task 1).
   - [x] Typed comparisons and `expect.json` (plan Task 2).
   - [x] One read for checks and extractions, with no copy (plan Task 3).
-  - [ ] Checks over the real executor (plan Task 4).
+  - [x] Checks over the real executor (plan Task 4).
   - [ ] Documents (plan Task 5).
   - [ ] CI green on all four runners after the user pushes (plan Task 6).
 - [ ] P3.4 Add structured `if/else` and conditions. Think time (`wait`) and bounded loops (`repeat`) moved to P3.1 on 2026-12-12.
