@@ -121,14 +121,15 @@ pub(super) fn holds(seen: Seen<'_>, expected: &Expected) -> bool {
 
 /// Whether `seen` equals `want`, or `None` when that can't be judged, so
 /// `equals` and `not_equals` both fail: nothing there, a value that can't be
-/// held, or a list or object not given in full against a list or object.
+/// held, a list or object not given in full against a list or object, or a
+/// NaN that [`equal`] meets.
 fn equal_to(seen: Seen<'_>, want: &JsonValue) -> Option<bool> {
     let whole = matches!(want, JsonValue::Array(_) | JsonValue::Object(_));
     match seen {
         Seen::Missing | Seen::Unheld => None,
         Seen::List | Seen::Object if whole => None,
         Seen::List | Seen::Object => Some(false),
-        Seen::Value(value) => Some(equal(value, want)),
+        Seen::Value(value) => equal(value, want),
     }
 }
 
@@ -144,51 +145,65 @@ fn order_to(seen: Seen<'_>, bound: JsonNumber) -> Option<Ordering> {
 /// are equal in order, and an object's keys are the same, with equal values,
 /// in any order. It recurses once for each level the two share, so no
 /// deeper than the shallower of them.
-fn equal(a: &JsonValue, b: &JsonValue) -> bool {
+///
+/// `None` when a pair of numbers it meets, at any depth, can't be ordered,
+/// because one is NaN. The pairs are the items at the same place in two
+/// lists and the values of the same key in two objects, whether or not
+/// the lengths or the keys match, and a pair that differs doesn't stop the
+/// search, so where a NaN sits doesn't change the answer.
+fn equal(a: &JsonValue, b: &JsonValue) -> Option<bool> {
     match (a, b) {
-        (JsonValue::Null, JsonValue::Null) => true,
-        (JsonValue::Bool(a), JsonValue::Bool(b)) => a == b,
-        (JsonValue::Number(a), JsonValue::Number(b)) => order(*a, *b) == Some(Ordering::Equal),
-        (JsonValue::String(a), JsonValue::String(b)) => a == b,
+        (JsonValue::Null, JsonValue::Null) => Some(true),
+        (JsonValue::Bool(a), JsonValue::Bool(b)) => Some(a == b),
+        (JsonValue::Number(a), JsonValue::Number(b)) => order(*a, *b).map(Ordering::is_eq),
+        (JsonValue::String(a), JsonValue::String(b)) => Some(a == b),
         (JsonValue::Array(a), JsonValue::Array(b)) => {
-            a.len() == b.len() && a.iter().zip(b).all(|(a, b)| equal(a, b))
+            let same = a
+                .iter()
+                .zip(b)
+                .try_fold(true, |same, (a, b)| Some(equal(a, b)? && same))?;
+            Some(same && a.len() == b.len())
         }
         (JsonValue::Object(a), JsonValue::Object(b)) => same_members(a, b),
-        _ => false,
+        _ => Some(false),
     }
 }
 
 /// Whether two objects have the same keys with equal values, where a
-/// repeated key counts once, the last one, on each side. The map of `b`'s
-/// keys makes this linear in the members, and its hash is randomly keyed,
-/// so a server can't pick keys that make it slow.
-fn same_members(a: &[(String, JsonValue)], b: &[(String, JsonValue)]) -> bool {
+/// repeated key counts once, the last one, on each side, or `None` as for
+/// [`equal`]. The map of `b`'s keys makes this linear in the members, and
+/// its hash is randomly keyed, so a server can't pick keys that make it
+/// slow.
+fn same_members(a: &[(String, JsonValue)], b: &[(String, JsonValue)]) -> Option<bool> {
     // The last value of each of `b`'s keys, and whether `a` has met it yet.
     let mut wanted: HashMap<&str, (&JsonValue, bool)> = HashMap::with_capacity(b.len());
     for (key, value) in b {
         wanted.insert(key, (value, false));
     }
+    let mut same = true;
     let mut met = 0;
     // From the end, so the first of a key met is its last.
     for (key, value) in a.iter().rev() {
         let Some((other, done)) = wanted.get_mut(key.as_str()) else {
-            return false;
+            same = false;
+            continue;
         };
         if *done {
             continue;
         }
-        if !equal(value, other) {
-            return false;
-        }
+        same = equal(value, other)? && same;
         *done = true;
         met += 1;
     }
-    met == wanted.len()
+    Some(same && met == wanted.len())
 }
 
 /// The order of two numbers by value, exactly. Two integers compare as
 /// `i128`, which holds every `Int` and `UInt`, and two floats as `f64`.
-/// `None` when either is NaN, which no plan, body or filled value holds.
+/// `None` when either is NaN. No plan or body holds one, but a variable a
+/// library caller sets can, and a NaN is never judged: it has no order,
+/// and [`equal`] gives `None` for it, so `equals` and `not_equals` both
+/// fail.
 fn order(a: JsonNumber, b: JsonNumber) -> Option<Ordering> {
     match (Exact::from(a), Exact::from(b)) {
         (Exact::Integer(a), Exact::Integer(b)) => Some(a.cmp(&b)),
@@ -596,5 +611,53 @@ mod tests {
         assert_eq!(equality(Seen::Unheld, &items), (false, false));
         let members = object(vec![("a", int(1))]);
         assert_eq!(equality(Seen::Unheld, &members), (false, false));
+    }
+
+    /// Only a library caller can set a NaN, in a variable, but wherever one
+    /// meets a number it is never judged: `equals` and `not_equals` both
+    /// fail, at any depth and wherever it sits, and so does every order.
+    #[test]
+    fn a_nan_is_never_judged() {
+        let nan = float(f64::NAN);
+        let rows = [
+            (nan.clone(), int(5)),
+            (int(5), nan.clone()),
+            (nan.clone(), nan.clone()),
+            (list(vec![nan.clone()]), list(vec![int(5)])),
+            (list(vec![int(5)]), list(vec![nan.clone()])),
+            (
+                object(vec![("a", nan.clone())]),
+                object(vec![("a", int(5))]),
+            ),
+            (
+                object(vec![("a", int(5))]),
+                object(vec![("a", nan.clone())]),
+            ),
+            // Not even after a pair that differs, or when the lengths or
+            // the keys differ.
+            (list(vec![int(1), nan.clone()]), list(vec![int(2), int(5)])),
+            (list(vec![nan.clone()]), list(vec![int(5), int(6)])),
+            (
+                object(vec![("a", nan.clone()), ("b", int(1))]),
+                object(vec![("a", int(5)), ("c", int(1))]),
+            ),
+            (
+                list(vec![object(vec![("a", list(vec![nan.clone()]))])]),
+                list(vec![object(vec![("a", list(vec![int(5)]))])]),
+            ),
+        ];
+        for (row, (seen, want)) in rows.iter().enumerate() {
+            assert_eq!(
+                equality(Seen::Value(seen), want),
+                (false, false),
+                "row {row}"
+            );
+        }
+        for bound in [Int(5), UInt(5), Float(5.0), Float(f64::NAN)] {
+            assert_eq!(order_of(&nan, bound), [false; 4], "{bound:?}");
+        }
+        for seen in [int(5), JsonValue::Number(UInt(5)), float(5.0)] {
+            assert_eq!(order_of(&seen, Float(f64::NAN)), [false; 4], "{seen:?}");
+        }
     }
 }
