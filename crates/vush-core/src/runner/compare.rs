@@ -9,6 +9,7 @@
 //! The value compared can come from anywhere: a path in a body, or a
 //! variable.
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::HashMap;
 
@@ -18,14 +19,15 @@ use crate::protocol::JsonValue;
 use super::render::{self, Unset, Values};
 
 /// A comparison's expected side, with its references filled in. It can hold
-/// values from variables, so it has no `Debug`.
-pub(super) enum Expected {
+/// values from variables, so it has no `Debug`. A whole `"${x}"` in
+/// `equals` or `not_equals` borrows the stored value, for `'v`.
+pub(super) enum Expected<'v> {
     /// Whether there is a value at all. A `null` is one.
     Exists(bool),
     /// A value of the same type and the same value.
-    Equals(JsonValue),
+    Equals(Cow<'v, JsonValue>),
     /// The opposite of `Equals`, wherever `Equals` can be judged.
-    NotEquals(JsonValue),
+    NotEquals(Cow<'v, JsonValue>),
     /// A number greater than this one.
     Gt(JsonNumber),
     /// A number greater than or equal to this one.
@@ -38,13 +40,13 @@ pub(super) enum Expected {
     Contains(String),
 }
 
-impl Expected {
+impl<'v> Expected<'v> {
     /// `op` with its references filled from `values`. In `equals` and
     /// `not_equals`, a string that is exactly one reference gives the value
-    /// with its type, and any other string gives its text. `contains` is
-    /// always text. A reference with no value, or with none that can be used
-    /// there, is `Unset`.
-    pub(super) fn fill(op: &Comparison, values: &Values<'_>) -> Result<Self, Unset> {
+    /// with its type, borrowed where it is stored, and any other string
+    /// gives its text. `contains` is always text. A reference with no value,
+    /// or with none that can be used there, is `Unset`.
+    pub(super) fn fill(op: &Comparison, values: &Values<'v>) -> Result<Self, Unset> {
         Ok(match op {
             Comparison::Exists(exists) => Self::Exists(*exists),
             Comparison::Equals(scalar) => Self::Equals(filled(scalar, values)?),
@@ -62,7 +64,7 @@ impl Expected {
     pub(super) fn wants_whole(&self) -> bool {
         match self {
             Self::Equals(value) | Self::NotEquals(value) => {
-                matches!(value, JsonValue::Array(_) | JsonValue::Object(_))
+                matches!(**value, JsonValue::Array(_) | JsonValue::Object(_))
             }
             _ => false,
         }
@@ -71,11 +73,11 @@ impl Expected {
 
 /// The value `scalar` stands for: as written, or, for a string, filled in
 /// by [`render::typed`].
-fn filled(scalar: &Scalar, values: &Values<'_>) -> Result<JsonValue, Unset> {
+fn filled<'v>(scalar: &Scalar, values: &Values<'v>) -> Result<Cow<'v, JsonValue>, Unset> {
     match scalar {
-        Scalar::Null => Ok(JsonValue::Null),
-        Scalar::Bool(value) => Ok(JsonValue::Bool(*value)),
-        Scalar::Number(number) => Ok(JsonValue::Number(*number)),
+        Scalar::Null => Ok(Cow::Owned(JsonValue::Null)),
+        Scalar::Bool(value) => Ok(Cow::Owned(JsonValue::Bool(*value))),
+        Scalar::Number(number) => Ok(Cow::Owned(JsonValue::Number(*number))),
         Scalar::String(template) => render::typed(template, values),
     }
 }
@@ -104,7 +106,7 @@ pub(super) enum Seen<'v> {
 /// and `not_equals` compare a value of any type, `gt`, `gte`, `lt` and
 /// `lte` only a number, and `contains` only a string: any other value fails
 /// them. `contains` never looks inside a list for an item.
-pub(super) fn holds(seen: Seen<'_>, expected: &Expected) -> bool {
+pub(super) fn holds(seen: Seen<'_>, expected: &Expected<'_>) -> bool {
     match expected {
         Expected::Exists(exists) => *exists != matches!(seen, Seen::Missing),
         Expected::Equals(want) => equal_to(seen, want) == Some(true),
@@ -287,8 +289,8 @@ mod tests {
     /// `not_equals: want`.
     fn equality(seen: Seen<'_>, want: &JsonValue) -> (bool, bool) {
         (
-            holds(seen, &Expected::Equals(want.clone())),
-            holds(seen, &Expected::NotEquals(want.clone())),
+            holds(seen, &Expected::Equals(Cow::Borrowed(want))),
+            holds(seen, &Expected::NotEquals(Cow::Borrowed(want))),
         )
     }
 
@@ -296,14 +298,14 @@ mod tests {
     /// columns' order: `exists: true`, `exists: false`, `equals: same`,
     /// `equals: other`, `not_equals: same`, `not_equals: other`, `gt: 4` and
     /// `contains: "a"`.
-    fn columns(same: &JsonValue, other: &JsonValue) -> [Expected; 8] {
+    fn columns<'v>(same: &'v JsonValue, other: &'v JsonValue) -> [Expected<'v>; 8] {
         [
             Expected::Exists(true),
             Expected::Exists(false),
-            Expected::Equals(same.clone()),
-            Expected::Equals(other.clone()),
-            Expected::NotEquals(same.clone()),
-            Expected::NotEquals(other.clone()),
+            Expected::Equals(Cow::Borrowed(same)),
+            Expected::Equals(Cow::Borrowed(other)),
+            Expected::NotEquals(Cow::Borrowed(same)),
+            Expected::NotEquals(Cow::Borrowed(other)),
             Expected::Gt(Int(4)),
             Expected::Contains("a".to_owned()),
         ]
@@ -613,6 +615,46 @@ mod tests {
         assert_eq!(equality(Seen::Unheld, &items), (false, false));
         let members = object(vec![("a", int(1))]);
         assert_eq!(equality(Seen::Unheld, &members), (false, false));
+    }
+
+    /// Codex's first review of P3.3. `equals` and `not_equals` of a whole
+    /// `"${x}"` hold the stored value itself, not a copy, so a check that
+    /// names a large value many times holds it once.
+    #[test]
+    fn a_whole_reference_is_expected_where_it_is_stored() {
+        use std::num::NonZeroU32;
+
+        use super::super::inputs::{Scopes, Variables, Vu};
+
+        let mut user = Variables::new();
+        user.set("x", list(vec![int(1), string("a")]));
+        let stored = user.get("x").expect("`x` is set");
+        let empty = Variables::new();
+        let values = Values {
+            vu: Vu {
+                id: NonZeroU32::MIN,
+                iteration: 0,
+            },
+            user: &user,
+            scopes: Scopes {
+                env: &empty,
+                global: &empty,
+                scenario: &empty,
+            },
+        };
+        let whole = || Scalar::String("${x}".parse().expect("a template"));
+        let Ok(Expected::Equals(Cow::Borrowed(want))) =
+            Expected::fill(&Comparison::Equals(whole()), &values)
+        else {
+            panic!("`equals` borrows `x`");
+        };
+        assert!(std::ptr::eq(want, stored));
+        let Ok(Expected::NotEquals(Cow::Borrowed(want))) =
+            Expected::fill(&Comparison::NotEquals(whole()), &values)
+        else {
+            panic!("`not_equals` borrows `x`");
+        };
+        assert!(std::ptr::eq(want, stored));
     }
 
     /// Only a library caller can set a NaN, in a variable, but wherever one
