@@ -27,10 +27,10 @@ use super::step::{StepPolicy, StepResult, Timer, run_step};
 /// those same values. When a reference in either can't be filled, the step
 /// fails as `unset_variable`: nothing is sent, and there is no record. A
 /// reference can't be filled when its name has no value, when text is
-/// wanted and its value has none (a `null`), when it would nest a `json`
-/// body past 128 levels, or when it is a whole `"${x}"` in `equals` or
-/// `not_equals` whose value nests past 128 levels or holds a number that
-/// isn't finite.
+/// wanted and its value has none (a `null`, or a value that can't be
+/// written as JSON), when it would nest a `json` body past 128 levels, or
+/// when it is a whole `"${x}"` in `equals` or `not_equals` whose value nests
+/// past 128 levels or holds a number that isn't finite.
 ///
 /// A step whose status passed is then judged by its body checks, and takes
 /// its `extract` values from the last attempt's response once they pass.
