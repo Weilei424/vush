@@ -1,0 +1,596 @@
+//! Comparing a value with what a check expects.
+//!
+//! Types matter, and nothing is converted: a value equals only one of its
+//! own type, so `"5"` isn't `5`, `0` isn't `false` and `null` isn't `""`.
+//! Numbers compare by value, exactly, across integers and fractions, so `1`
+//! equals `1.0`, and no integer is rounded to a `f64` to compare. Strings
+//! compare as text, letter case included, with no Unicode normalization.
+//!
+//! The value compared can come from anywhere: a path in a body, or a
+//! variable.
+
+use std::cmp::Ordering;
+use std::collections::HashMap;
+
+use crate::plan::{Comparison, JsonNumber, Scalar};
+use crate::protocol::JsonValue;
+
+use super::render::{self, Unset, Values};
+
+/// A comparison's expected side, with its references filled in. It can hold
+/// values from variables, so it has no `Debug`.
+pub(super) enum Expected {
+    /// Whether there is a value at all. A `null` is one.
+    Exists(bool),
+    /// A value of the same type and the same value.
+    Equals(JsonValue),
+    /// The opposite of `Equals`, wherever `Equals` can be judged.
+    NotEquals(JsonValue),
+    /// A number greater than this one.
+    Gt(JsonNumber),
+    /// A number greater than or equal to this one.
+    Gte(JsonNumber),
+    /// A number less than this one.
+    Lt(JsonNumber),
+    /// A number less than or equal to this one.
+    Lte(JsonNumber),
+    /// A string that holds this text.
+    Contains(String),
+}
+
+impl Expected {
+    /// `op` with its references filled from `values`. In `equals` and
+    /// `not_equals`, a string that is exactly one reference gives the value
+    /// with its type, and any other string gives its text. `contains` is
+    /// always text. A reference with no value, or with none that can be used
+    /// there, is `Unset`.
+    pub(super) fn fill(op: &Comparison, values: &Values<'_>) -> Result<Self, Unset> {
+        Ok(match op {
+            Comparison::Exists(exists) => Self::Exists(*exists),
+            Comparison::Equals(scalar) => Self::Equals(filled(scalar, values)?),
+            Comparison::NotEquals(scalar) => Self::NotEquals(filled(scalar, values)?),
+            Comparison::Gt(bound) => Self::Gt(*bound),
+            Comparison::Gte(bound) => Self::Gte(*bound),
+            Comparison::Lt(bound) => Self::Lt(*bound),
+            Comparison::Lte(bound) => Self::Lte(*bound),
+            Comparison::Contains(text) => Self::Contains(render::text(text, values)?),
+        })
+    }
+
+    /// Whether this compares a whole list or object, so a list or object it
+    /// meets must be given in full, as [`Seen::Value`], to be judged.
+    pub(super) fn wants_whole(&self) -> bool {
+        match self {
+            Self::Equals(value) | Self::NotEquals(value) => {
+                matches!(value, JsonValue::Array(_) | JsonValue::Object(_))
+            }
+            _ => false,
+        }
+    }
+}
+
+/// The value `scalar` stands for: as written, or, for a string, filled in
+/// by [`render::typed`].
+fn filled(scalar: &Scalar, values: &Values<'_>) -> Result<JsonValue, Unset> {
+    match scalar {
+        Scalar::Null => Ok(JsonValue::Null),
+        Scalar::Bool(value) => Ok(JsonValue::Bool(*value)),
+        Scalar::Number(number) => Ok(JsonValue::Number(*number)),
+        Scalar::String(template) => render::typed(template, values),
+    }
+}
+
+/// What a comparison sees: at a path in a body, or, from P3.4, in a
+/// variable. It can hold a value from either, so it has no `Debug`.
+#[derive(Clone, Copy)]
+pub(super) enum Seen<'v> {
+    /// Nothing there.
+    Missing,
+    /// A value. A list or object given here is compared in full.
+    Value(&'v JsonValue),
+    /// A list, not copied. It never equals a scalar, and can't be compared
+    /// with a whole list or object, so `equals` and `not_equals` of one
+    /// both fail.
+    List,
+    /// An object, not copied, which compares as `List` does.
+    Object,
+    /// A number or string that can't be held, or a list or object that can't
+    /// be kept for a full comparison.
+    Unheld,
+}
+
+/// Whether `seen` passes `expected`. Only `exists: false` passes on nothing
+/// there, and only `exists: true` on a value that can't be held. `equals`
+/// and `not_equals` compare a value of any type, `gt`, `gte`, `lt` and
+/// `lte` only a number, and `contains` only a string: any other value fails
+/// them. `contains` never looks inside a list for an item.
+pub(super) fn holds(seen: Seen<'_>, expected: &Expected) -> bool {
+    match expected {
+        Expected::Exists(exists) => *exists != matches!(seen, Seen::Missing),
+        Expected::Equals(want) => equal_to(seen, want) == Some(true),
+        Expected::NotEquals(want) => equal_to(seen, want) == Some(false),
+        Expected::Gt(bound) => order_to(seen, *bound).is_some_and(Ordering::is_gt),
+        Expected::Gte(bound) => order_to(seen, *bound).is_some_and(Ordering::is_ge),
+        Expected::Lt(bound) => order_to(seen, *bound).is_some_and(Ordering::is_lt),
+        Expected::Lte(bound) => order_to(seen, *bound).is_some_and(Ordering::is_le),
+        Expected::Contains(text) => {
+            matches!(seen, Seen::Value(JsonValue::String(found)) if found.contains(text.as_str()))
+        }
+    }
+}
+
+/// Whether `seen` equals `want`, or `None` when that can't be judged, so
+/// `equals` and `not_equals` both fail: nothing there, a value that can't be
+/// held, or a list or object not given in full against a list or object.
+fn equal_to(seen: Seen<'_>, want: &JsonValue) -> Option<bool> {
+    let whole = matches!(want, JsonValue::Array(_) | JsonValue::Object(_));
+    match seen {
+        Seen::Missing | Seen::Unheld => None,
+        Seen::List | Seen::Object if whole => None,
+        Seen::List | Seen::Object => Some(false),
+        Seen::Value(value) => Some(equal(value, want)),
+    }
+}
+
+/// The order of `seen` against `bound`, when `seen` is a number.
+fn order_to(seen: Seen<'_>, bound: JsonNumber) -> Option<Ordering> {
+    match seen {
+        Seen::Value(JsonValue::Number(number)) => order(*number, bound),
+        _ => None,
+    }
+}
+
+/// Whether `a` and `b` have the same type and the same value. A list's items
+/// are equal in order, and an object's keys are the same, with equal values,
+/// in any order. It recurses once for each level the two share, so no
+/// deeper than the shallower of them.
+fn equal(a: &JsonValue, b: &JsonValue) -> bool {
+    match (a, b) {
+        (JsonValue::Null, JsonValue::Null) => true,
+        (JsonValue::Bool(a), JsonValue::Bool(b)) => a == b,
+        (JsonValue::Number(a), JsonValue::Number(b)) => order(*a, *b) == Some(Ordering::Equal),
+        (JsonValue::String(a), JsonValue::String(b)) => a == b,
+        (JsonValue::Array(a), JsonValue::Array(b)) => {
+            a.len() == b.len() && a.iter().zip(b).all(|(a, b)| equal(a, b))
+        }
+        (JsonValue::Object(a), JsonValue::Object(b)) => same_members(a, b),
+        _ => false,
+    }
+}
+
+/// Whether two objects have the same keys with equal values, where a
+/// repeated key counts once, the last one, on each side. The map of `b`'s
+/// keys makes this linear in the members, and its hash is randomly keyed,
+/// so a server can't pick keys that make it slow.
+fn same_members(a: &[(String, JsonValue)], b: &[(String, JsonValue)]) -> bool {
+    // The last value of each of `b`'s keys, and whether `a` has met it yet.
+    let mut wanted: HashMap<&str, (&JsonValue, bool)> = HashMap::with_capacity(b.len());
+    for (key, value) in b {
+        wanted.insert(key, (value, false));
+    }
+    let mut met = 0;
+    // From the end, so the first of a key met is its last.
+    for (key, value) in a.iter().rev() {
+        let Some((other, done)) = wanted.get_mut(key.as_str()) else {
+            return false;
+        };
+        if *done {
+            continue;
+        }
+        if !equal(value, other) {
+            return false;
+        }
+        *done = true;
+        met += 1;
+    }
+    met == wanted.len()
+}
+
+/// The order of two numbers by value, exactly. Two integers compare as
+/// `i128`, which holds every `Int` and `UInt`, and two floats as `f64`.
+/// `None` when either is NaN, which no plan, body or filled value holds.
+fn order(a: JsonNumber, b: JsonNumber) -> Option<Ordering> {
+    match (Exact::from(a), Exact::from(b)) {
+        (Exact::Integer(a), Exact::Integer(b)) => Some(a.cmp(&b)),
+        (Exact::Float(a), Exact::Float(b)) => a.partial_cmp(&b),
+        (Exact::Integer(n), Exact::Float(f)) => order_int(n, f),
+        (Exact::Float(f), Exact::Integer(n)) => order_int(n, f).map(Ordering::reverse),
+    }
+}
+
+/// A number as it is compared: an integer exactly, or a float.
+enum Exact {
+    Integer(i128),
+    Float(f64),
+}
+
+impl From<JsonNumber> for Exact {
+    fn from(number: JsonNumber) -> Self {
+        match number {
+            JsonNumber::Int(n) => Self::Integer(n.into()),
+            JsonNumber::UInt(n) => Self::Integer(n.into()),
+            JsonNumber::Float(f) => Self::Float(f),
+        }
+    }
+}
+
+/// The order of integer `n` against float `f`, or `None` when `f` is NaN.
+fn order_int(n: i128, f: f64) -> Option<Ordering> {
+    (!f.is_nan()).then(|| order_int_float(n, f))
+}
+
+// `f` is finite. Below -2^127 or at 2^127 and up, `f` is outside any i64 or
+// u64. Otherwise its integer part converts to i128 exactly, and when that
+// ties with `n`, the fraction decides.
+fn order_int_float(n: i128, f: f64) -> Ordering {
+    const EDGE: f64 = 170141183460469231731687303715884105728.0; // 2^127
+    if f < -EDGE {
+        return Ordering::Greater;
+    }
+    if f >= EDGE {
+        return Ordering::Less;
+    }
+    let whole = f.trunc();
+    n.cmp(&(whole as i128))
+        .then_with(|| 0.0_f64.partial_cmp(&(f - whole)).unwrap_or(Ordering::Equal))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::plan::JsonNumber::{Float, Int, UInt};
+
+    fn int(n: i64) -> JsonValue {
+        JsonValue::Number(Int(n))
+    }
+
+    fn float(x: f64) -> JsonValue {
+        JsonValue::Number(Float(x))
+    }
+
+    fn string(text: &str) -> JsonValue {
+        JsonValue::String(text.to_owned())
+    }
+
+    fn list(items: Vec<JsonValue>) -> JsonValue {
+        JsonValue::Array(items)
+    }
+
+    fn object(members: Vec<(&str, JsonValue)>) -> JsonValue {
+        JsonValue::Object(
+            members
+                .into_iter()
+                .map(|(key, value)| (key.to_owned(), value))
+                .collect(),
+        )
+    }
+
+    /// Whether `seen` passes `equals: want`, and whether it passes
+    /// `not_equals: want`.
+    fn equality(seen: Seen<'_>, want: &JsonValue) -> (bool, bool) {
+        (
+            holds(seen, &Expected::Equals(want.clone())),
+            holds(seen, &Expected::NotEquals(want.clone())),
+        )
+    }
+
+    /// The comparisons [`the_comparison_table`] puts to each value, in its
+    /// columns' order: `exists: true`, `exists: false`, `equals: same`,
+    /// `equals: other`, `not_equals: same`, `not_equals: other`, `gt: 4` and
+    /// `contains: "a"`.
+    fn columns(same: &JsonValue, other: &JsonValue) -> [Expected; 8] {
+        [
+            Expected::Exists(true),
+            Expected::Exists(false),
+            Expected::Equals(same.clone()),
+            Expected::Equals(other.clone()),
+            Expected::NotEquals(same.clone()),
+            Expected::NotEquals(other.clone()),
+            Expected::Gt(Int(4)),
+            Expected::Contains("a".to_owned()),
+        ]
+    }
+
+    /// Every cell of the spec's comparison table. In each row, `same` equals
+    /// the value seen and `other`, of the same type where the value has
+    /// one, doesn't.
+    #[test]
+    fn the_comparison_table() {
+        const T: bool = true;
+        const F: bool = false;
+        let null = JsonValue::Null;
+        let yes = JsonValue::Bool(true);
+        let five = int(5);
+        let ab = string("ab");
+        // A list and an object that hold `"a"`, which `contains` never finds.
+        let items = list(vec![string("a")]);
+        let members = object(vec![("a", string("a"))]);
+        let rows: Vec<(&str, Seen<'_>, JsonValue, JsonValue, [bool; 8])> = vec![
+            (
+                "nothing there",
+                Seen::Missing,
+                int(5),
+                int(6),
+                [F, T, F, F, F, F, F, F],
+            ),
+            (
+                "null",
+                Seen::Value(&null),
+                JsonValue::Null,
+                JsonValue::Bool(false),
+                [T, F, T, F, F, T, F, F],
+            ),
+            (
+                "a boolean",
+                Seen::Value(&yes),
+                JsonValue::Bool(true),
+                JsonValue::Bool(false),
+                [T, F, T, F, F, T, F, F],
+            ),
+            (
+                "a number",
+                Seen::Value(&five),
+                int(5),
+                int(6),
+                [T, F, T, F, F, T, T, F],
+            ),
+            (
+                "a string",
+                Seen::Value(&ab),
+                string("ab"),
+                string("ba"),
+                [T, F, T, F, F, T, F, T],
+            ),
+            (
+                "a list, against a scalar",
+                Seen::List,
+                int(1),
+                string("a"),
+                [T, F, F, F, T, T, F, F],
+            ),
+            (
+                "an object, against a scalar",
+                Seen::Object,
+                JsonValue::Null,
+                string("a"),
+                [T, F, F, F, T, T, F, F],
+            ),
+            (
+                "a list, in full",
+                Seen::Value(&items),
+                list(vec![string("a")]),
+                list(vec![string("b")]),
+                [T, F, T, F, F, T, F, F],
+            ),
+            (
+                "an object, in full",
+                Seen::Value(&members),
+                object(vec![("a", string("a"))]),
+                object(vec![("a", string("b"))]),
+                [T, F, T, F, F, T, F, F],
+            ),
+            // Only a caller that has the list can compare it in full.
+            (
+                "a list not kept, against a list",
+                Seen::List,
+                list(vec![string("a")]),
+                list(vec![]),
+                [T, F, F, F, F, F, F, F],
+            ),
+            (
+                "a value that can't be held",
+                Seen::Unheld,
+                int(1),
+                string("a"),
+                [T, F, F, F, F, F, F, F],
+            ),
+        ];
+        for (row, seen, same, other, answers) in rows {
+            for (column, (expected, answer)) in
+                columns(&same, &other).iter().zip(answers).enumerate()
+            {
+                assert_eq!(holds(seen, expected), answer, "{row}, column {column}");
+            }
+        }
+    }
+
+    #[test]
+    fn types_never_mix() {
+        let pairs = [
+            (string("5"), int(5)),
+            (int(0), JsonValue::Bool(false)),
+            (JsonValue::Null, string("")),
+        ];
+        for (row, (a, b)) in pairs.iter().enumerate() {
+            assert_eq!(equality(Seen::Value(a), b), (false, true), "row {row}");
+            assert_eq!(equality(Seen::Value(b), a), (false, true), "row {row}");
+        }
+        let text = string("5");
+        assert!(!holds(Seen::Value(&text), &Expected::Gt(Int(4))));
+        assert!(!holds(Seen::Value(&text), &Expected::Lte(Int(5))));
+        let five = int(5);
+        assert!(!holds(
+            Seen::Value(&five),
+            &Expected::Contains("5".to_owned())
+        ));
+    }
+
+    /// Which of `gt`, `gte`, `lt` and `lte` of `bound` `seen` passes.
+    fn order_of(seen: &JsonValue, bound: JsonNumber) -> [bool; 4] {
+        [
+            Expected::Gt(bound),
+            Expected::Gte(bound),
+            Expected::Lt(bound),
+            Expected::Lte(bound),
+        ]
+        .map(|expected| holds(Seen::Value(seen), &expected))
+    }
+
+    #[test]
+    fn numbers_compare_by_value_exactly() {
+        let parsed = JsonNumber::parse("1e0")
+            .expect("`1e0` is a number")
+            .expect("`1e0` can be held");
+        assert_eq!(parsed, Float(1.0));
+        let ones = [int(1), float(1.0), JsonValue::Number(parsed)];
+        for a in &ones {
+            for b in &ones {
+                assert_eq!(equality(Seen::Value(a), b), (true, false), "{a:?}");
+            }
+        }
+        let zeros = [int(0), float(-0.0), float(0.0)];
+        for a in &zeros {
+            for b in &zeros {
+                assert_eq!(equality(Seen::Value(a), b), (true, false));
+            }
+        }
+
+        // 2^53 + 1 has no `f64`, so rounding it would make it equal 2^53.
+        let odd = int(9_007_199_254_740_993);
+        let even = Float(9_007_199_254_740_992.0);
+        let even_value = JsonValue::Number(even);
+        assert_eq!(equality(Seen::Value(&odd), &even_value), (false, true));
+        assert_eq!(order_of(&odd, even), [true, true, false, false]);
+        assert_eq!(
+            order_of(&even_value, Int(9_007_199_254_740_993)),
+            [false, false, true, true]
+        );
+
+        let largest = JsonValue::Number(UInt(u64::MAX));
+        let two_to_64 = Float(18_446_744_073_709_551_616.0);
+        assert_eq!(order_of(&largest, two_to_64), [false, false, true, true]);
+        assert_eq!(
+            equality(Seen::Value(&largest), &JsonValue::Number(two_to_64)),
+            (false, true)
+        );
+
+        let smallest = int(i64::MIN);
+        let minus_two_to_63 = float(-9_223_372_036_854_775_808.0);
+        assert_eq!(
+            equality(Seen::Value(&smallest), &minus_two_to_63),
+            (true, false)
+        );
+
+        // A fraction decides a tie of whole parts, on either side of zero.
+        let rows = [
+            (int(0), Float(0.5), [false, false, true, true]),
+            (int(0), Float(-0.5), [true, true, false, false]),
+            (int(-1), Float(-0.5), [false, false, true, true]),
+            (float(0.5), Int(0), [true, true, false, false]),
+            (float(2.5), Int(2), [true, true, false, false]),
+            (float(-2.5), Int(-2), [false, false, true, true]),
+            (float(0.1), Float(0.1), [false, true, false, true]),
+            (int(3), UInt(3), [false, true, false, true]),
+            (int(-1), UInt(u64::MAX), [false, false, true, true]),
+            (largest.clone(), Float(1e300), [false, false, true, true]),
+            (smallest.clone(), Float(-1e300), [true, true, false, false]),
+            (
+                smallest.clone(),
+                Float(f64::MAX),
+                [false, false, true, true],
+            ),
+        ];
+        for (row, (seen, bound, want)) in rows.iter().enumerate() {
+            assert_eq!(order_of(seen, *bound), *want, "row {row}");
+        }
+    }
+
+    #[test]
+    fn strings_compare_as_text() {
+        let a = string("a");
+        assert_eq!(equality(Seen::Value(&a), &string("A")), (false, true));
+        let composed = string("\u{e9}");
+        let decomposed = string("e\u{301}");
+        assert_eq!(equality(Seen::Value(&composed), &decomposed), (false, true));
+        let abc = string("abc");
+        assert!(holds(
+            Seen::Value(&abc),
+            &Expected::Contains("bc".to_owned())
+        ));
+        assert!(!holds(
+            Seen::Value(&abc),
+            &Expected::Contains("BC".to_owned())
+        ));
+        let empty = string("");
+        assert!(holds(
+            Seen::Value(&empty),
+            &Expected::Contains(String::new())
+        ));
+        assert!(!holds(
+            Seen::Value(&empty),
+            &Expected::Contains("a".to_owned())
+        ));
+    }
+
+    #[test]
+    fn lists_and_objects_compare_in_full() {
+        let rows = [
+            (
+                list(vec![int(1), string("a")]),
+                list(vec![float(1.0), string("a")]),
+                true,
+            ),
+            (
+                list(vec![int(1), int(2)]),
+                list(vec![int(2), int(1)]),
+                false,
+            ),
+            (list(vec![int(1)]), list(vec![int(1), int(1)]), false),
+            (list(vec![]), object(vec![]), false),
+            (
+                object(vec![("a", int(1)), ("b", list(vec![int(2)]))]),
+                object(vec![("b", list(vec![float(2.0)])), ("a", int(1))]),
+                true,
+            ),
+            (
+                object(vec![("a", int(1))]),
+                object(vec![("a", int(1)), ("b", int(2))]),
+                false,
+            ),
+            (
+                object(vec![("a", int(1)), ("b", int(2))]),
+                object(vec![("a", int(1))]),
+                false,
+            ),
+            (
+                object(vec![("a", int(1))]),
+                object(vec![("b", int(1))]),
+                false,
+            ),
+            // A repeated key counts once, the last one, on either side.
+            (
+                object(vec![("a", int(1)), ("a", int(2))]),
+                object(vec![("a", int(2))]),
+                true,
+            ),
+            (
+                object(vec![("a", int(1)), ("a", int(2))]),
+                object(vec![("a", int(1))]),
+                false,
+            ),
+            (
+                object(vec![("a", int(2))]),
+                object(vec![("a", int(1)), ("b", int(3)), ("a", int(2))]),
+                false,
+            ),
+            (
+                object(vec![("b", int(3)), ("a", int(2))]),
+                object(vec![("a", int(1)), ("b", int(3)), ("a", int(2))]),
+                true,
+            ),
+        ];
+        for (row, (seen, want, equal)) in rows.iter().enumerate() {
+            assert_eq!(
+                equality(Seen::Value(seen), want),
+                (*equal, !*equal),
+                "row {row}"
+            );
+        }
+        assert_eq!(equality(Seen::List, &int(1)), (false, true));
+        assert_eq!(equality(Seen::Object, &int(1)), (false, true));
+        let items = list(vec![int(1)]);
+        assert_eq!(equality(Seen::Unheld, &items), (false, false));
+        let members = object(vec![("a", int(1))]);
+        assert_eq!(equality(Seen::Unheld, &members), (false, false));
+    }
+}
