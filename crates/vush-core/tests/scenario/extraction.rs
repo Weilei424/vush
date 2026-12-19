@@ -3,21 +3,6 @@
 
 use super::*;
 
-/// `step`, which also extracts `var` from `source`.
-fn extracting(step: Step, var: &str, source: ExtractSource) -> Step {
-    with(step, |r| {
-        r.extract.push(Extraction {
-            var: var.to_owned(),
-            source,
-        });
-    })
-}
-
-/// `step`, which also extracts `var` from the header `header`.
-fn takes(step: Step, var: &str, header: &str) -> Step {
-    extracting(step, var, ExtractSource::Header(header.to_owned()))
-}
-
 /// `step`, which also extracts `var` from `path` in the JSON body.
 fn reads(step: Step, var: &str, path: &str) -> Step {
     extracting(step, var, ExtractSource::JsonPath(path.parse().unwrap()))
@@ -30,17 +15,6 @@ fn takes_t(step: Step) -> Step {
 
 fn optional(step: Step) -> Step {
     with(step, |r| r.required = false)
-}
-
-/// `step` with a retry of 2 attempts and a `backoff` between them.
-fn twice(step: Step, backoff: Duration) -> Step {
-    with(step, |r| {
-        r.retry = Some(RetryPolicy {
-            attempts: 2,
-            backoff,
-            allow_non_idempotent: false,
-        });
-    })
 }
 
 /// A `200` whose `X-Token` is `token`.
