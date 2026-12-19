@@ -294,10 +294,10 @@ mod tests {
 
     /// Every cell of the spec's comparison table. Each row puts two expected
     /// values to what is seen, `same` and `other`. When a value is seen,
-    /// `same` equals it and `other`, of the same type, doesn't. When
-    /// nothing, only a kind or a value that can't be held is seen, neither
-    /// equals it, and the row's answers show whether `not_equals` can judge
-    /// it.
+    /// `same` equals it and `other`, of the same type where the value has
+    /// one, doesn't. When nothing, only a kind or a value that can't be held
+    /// is seen, neither equals it, and the row's answers show whether
+    /// `not_equals` can judge it.
     #[test]
     fn the_comparison_table() {
         const T: bool = true;
