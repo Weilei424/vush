@@ -2,7 +2,7 @@
 //! what is kept raw.
 
 use std::future::{Future, Ready, pending, ready};
-use std::io::{self, Write as _};
+use std::io;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::pin::Pin;
@@ -13,8 +13,6 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use bytes::Bytes;
-use flate2::Compression;
-use flate2::write::GzEncoder;
 use http::Request;
 use http::header::ACCEPT_ENCODING;
 use hyper::body::Incoming;
@@ -26,7 +24,7 @@ use vush_core::protocol::{Failure, FailureKind, FailureStage};
 use vush_http::Executor;
 
 use crate::common::{
-    BoxFuture, MIB, NO_DIR, NOT_GZIP, Reply, TestCa, failure, get, h2_204_gzip_of_16_bytes,
+    BoxFuture, MIB, NO_DIR, NOT_GZIP, Reply, TestCa, failure, get, gzip, h2_204_gzip_of_16_bytes,
     h2_304_gzip_of_16_bytes, header_values, method, pairs, reply, response, send, send_within,
     settings, spawn_auto, spawn_gated_h1, spawn_raw, write_all,
 };
@@ -38,12 +36,6 @@ const HELLO: &[u8] = b"hello world";
 const HELLO_BR: [u8; 15] = [
     0xa0, 0x00, 0x10, 0x68, 0x65, 0x6c, 0x6c, 0x6f, 0x20, 0x77, 0x6f, 0x72, 0x6c, 0x64, 0x03,
 ];
-
-fn gzip(data: &[u8]) -> Vec<u8> {
-    let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
-    encoder.write_all(data).unwrap();
-    encoder.finish().unwrap()
-}
 
 /// A lone executor with a 1 MiB body limit and `decompress` as given. It
 /// trusts `roots`; plaintext callers pass an empty store.
