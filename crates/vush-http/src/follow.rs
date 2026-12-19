@@ -33,9 +33,12 @@ fn about_the_body(name: &str) -> bool {
 /// as the URL parser reads it. The parser drops the leading and trailing C0
 /// control characters and spaces, and every tab, LF and CR. Then, wherever
 /// it takes the host from the text, after an `http:` or `https:` in any
-/// letter case or at the start of one without a scheme, it skips the whole
-/// run of `/` and `\` and reads the next segment as the host. So with three
-/// or more, the authority between the first two and the next is empty, and
+/// letter case or at the start of one without a scheme, it skips the run of
+/// `/` and `\` and reads the next segment as the host. One without a scheme
+/// that starts with a literal `//` is the exception: it takes just those
+/// two, so a third leaves the host empty, and the parser refuses it. So with
+/// three or more, the authority between the first two and the next is
+/// empty, and
 /// `http:///evil.com/x` or `\\\evil.com` would go to `evil.com`, a host the
 /// `Location` never named. The check on the resolved target can't see this,
 /// because by then the parser has found a host. Two, as in `//evil.com`,
