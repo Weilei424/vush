@@ -18,7 +18,9 @@ pub enum StepFailure {
     NoResponse,
     /// The status isn't one `expect.status` allows.
     Status,
-    /// The body doesn't contain the expected text.
+    /// The body doesn't contain the expected text, or it was kept still
+    /// compressed, so it can't be searched. A cut body that doesn't hold the
+    /// text in the part kept is `truncated` instead.
     BodyContains,
     /// A JSON check failed: the body isn't JSON, the value is missing, or the
     /// comparison doesn't hold.
