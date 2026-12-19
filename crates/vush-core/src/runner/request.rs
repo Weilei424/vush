@@ -24,8 +24,13 @@ use super::step::{StepPolicy, StepResult, Timer, run_step};
 /// The whole request, and the values its checks expect, are built before
 /// the first attempt, so a check reads the variables as they were before
 /// the step. Every retry sends that same request and is judged against
-/// those same values. When a reference in either has no value, the step
-/// fails as `unset_variable`: nothing is sent, and there is no record.
+/// those same values. When a reference in either can't be filled, the step
+/// fails as `unset_variable`: nothing is sent, and there is no record. A
+/// reference can't be filled when its name has no value, when text is
+/// wanted and its value has none (a `null`), when it would nest a `json`
+/// body past 128 levels, or when it is a whole `"${x}"` in `equals` or
+/// `not_equals` whose value nests past 128 levels or holds a number that
+/// isn't finite.
 ///
 /// A step whose status passed is then judged by its body checks, and takes
 /// its `extract` values from the last attempt's response once they pass.
