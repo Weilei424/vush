@@ -25,6 +25,8 @@ use vush_core::runner::{
     Unsupported, UserState, Variables, Vu,
 };
 
+#[path = "scenario/checks.rs"]
+mod checks;
 #[path = "scenario/extraction.rs"]
 mod extraction;
 #[path = "scenario/variables.rs"]
@@ -188,15 +190,10 @@ fn extract(request: &mut RequestStep) {
 #[test]
 fn each_unsupported_feature_is_refused_at_its_path() {
     const S: &str = "scenarios[0].steps[0]";
-    let contains = || with(get("/a"), |r| r.expect.body_contains = Some(tpl("ok")));
+    let json = || with(get("/a"), check_json);
     let rows: Vec<(Step, Unsupported, String)> = vec![
         (
-            contains(),
-            Unsupported::BodyContains,
-            format!("{S}.request.expect.body_contains"),
-        ),
-        (
-            with(get("/a"), check_json),
+            json(),
             Unsupported::JsonChecks,
             format!("{S}.request.expect.json"),
         ),
@@ -208,11 +205,11 @@ fn each_unsupported_feature_is_refused_at_its_path() {
     assert_eq!(
         refused(vec![
             get("/a"),
-            repeat(1, Duration::from_secs(60), vec![contains()]),
+            repeat(1, Duration::from_secs(60), vec![json()]),
         ]),
         (
-            Unsupported::BodyContains,
-            "scenarios[0].steps[1].repeat.steps[0].request.expect.body_contains".to_owned()
+            Unsupported::JsonChecks,
+            "scenarios[0].steps[1].repeat.steps[0].request.expect.json".to_owned()
         )
     );
 }
@@ -225,15 +222,7 @@ fn only_the_first_refusal_in_plan_order_is_reported() {
         check_json(r);
     });
     assert_eq!(
-        refused(vec![all.clone()]),
-        (
-            Unsupported::BodyContains,
-            format!("{S}.request.expect.body_contains")
-        )
-    );
-    let last = with(all.clone(), |r| r.expect.body_contains = None);
-    assert_eq!(
-        refused(vec![last]),
+        refused(vec![all.clone(), if_step()]),
         (Unsupported::JsonChecks, format!("{S}.request.expect.json"))
     );
     assert_eq!(
@@ -256,12 +245,8 @@ fn refusals_show_their_path_and_no_value() {
     const S: &str = "scenarios[0].steps[0]";
     let rows: Vec<(Step, &str, String)> = vec![
         (
-            with(get("/a"), |r| r.expect.body_contains = Some(tpl(CANARY))),
-            "`expect.body_contains`",
-            format!("{S}.request.expect.body_contains"),
-        ),
-        (
             with(get("/a"), |r| {
+                r.expect.body_contains = Some(tpl(CANARY));
                 r.expect.json = vec![JsonAssertion {
                     path: "$.CANARY".parse().unwrap(),
                     op: Comparison::Exists(true),
@@ -297,7 +282,9 @@ fn refusals_show_their_path_and_no_value() {
 fn a_scenario_with_nothing_unsupported_builds() {
     let minute = Duration::from_secs(60);
     let steps = vec![
-        get("/a"),
+        with(get("/a"), |r| {
+            r.expect.body_contains = Some(tpl("ok ${token}"));
+        }),
         wait(Duration::from_secs(1)),
         repeat(
             2,
@@ -418,6 +405,29 @@ fn responded(status: u16, headers: Vec<(String, Vec<u8>)>, body: &str, took: Dur
             body: body.as_bytes().to_vec(),
             truncated: false,
             encoded: false,
+        }),
+    })
+}
+
+/// A hop that took no time and ended with a `status` response whose body is
+/// `body`, marked `truncated` when it was cut at the size limit and
+/// `encoded` when it was kept compressed.
+fn shaped(status: u16, body: &[u8], truncated: bool, encoded: bool) -> Reply {
+    Reply::Hop(HttpHop {
+        timing: HopTiming {
+            to_headers: None,
+            total: Duration::ZERO,
+            setup: None,
+        },
+        connection: None,
+        sizes: BodySizes::default(),
+        outcome: Ok(HttpResponse {
+            status,
+            version: WireVersion::Http11,
+            headers: Vec::new(),
+            body: body.to_vec(),
+            truncated,
+            encoded,
         }),
     })
 }
