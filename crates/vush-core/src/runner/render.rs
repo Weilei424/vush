@@ -136,20 +136,27 @@ fn json_within(
 /// `null` included. Any other template gives its text as a string, by
 /// [`text`]'s rules.
 ///
+/// A whole reference to a stored variable gives the stored value, borrowed,
+/// not a copy, so checks that name one large value many times hold it once.
+/// Only `vu.id`, `vu.iteration` and text are made anew.
+///
 /// A whole reference to a value nested past [`MAX_JSON_DEPTH`] levels, or
 /// holding a number that isn't finite, is `Unset`, so comparing it can't
-/// overflow the stack or meet a NaN. It is refused before it is copied, and
-/// the check of its numbers walks no deeper than that limit.
-pub(super) fn typed(template: &Template, values: &Values<'_>) -> Result<JsonValue, Unset> {
+/// overflow the stack or meet a NaN. The check of its numbers walks no
+/// deeper than that limit.
+pub(super) fn typed<'a>(
+    template: &Template,
+    values: &Values<'a>,
+) -> Result<Cow<'a, JsonValue>, Unset> {
     match template.parts() {
         [TemplatePart::Var(var)] => {
             let value = values.get(var)?;
             if !value.nests_within(MAX_JSON_DEPTH) || !finite(&value) {
                 return Err(Unset);
             }
-            Ok(value.into_owned())
+            Ok(value)
         }
-        _ => text(template, values).map(JsonValue::String),
+        _ => text(template, values).map(|text| Cow::Owned(JsonValue::String(text))),
     }
 }
 
@@ -607,9 +614,32 @@ mod tests {
         ];
         for (row, (template, value, want)) in rows.into_iter().enumerate() {
             with_values(&[("x", value)], |values| {
-                assert_eq!(typed(&tpl(template), values), want, "row {row}");
+                let got = typed(&tpl(template), values).map(Cow::into_owned);
+                assert_eq!(got, want, "row {row}");
             });
         }
+    }
+
+    /// Codex's first review of P3.3. Every comparison that named a variable
+    /// copied it, and all the copies lived through the request: 64 of one
+    /// 65,535-byte list peaked at 67.5 MiB. A whole reference to a stored
+    /// value now gives that value itself. Only a built-in value and text
+    /// are made anew.
+    #[test]
+    fn a_whole_reference_to_a_stored_value_borrows_it() {
+        let mut user = Variables::new();
+        user.set("x", list(vec![JsonValue::Number(Int(1)), s("a")]));
+        let stored = user.get("x").expect("`x` is set");
+        with_user(&user, |values| {
+            let Ok(Cow::Borrowed(got)) = typed(&tpl("${x}"), values) else {
+                panic!("a whole reference to `x` is borrowed");
+            };
+            assert!(std::ptr::eq(got, stored));
+            for template in ["${vu.id}", "${vu.iteration}", "x${x}"] {
+                let got = typed(&tpl(template), values);
+                assert!(matches!(got, Ok(Cow::Owned(_))), "{template}");
+            }
+        });
     }
 
     /// `vu.iteration` is `Int` while it fits, as a file's numbers are, and
