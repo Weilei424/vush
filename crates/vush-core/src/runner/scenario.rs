@@ -84,8 +84,9 @@ impl ScenarioRunner {
     /// - **References.** A request's `${...}` references, and those of its
     ///   `expect` text, read the user's variables, `iteration.scopes` and
     ///   `iteration.vu`. The whole request and that text are filled in
-    ///   before the first attempt, so a check reads the variables as they
-    ///   were before the step, and every retry sends that same request. A
+    ///   once, before the first attempt, so a check reads the variables as
+    ///   they were before the step. Every retry sends that same request, and
+    ///   the step is judged once, on its last attempt's response. A
     ///   step with a reference that can't be filled fails as
     ///   `unset_variable`: nothing is sent, and its report has no record. A
     ///   reference can't be filled when its name has no value, when text is
