@@ -219,9 +219,10 @@ fn order_int(n: i128, f: f64) -> Option<Ordering> {
     (!f.is_nan()).then(|| order_int_float(n, f))
 }
 
-// `f` is finite. Below -2^127 or at 2^127 and up, `f` is outside any i64 or
-// u64. Otherwise its integer part converts to i128 exactly, and when that
-// ties with `n`, the fraction decides.
+/// The order of integer `n` against float `f`, which isn't NaN. Below
+/// -2^127, or at 2^127 and up, which takes in both infinities, `f` is
+/// outside every i64 and u64. Otherwise its integer part converts to i128
+/// exactly, and when that ties with `n`, the fraction decides.
 fn order_int_float(n: i128, f: f64) -> Ordering {
     const EDGE: f64 = 170141183460469231731687303715884105728.0; // 2^127
     if f < -EDGE {
@@ -291,9 +292,12 @@ mod tests {
         ]
     }
 
-    /// Every cell of the spec's comparison table. In each row, `same` equals
-    /// the value seen and `other`, of the same type where the value has
-    /// one, doesn't.
+    /// Every cell of the spec's comparison table. Each row puts two expected
+    /// values to what is seen, `same` and `other`. When a value is seen,
+    /// `same` equals it and `other`, of the same type, doesn't. When
+    /// nothing, only a kind or a value that can't be held is seen, neither
+    /// equals it, and the row's answers show whether `not_equals` can judge
+    /// it.
     #[test]
     fn the_comparison_table() {
         const T: bool = true;
