@@ -12,13 +12,14 @@ use super::read::{Found, NotJson, Want, read};
 
 /// A step's `expect` past its status, with its references filled in before
 /// the request is sent. It holds values from variables, so it has no
-/// `Debug`.
+/// `Debug`. It borrows the step's paths, and the stored values a whole
+/// `"${x}"` in `equals` or `not_equals` names, for `'s`.
 pub(super) struct Checks<'s> {
     /// The text the body must contain.
     pub(super) body_contains: Option<String>,
     /// Each `expect.json` check, in order: the path it reads in the body,
     /// and what it expects there.
-    pub(super) json: Vec<(&'s JsonPath, Expected)>,
+    pub(super) json: Vec<(&'s JsonPath, Expected<'s>)>,
 }
 
 impl Checks<'_> {
@@ -84,7 +85,7 @@ fn body_contains(response: &HttpResponse, text: &[u8]) -> Result<(), StepFailure
 /// a copy, when its text fits `limit`, and fails as `json` otherwise.
 fn json(
     response: &HttpResponse,
-    checks: &[(&JsonPath, Expected)],
+    checks: &[(&JsonPath, Expected<'_>)],
     extractions: &[Extraction],
     limit: u64,
 ) -> Result<Vec<Found>, StepFailure> {
@@ -171,6 +172,8 @@ fn contains(body: &[u8], text: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::borrow::Cow;
+
     use super::super::read::reads;
     use super::*;
     use crate::plan::{ExtractSource, JsonNumber};
@@ -214,11 +217,11 @@ mod tests {
         let header = extraction("h", ExtractSource::Header("x".to_owned()));
 
         // A JSON check and a JSON extraction on one path.
-        let passes = checking(Expected::Equals(seven.clone()));
+        let passes = checking(Expected::Equals(Cow::Borrowed(&seven)));
         let extractions = [from_a.clone()];
         let judged = counted(&passes, &extractions);
         assert_eq!(judged, (Ok(vec![seven.clone()]), 1));
-        let fails = checking(Expected::Equals(JsonValue::Null));
+        let fails = checking(Expected::Equals(Cow::Owned(JsonValue::Null)));
         let judged = counted(&fails, &extractions);
         assert_eq!(judged, (Err(StepFailure::Json), 1));
         // The check reads for the extraction after a header that fails.
