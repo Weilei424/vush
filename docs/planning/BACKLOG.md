@@ -594,20 +594,25 @@
     - The plan's credentials check didn't drop tabs and line breaks after the `://`, as the URL parser does, so `vush validate` passed a literal `http://` with a tab before `/u:p@h/x`, though the parser reads a user name and password there. The adapter already refused it before sending. The check now drops them before it skips the slashes, so it is refused as holding a user name and password, as a `url` and as a `base_url`.
     - Found by the fix's review: a URL holding `${...}` was checked for its scheme only when it was all literal text, so `vush validate` passed a broken `://` before a reference, such as `http:\\u:p@h/${env.X}` or one with a tab inside the `://`, which the adapter refuses when sending. A URL with a reference is now refused as `UnsupportedScheme` when its literal start can no longer become `http://` or `https://`.
   - [x] CI green on all four runners after the user pushes (plan Task 8). Run 50432231617 on `aa4d3cc`, 2026-12-18, covering every fix through Codex's fourth review.
-- [ ] P3.3 Add status/content/JSON assertions and distinct failure categories.
-  - From P2.5:
-    - Decide how `expect` treats a `truncated` body. P3.2 settled `extract`: any JSON extraction from one fails as `truncated`.
-    - Decide how `expect` treats a body kept raw because its `Content-Encoding` wasn't decoded. P3.2 settled `extract`: the executor marks such a body `encoded`, a JSON extraction from it fails as `extract`, and `expect.json` can use the same flag.
-    - Decide whether bodies that no step reads can be counted and dropped instead of kept, like k6's `discardResponseBodies`.
-  - From P3.1:
-    - Run `body_contains`, then each `json` check, after P3.1's status check, and produce `body_contains`, `json` and `truncated`. Lift the runner's `BodyContains` and `JsonChecks` refusals.
-    - A step may end with a response as its last outcome but no response kept, with `cut_short` set. That happens when the time ran out after the step dropped the response for a retry: once the drop was done, or as its retry delay woke. Decide how body checks treat that step. P3.2 settled `extract`: with no response to read, the step fails as `deadline`.
-  - From P3.2:
-    - Use its JSON reader for `expect.json`, run once for a step's checks and extractions. It reports each path on its own: a value, missing, too large, or one that can't be kept.
-    - Decide whether a whole `"${x}"` in a comparison keeps its type, as it does in a `json` body.
+- [ ] P3.3 Add status/content/JSON assertions and distinct failure categories (design approved 2026-12-18).
+  - Spec: `docs/superpowers/specs/2026-12-18-phase-3-3-response-checks-design.md` · Plan: `docs/superpowers/plans/2026-12-18-phase-3-3-response-checks.md` (local only).
+  - Decided 2026-12-18:
+    - **Comparisons: types matter.** A value equals only one of its own type: `"5"` isn't `5`, but `1` equals `1.0`. `gt`, `gte`, `lt` and `lte` need a number, and `contains` a string. A path that finds nothing fails every check except `exists: false`. A whole `"${x}"` in `equals` or `not_equals` keeps the variable's type, as in a `json` body.
+    - **Order.** Status, then `body_contains`, then each `json` check, then `extract`. The first failure gives the category. No category is added: network failures stay `no_response`, with the exact cause in each attempt's record.
+    - **Body states.** A cut body passes `body_contains` only when the text is in the kept part, and fails every JSON check as `truncated`. A body kept compressed fails `body_contains` as `body_contains` and a JSON check as `json`, or both as `truncated` when it was also cut. A body that isn't JSON fails every JSON check as `json`, `exists: false` included. A step cut short with no response kept fails its body checks as `deadline`.
+    - **Values in checks** are filled before the request is sent, so a missing name sends nothing and fails as `unset_variable`.
+    - **One read.** P3.2's reader serves a step's JSON checks and extractions in one pass, and gives a check only the kind of a list or object, never a copy. A list or object compared in full with a variable is copied only within `max_variable_size`.
+    - **Dropping unread bodies**, like k6's `discardResponseBodies`, moves to Phase 7, to be measured first.
+  - [ ] `body_contains`, filled before sending (plan Task 1).
+  - [ ] Typed comparisons and `expect.json` (plan Task 2).
+  - [ ] One read for checks and extractions, with no copy (plan Task 3).
+  - [ ] Checks over the real executor (plan Task 4).
+  - [ ] Documents (plan Task 5).
+  - [ ] CI green on all four runners after the user pushes (plan Task 6).
 - [ ] P3.4 Add structured `if/else` and conditions. Think time (`wait`) and bounded loops (`repeat`) moved to P3.1 on 2026-12-12.
   - From P3.1: an `if` whose `when` reads a name with no value ends the iteration with `unset_variable`. Lift the runner's `If` refusal, and with it `Unsupported`.
   - From P3.2: `exists: false` holds for a variable whose step failed, since a failed step clears it. A stored `null` exists.
+  - From P3.3: the comparisons take a variable in place of a path. Decide what a missing variable means for each one: P3.1 says `unset_variable`, and `exists: false` holds. A whole `"${x}"` in a `when` comparison keeps its type, as in `expect`.
 - [ ] P3.5 Implement global/per-scenario declarative setup/teardown and define their failure policies.
   - From P3.2: hooks extract with the same code, and write `global.` or `scenario.` values in place of the user's variables.
   - From P3.1:
@@ -665,9 +670,10 @@
   - From P2.6: compare connection counts with k6's, per VU in a back-to-back HTTP/1.1 run. HTTP/1.1 reuse is certain since P2.7.
   - Open an extra HTTP/2 connection at the stream limit, as Go's client and k6 do?
 - [ ] P7.3 Measure generator throughput, per-VU CPU/RSS, startup, latency accuracy and queue lag under saturation.
+  - From P3.3: measure whether bodies no step reads should be counted and dropped instead of kept, like k6's `discardResponseBodies`. It needs a field on the request the executor gets.
 - [ ] P7.4 Benchmark sleeping VUs at multiple scales, with 100K as aspirational if hardware allows.
 - [ ] P7.5 Profile and optimize measured hotspots with correctness/performance regression checks.
-  - From P3.2: a step that extracts from JSON reads the whole body in one go, up to `max_response_size`, without yielding. Measure whether large bodies need that split.
+  - From P3.2 and P3.3: a step that checks or extracts from JSON reads the whole body in one go, up to `max_response_size`, without yielding, and `body_contains` searches it in one go too. Measure whether large bodies need that split.
   - From P2.4: the jar's `mark_used` compares every picked ID with every stored cookie (about 9M compares at the 3000 cap when all match). `self.cookies` is sorted by creation number, so sorting the IDs and using `binary_search` would make it near-linear. Measure first.
   - From P2.7:
     - Each HTTP/1.1 attempt hands hyper a shaped copy of the request (a `HeaderMap` clone and a `Bytes` clone), under `http1` too, where a hop can't move to HTTP/2, and `h2_request` copies the head too. Measure before changing either.
