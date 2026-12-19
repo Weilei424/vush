@@ -8,8 +8,6 @@ use crate::plan::{PathSegment, PlanPath, RequestStep, Scenario, Step};
 /// What a runner can't run yet. Each later item of Phase 3 lifts one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Unsupported {
-    /// `expect.body_contains`.
-    BodyContains,
     /// `expect.json`.
     JsonChecks,
     /// An `if` step.
@@ -39,7 +37,6 @@ impl fmt::Display for RunnerError {
             Self::NoScenario => f.write_str("the plan has no scenario at that index"),
             Self::Unsupported { feature, path } => {
                 let what = match feature {
-                    Unsupported::BodyContains => "`expect.body_contains`",
                     Unsupported::JsonChecks => "`expect.json`",
                     Unsupported::If => "an `if` step",
                 };
@@ -178,13 +175,6 @@ fn number(
 
 /// Checks a request step whose own place is `path`.
 fn check_request(request: &RequestStep, path: &[PathSegment]) -> Result<(), RunnerError> {
-    if request.expect.body_contains.is_some() {
-        return Err(refuse(
-            Unsupported::BodyContains,
-            path,
-            &["request", "expect", "body_contains"],
-        ));
-    }
     if !request.expect.json.is_empty() {
         return Err(refuse(
             Unsupported::JsonChecks,
