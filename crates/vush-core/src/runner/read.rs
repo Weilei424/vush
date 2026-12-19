@@ -3,8 +3,12 @@
 //! A body comes from a server nobody here controls, so it is read in two
 //! parts. One pass checks the whole body and notes only where each wanted
 //! value starts and ends. Then each of those values is built from its own
-//! text, if it is small enough to keep. So what is stored depends on the
-//! paths and the size limit, not on the body.
+//! text, as far as its path's [`Want`] asks. An extraction keeps a value
+//! only when it is small enough. A check copies a null, boolean, number or
+//! string whatever its size, which the body bounds, but of a list or object
+//! learns only the kind, unless it compares one in full, and then only
+//! within a size limit. So no list or object is copied past a limit,
+//! however large the body.
 //!
 //! - **Stack.** Both parts recurse once for each list or object they are
 //!   inside, and the pass enters none past [`MAX_JSON_DEPTH`].
@@ -19,11 +23,29 @@ use std::str::Chars;
 use crate::plan::{JsonNumber, JsonPath, JsonPathSegment};
 use crate::protocol::{JsonValue, MAX_JSON_DEPTH};
 
+/// What a read wants at one path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Want {
+    /// The value, if its text is at most this many bytes as sent: an
+    /// extraction.
+    Keep(u64),
+    /// A null, boolean, number or string, copied whatever its size, or only
+    /// that the value is a list or an object: a check.
+    Look,
+    /// As `Look`, but a list or object is copied too, if its text is at
+    /// most this many bytes as sent: a check that compares one in full.
+    Whole(u64),
+}
+
 /// What one path found.
 #[derive(Debug, PartialEq)]
 pub(super) enum Found {
     /// The value, with its type.
     Value(JsonValue),
+    /// A list, not copied, which only [`Want::Look`] gives.
+    List,
+    /// An object, not copied, which only [`Want::Look`] gives.
+    Object,
     /// There is nothing at the path.
     Missing,
     /// The value's text is longer than the limit.
@@ -38,8 +60,9 @@ pub(super) enum Found {
 pub(super) struct NotJson;
 
 /// Reads `body` as one JSON document (RFC 8259, in UTF-8), and gives one
-/// result for each of `paths`, in order. `limit` is the most bytes a value
-/// may have as the body sent it, without a string's own quotes.
+/// result for each of `wants`, in order: what its path finds, as far as its
+/// [`Want`] asks. A size limit counts a value's bytes as the body sent
+/// them, without a string's own quotes.
 ///
 /// - A byte-order mark at the start is skipped.
 /// - Lists and objects nest at most [`MAX_JSON_DEPTH`] levels. A deeper body
@@ -50,25 +73,56 @@ pub(super) struct NotJson;
 ///   repeats later. Keys are compared with their escapes read.
 /// - A value no path leads to only has to be valid JSON, so a huge number or
 ///   half of a surrogate pair in one doesn't matter.
-pub(super) fn read(body: &[u8], paths: &[&JsonPath], limit: u64) -> Result<Vec<Found>, NotJson> {
+pub(super) fn read(body: &[u8], wants: &[(&JsonPath, Want)]) -> Result<Vec<Found>, NotJson> {
+    #[cfg(test)]
+    READS.with(|reads| reads.set(reads.get() + 1));
     let text = std::str::from_utf8(body).map_err(|_| NotJson)?;
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut cursor = Cursor { text, at: 0 };
     let mut pass = Pass {
-        paths,
-        active: (0..paths.len()).collect(),
-        spans: vec![None; paths.len()],
+        wants,
+        active: (0..wants.len()).collect(),
+        spans: vec![None; wants.len()],
     };
     pass.value(&mut cursor, 0, 0)?;
     cursor.skip_spaces();
     if cursor.peek().is_some() {
         return Err(NotJson);
     }
-    let found = |span: Option<Range<usize>>| match span {
-        Some(span) => keep(&text[span], limit),
+    let found = |(span, (_, want)): (Option<Range<usize>>, &(&JsonPath, Want))| match span {
+        Some(span) => answer(&text[span], *want),
         None => Found::Missing,
     };
-    Ok(pass.spans.into_iter().map(found).collect())
+    Ok(pass.spans.into_iter().zip(wants).map(found).collect())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many times this thread has called [`read`].
+    static READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many times this thread has called [`read`], so a test can count the
+/// reads of one step.
+#[cfg(test)]
+pub(super) fn reads() -> usize {
+    READS.with(std::cell::Cell::get)
+}
+
+/// What `want` gets of the value whose text is `text`, which the pass
+/// already checked. A check copies a null, boolean, number or string with no
+/// limit, since the body's own size bounds it.
+fn answer(text: &str, want: Want) -> Found {
+    let kind = match text.as_bytes().first() {
+        Some(b'[') => Some(Found::List),
+        Some(b'{') => Some(Found::Object),
+        _ => None,
+    };
+    match (want, kind) {
+        (Want::Keep(limit), _) | (Want::Whole(limit), Some(_)) => keep(text, limit),
+        (Want::Look, Some(kind)) => kind,
+        (Want::Look | Want::Whole(_), None) => keep(text, u64::MAX),
+    }
 }
 
 /// The value whose text is `text`, which the pass already checked, if it can
@@ -86,8 +140,8 @@ fn keep(text: &str, limit: u64) -> Found {
 
 /// The one pass over the body. It follows the paths and stores no value.
 struct Pass<'p> {
-    paths: &'p [&'p JsonPath],
-    /// The paths, by their place in `paths`, that lead to or through the
+    wants: &'p [(&'p JsonPath, Want)],
+    /// The paths, by their place in `wants`, that lead to or through the
     /// values being read: those of the outermost value, then those of the
     /// value inside it, and so on. A path is here at most once for each
     /// level.
@@ -127,7 +181,7 @@ impl Pass<'_> {
             }
         }
         for &path in &self.active[from..] {
-            if self.paths[path].segments().len() == depth {
+            if self.wants[path].0.segments().len() == depth {
                 self.spans[path] = Some(start..cursor.at);
             }
         }
@@ -147,7 +201,7 @@ impl Pass<'_> {
         let own = self.active.len();
         for at in from..own {
             let path = self.active[at];
-            if self.paths[path].segments().get(depth).is_some_and(&leads) {
+            if self.wants[path].0.segments().get(depth).is_some_and(&leads) {
                 // The key may be a repeated one, and the last one wins, so
                 // what the path found under an earlier one doesn't count.
                 self.spans[path] = None;
@@ -439,15 +493,24 @@ mod tests {
         text.parse().unwrap()
     }
 
-    /// What `read` finds at `at`, with no size limit.
-    fn found(document: impl AsRef<[u8]>, at: &str) -> Result<Found, NotJson> {
-        let mut found = read(document.as_ref(), &[&path(at)], u64::MAX)?;
+    /// What `read` finds at `at`, as `want` wants it.
+    fn wanted(document: impl AsRef<[u8]>, at: &str, want: Want) -> Result<Found, NotJson> {
+        let mut found = read(document.as_ref(), &[(&path(at), want)])?;
         assert_eq!(found.len(), 1);
         Ok(found.remove(0))
     }
 
+    /// What `read` finds at `at`, kept with no size limit.
+    fn found(document: impl AsRef<[u8]>, at: &str) -> Result<Found, NotJson> {
+        wanted(document, at, Want::Keep(u64::MAX))
+    }
+
+    fn int_value(value: i64) -> JsonValue {
+        JsonValue::Number(Int(value))
+    }
+
     fn int(value: i64) -> Found {
-        Found::Value(JsonValue::Number(Int(value)))
+        Found::Value(int_value(value))
     }
 
     fn string(text: &str) -> Found {
@@ -697,10 +760,11 @@ mod tests {
     #[test]
     fn paths_can_repeat_and_overlap() {
         let paths = ["$.user.id", "$", "$.user", "$.user.id"].map(path);
+        let wants = paths.each_ref().map(|path| (path, Want::Keep(u64::MAX)));
         let user = object(&[("id", 7)]);
         let whole = JsonValue::Object(vec![("user".to_owned(), user.clone())]);
         assert_eq!(
-            read(br#"{"user":{"id":7}}"#, &paths.each_ref(), u64::MAX),
+            read(br#"{"user":{"id":7}}"#, &wants),
             Ok(vec![
                 int(7),
                 Found::Value(whole),
@@ -719,15 +783,17 @@ mod tests {
             ("12345", 5, int(12345)),
         ];
         for (document, size, value) in rows {
-            let within = |limit| read(document.as_bytes(), &[&path("$")], limit);
+            let within = |limit| read(document.as_bytes(), &[(&path("$"), Want::Keep(limit))]);
             assert_eq!(within(size), Ok(vec![value]), "{document}");
             assert_eq!(within(size - 1), Ok(vec![Found::TooLarge]), "{document}");
         }
         assert_eq!(
             read(
                 br#"{"big":"abcde","a":1}"#,
-                &[&path("$.big"), &path("$.a")],
-                4
+                &[
+                    (&path("$.big"), Want::Keep(4)),
+                    (&path("$.a"), Want::Keep(4))
+                ],
             ),
             Ok(vec![Found::TooLarge, int(1)])
         );
@@ -737,15 +803,76 @@ mod tests {
     fn no_cut_of_a_document_panics() {
         let document = r#"{"é":"a\n\u0061\ud83d\ude00é" , "n":[-1.5e+3,0,true,false,null],"o":{"k":{}},"l":[]}"#;
         let paths = ["$", "$.n[3]", "$.o.k", "$.l[0]"].map(path);
-        let paths = paths.each_ref();
+        let wants = paths.each_ref().map(|path| (path, Want::Keep(u64::MAX)));
         let bytes = document.as_bytes();
         for end in 0..bytes.len() {
-            assert_eq!(
-                read(&bytes[..end], &paths, u64::MAX),
-                Err(NotJson),
-                "cut at {end}"
-            );
+            assert_eq!(read(&bytes[..end], &wants), Err(NotJson), "cut at {end}");
         }
-        assert!(read(bytes, &paths, u64::MAX).is_ok());
+        assert!(read(bytes, &wants).is_ok());
+    }
+
+    #[test]
+    fn a_look_gives_only_the_kind() {
+        let document = r#"{"l":[1,2],"o":{"a":1},"s":"abcdef"}"#;
+        let rows = [
+            ("$.l", Found::List),
+            ("$.o", Found::Object),
+            ("$.l[0]", int(1)),
+            ("$.s", string("abcdef")),
+            ("$.x", Found::Missing),
+        ];
+        for (at, kind) in rows {
+            assert_eq!(wanted(document, at, Want::Look), Ok(kind), "{at}");
+        }
+        // Nothing inside is built, so what it holds doesn't matter.
+        assert_eq!(wanted("[1e999]", "$", Want::Look), Ok(Found::List));
+        let half = r#" {"a":"\ud800"} "#;
+        assert_eq!(wanted(half, "$", Want::Look), Ok(Found::Object));
+    }
+
+    #[test]
+    fn a_look_has_no_size_limit() {
+        let long = "a".repeat(100 << 10);
+        let document = format!(r#"{{"s":"{long}"}}"#);
+        assert_eq!(wanted(&document, "$.s", Want::Look), Ok(string(&long)));
+    }
+
+    #[test]
+    fn a_whole_list_or_object_is_kept_within_its_limit() {
+        let kept = Found::Value(object(&[("a", 1)]));
+        assert_eq!(wanted(r#"{"a": 1}"#, "$", Want::Whole(8)), Ok(kept));
+        let too_large = wanted(r#"{"a": 1}"#, "$", Want::Whole(7));
+        assert_eq!(too_large, Ok(Found::TooLarge));
+        let unkeepable = wanted(r#"{"a":1e999,"a":1}"#, "$", Want::Whole(100));
+        assert_eq!(unkeepable, Ok(Found::Unkeepable));
+        let list = Found::Value(JsonValue::Array(vec![int_value(1), int_value(2)]));
+        assert_eq!(wanted("[1, 2]", "$", Want::Whole(6)), Ok(list));
+        assert_eq!(wanted("[1, 2]", "$", Want::Whole(5)), Ok(Found::TooLarge));
+        // A scalar is copied whatever its size.
+        assert_eq!(
+            wanted(r#""abcdef""#, "$", Want::Whole(1)),
+            Ok(string("abcdef"))
+        );
+        assert_eq!(wanted("123", "$", Want::Whole(1)), Ok(int(123)));
+    }
+
+    #[test]
+    fn one_read_answers_every_want() {
+        let (b, whole, a) = (path("$.a.b"), path("$"), path("$.a"));
+        let wants = [
+            (&b, Want::Keep(1)),
+            (&whole, Want::Look),
+            (&a, Want::Whole(10)),
+            (&b, Want::Look),
+        ];
+        assert_eq!(
+            read(br#"{"a":{"b":7}}"#, &wants),
+            Ok(vec![
+                int(7),
+                Found::Object,
+                Found::Value(object(&[("b", 7)])),
+                int(7)
+            ])
+        );
     }
 }
