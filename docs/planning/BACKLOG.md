@@ -618,11 +618,12 @@
   - From P3.1:
     - Run hooks on P3.1's walk, each run with a session of its own and `hook_timeout` as its outer limit. Number hook steps after `steps`, so P3.1's numbers don't move. Fill `scopes.global` and `scopes.scenario`.
     - Decide whether a hook run returns `IterationEnd` or a type of the same shape, and which step a run names when `hook_timeout` and a `repeat` inside it both ran out.
+  - From P3.3: hook steps run the same checks (`body_contains`, `expect.json`).
 - [ ] P3.6 Enforce body, variable, loop and hook bounds; test auth-flow and failing-flow cases. Enforcing `max_variable_size` moved to P3.2 on 2026-12-16.
   - Decide how `max_variables` relates to the names a scenario extracts. P1.3 doesn't compare them.
   - From P3.3: a step's JSON checks and extractions are built from one read and held together, so several checks on the same large string each hold a copy until the step is judged (each bounded by `max_response_size`), and extraction values are built before the checks are judged. Decide whether that needs a bound of its own or lazy building.
   - From P3.2:
-    - A scenario's `extract` keys already fix how many names a user can hold. Decide whether a built request needs a size limit, since one template can use a large value many times.
+    - A scenario's `extract` keys already fix how many names a user can hold. Decide whether a built request needs a size limit, since one template can use a large value many times, and `body_contains`'s search table takes 8 bytes per byte of its text (`Vec<usize>`), so a large filled text costs up to 8× its size while the step is judged.
     - `vush validate` passes a literal `url` or `base_url` whose authority is empty, such as `http:///x`. The adapter refuses it when sending, as `invalid_request`, and nothing goes out. Decide whether the plan check should refuse it first.
     - The same goes for an empty authority written before a reference, such as `http://\${env.H}` or `http:///${env.H}`. It fails safe: the adapter refuses it as `invalid_request` before parsing, so the value never becomes the host. Decide whether the plan check should refuse it too.
     - A joined `path` that starts with `\`, such as `\health` on `http://api.test`, sends `//health`: the join removes only a leading `/`, and the URL parser reads `\` as `/`. The host can't change, and this predates P3.2. Decide whether the join should remove a leading `\` too, or refuse it.
@@ -654,6 +655,7 @@
 ## Phase 6 Execution Checklist — Metrics and reporting
 
 - [ ] P6.1 Document metric names/units/windows; bounded histograms and label cardinality.
+  - From P3.3: each step's failure category is a metric dimension, and the attempt records give the network cause behind `no_response`.
 - [ ] P6.2 Aggregate request/iteration time, scheduler/queue delay, achieved rates, errors, drop reasons and in-flight counts.
   - From P2.2: `setup` goes to the first hop that asks for the connection's setup times. Under a shared pool, that may not be the hop that waited for the connection.
   - From P2.4: decide whether to count the cookies a full jar evicts and the `Set-Cookie` values it ignores. Today nothing counts them.
