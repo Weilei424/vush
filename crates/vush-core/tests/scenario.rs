@@ -173,6 +173,21 @@ fn check_json(request: &mut RequestStep) {
     }];
 }
 
+/// `step`, which also extracts `var` from `source`.
+fn extracting(step: Step, var: &str, source: ExtractSource) -> Step {
+    with(step, |r| {
+        r.extract.push(Extraction {
+            var: var.to_owned(),
+            source,
+        });
+    })
+}
+
+/// `step`, which also extracts `var` from the header `header`.
+fn takes(step: Step, var: &str, header: &str) -> Step {
+    extracting(step, var, ExtractSource::Header(header.to_owned()))
+}
+
 /// Adds an `extract` from a header and one from the JSON body to `request`.
 fn extract(request: &mut RequestStep) {
     request.extract = vec![
@@ -189,45 +204,39 @@ fn extract(request: &mut RequestStep) {
 
 #[test]
 fn each_unsupported_feature_is_refused_at_its_path() {
-    const S: &str = "scenarios[0].steps[0]";
-    let json = || with(get("/a"), check_json);
-    let rows: Vec<(Step, Unsupported, String)> = vec![
-        (
-            json(),
-            Unsupported::JsonChecks,
-            format!("{S}.request.expect.json"),
-        ),
-        (if_step(), Unsupported::If, format!("{S}.if")),
-    ];
-    for (step, feature, path) in rows {
-        assert_eq!(refused(vec![step]), (feature, path));
-    }
+    assert_eq!(
+        refused(vec![if_step()]),
+        (Unsupported::If, "scenarios[0].steps[0].if".to_owned())
+    );
     assert_eq!(
         refused(vec![
             get("/a"),
-            repeat(1, Duration::from_secs(60), vec![json()]),
+            repeat(1, Duration::from_secs(60), vec![if_step()]),
         ]),
         (
-            Unsupported::JsonChecks,
-            "scenarios[0].steps[1].repeat.steps[0].request.expect.json".to_owned()
+            Unsupported::If,
+            "scenarios[0].steps[1].repeat.steps[0].if".to_owned()
         )
     );
 }
 
 #[test]
 fn only_the_first_refusal_in_plan_order_is_reported() {
-    const S: &str = "scenarios[0].steps[0]";
+    let minute = Duration::from_secs(60);
     let all = with(get("/a"), |r| {
         r.expect.body_contains = Some(tpl("ok"));
         check_json(r);
     });
     assert_eq!(
-        refused(vec![all.clone(), if_step()]),
-        (Unsupported::JsonChecks, format!("{S}.request.expect.json"))
+        refused(vec![all.clone(), if_step(), if_step()]),
+        (Unsupported::If, "scenarios[0].steps[1].if".to_owned())
     );
     assert_eq!(
-        refused(vec![if_step(), all]),
-        (Unsupported::If, format!("{S}.if"))
+        refused(vec![all, repeat(1, minute, vec![if_step()]), if_step()]),
+        (
+            Unsupported::If,
+            "scenarios[0].steps[1].repeat.steps[0].if".to_owned()
+        )
     );
 }
 
@@ -243,39 +252,25 @@ fn a_missing_scenario_is_no_scenario() {
 fn refusals_show_their_path_and_no_value() {
     const CANARY: &str = "CANARY";
     const S: &str = "scenarios[0].steps[0]";
-    let rows: Vec<(Step, &str, String)> = vec![
-        (
-            with(get("/a"), |r| {
-                r.expect.body_contains = Some(tpl(CANARY));
-                r.expect.json = vec![JsonAssertion {
-                    path: "$.CANARY".parse().unwrap(),
-                    op: Comparison::Exists(true),
-                }];
-            }),
-            "`expect.json`",
-            format!("{S}.request.expect.json"),
-        ),
-        (
-            Step::If(IfStep {
-                when: Condition::Compare {
-                    var: VarRef::VuId,
-                    op: Comparison::Exists(true),
-                },
-                then: vec![with(get("/a"), |r| {
-                    r.target = RequestTarget::Url(tpl("http://127.0.0.1/CANARY"));
-                })],
-                otherwise: vec![],
-            }),
-            "an `if` step",
-            format!("{S}.if"),
-        ),
-    ];
-    for (step, what, path) in rows {
-        let error = ScenarioRunner::new(plan(None, vec![scenario(vec![step])]), 0).unwrap_err();
-        let text = error.to_string();
-        assert_eq!(text, format!("{path}: {what} can't run yet"));
-        assert!(!text.contains(CANARY), "{text}");
-    }
+    let step = Step::If(IfStep {
+        when: Condition::Compare {
+            var: VarRef::VuId,
+            op: Comparison::Exists(true),
+        },
+        then: vec![with(get("/a"), |r| {
+            r.target = RequestTarget::Url(tpl("http://127.0.0.1/CANARY"));
+            r.expect.body_contains = Some(tpl(CANARY));
+            r.expect.json = vec![JsonAssertion {
+                path: "$.CANARY".parse().unwrap(),
+                op: Comparison::Exists(true),
+            }];
+        })],
+        otherwise: vec![],
+    });
+    let error = ScenarioRunner::new(plan(None, vec![scenario(vec![step])]), 0).unwrap_err();
+    let text = error.to_string();
+    assert_eq!(text, format!("{S}.if: an `if` step can't run yet"));
+    assert!(!text.contains(CANARY), "{text}");
 }
 
 #[test]
@@ -284,6 +279,7 @@ fn a_scenario_with_nothing_unsupported_builds() {
     let steps = vec![
         with(get("/a"), |r| {
             r.expect.body_contains = Some(tpl("ok ${token}"));
+            check_json(r);
         }),
         wait(Duration::from_secs(1)),
         repeat(
@@ -1153,6 +1149,17 @@ fn a_plan_nested_1000_deep_runs_on_a_small_stack() {
     assert_eq!(end, IterationEnd::Completed);
     assert_eq!(reported, [1000]);
     assert_eq!(segments, Some(3004));
+}
+
+/// `step` with a retry of 2 attempts and a `backoff` between them.
+fn twice(step: Step, backoff: Duration) -> Step {
+    with(step, |r| {
+        r.retry = Some(RetryPolicy {
+            attempts: 2,
+            backoff,
+            allow_non_idempotent: false,
+        });
+    })
 }
 
 /// `step` with a retry of 3 attempts and a `backoff` between them.
