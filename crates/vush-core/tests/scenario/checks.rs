@@ -19,6 +19,11 @@ fn looks_for(text: &str) -> Step {
 /// A runner of `steps` whose `vu_setup` extracts each of `names`, so a step
 /// may read them. The runner runs no hook.
 fn reading(names: &[&str], steps: Vec<Step>) -> ScenarioRunner {
+    reading_within(names, ResourceLimits::default().max_variable_size, steps)
+}
+
+/// The same, with the scenario's `max_variable_size` at `limit`.
+fn reading_within(names: &[&str], limit: ByteSize, steps: Vec<Step>) -> ScenarioRunner {
     let hook = with(get("/hook"), |r| {
         r.extract = names
             .iter()
@@ -30,6 +35,7 @@ fn reading(names: &[&str], steps: Vec<Step>) -> ScenarioRunner {
     });
     let mut found = scenario(steps);
     found.vu_setup = vec![hook];
+    found.limits.max_variable_size = limit;
     ScenarioRunner::new(plan(None, vec![found]), 0).unwrap()
 }
 
@@ -612,6 +618,132 @@ fn a_variable_too_deep_or_not_finite_is_unset() {
     }
 }
 
+/// A body value nested 128 levels, the most the reader takes, against a
+/// variable nested as deep: equal, and unequal only at the innermost level,
+/// so a full comparison goes as deep as it ever can.
+#[test]
+fn a_full_comparison_goes_128_levels_deep() {
+    let lists = |inner: &str| format!(r#"{}"{inner}"{}"#, "[".repeat(128), "]".repeat(128));
+    let objects =
+        |inner: &str| format!(r#"{}"{inner}"{}"#, r#"{"a":"#.repeat(128), "}".repeat(128));
+    let mut list = s("x");
+    let mut object = s("x");
+    for _ in 0..128 {
+        list = JsonValue::Array(vec![list]);
+        object = JsonValue::Object(vec![("a".to_owned(), object)]);
+    }
+    let json = Some(StepFailure::Json);
+    let rows = [
+        ("lists, equal", lists("x"), &list, None, json),
+        ("lists, unequal", lists("y"), &list, json, None),
+        ("objects, equal", objects("x"), &object, None, json),
+        ("objects, unequal", objects("y"), &object, json, None),
+    ];
+    for (case, text, x, equal, unequal) in rows {
+        for (op, failure) in [(equals("${x}"), equal), (not_equals("${x}"), unequal)] {
+            let runner = reading(&["x"], vec![json_check("$", op)]);
+            let mut user = user(&[("x", x.clone())]);
+            assert_eq!(
+                judged_as(&runner, body(&text), &mut user),
+                failure,
+                "{case}"
+            );
+        }
+    }
+}
+
+/// A list or object compared in full is copied only when its text, as the
+/// body sent it, fits the scenario's `max_variable_size`. A check that
+/// doesn't compare one in full has no size limit.
+#[test]
+fn a_full_comparison_keeps_to_max_variable_size() {
+    let text = r#"{"o":{"a":1},"s":"abcdef"}"#;
+    // `{"a":1}` is 7 bytes.
+    let o = JsonValue::Object(vec![("a".to_owned(), int(1))]);
+    let json = Some(StepFailure::Json);
+    let rows = [
+        (7, "$.o", equals("${o}"), None),
+        (7, "$.o", not_equals("${o}"), json),
+        (6, "$.o", equals("${o}"), json),
+        (6, "$.o", not_equals("${o}"), json),
+        (1, "$.o", Comparison::Exists(true), None),
+        (1, "$.s", equals("abcdef"), None),
+    ];
+    for (row, (size, path, op, failure)) in rows.into_iter().enumerate() {
+        let runner = reading_within(&["o"], ByteSize(size), vec![json_check(path, op)]);
+        let mut user = user(&[("o", o.clone())]);
+        assert_eq!(
+            judged_as(&runner, body(text), &mut user),
+            failure,
+            "row {row}"
+        );
+    }
+}
+
+/// A response list or object against a scalar is not equal, and is never
+/// read in full, so neither a value in it that can't be held nor its size
+/// matters.
+#[test]
+fn a_list_or_object_against_a_scalar_is_never_read_in_full() {
+    let one = JsonNumber::Int(1);
+    let unheld = r#"{"o":{"a":1e999}}"#;
+    let half = r#"{"l":["\ud800"]}"#;
+    let json = Some(StepFailure::Json);
+    let rows = [
+        (
+            unheld,
+            "$.o",
+            Comparison::NotEquals(Scalar::Number(one)),
+            None,
+        ),
+        (unheld, "$.o", equals_number(one), json),
+        (unheld, "$.o", Comparison::Exists(true), None),
+        (unheld, "$.o", Comparison::Exists(false), json),
+        (half, "$.l", not_equals("x"), None),
+        (half, "$.l", equals("x"), json),
+        (
+            r#"{"o":{"a":"abcdef"}}"#,
+            "$.o",
+            Comparison::NotEquals(Scalar::Number(one)),
+            None,
+        ),
+    ];
+    for (row, (text, path, op, failure)) in rows.into_iter().enumerate() {
+        let runner = reading_within(&[], ByteSize(1), vec![json_check(path, op)]);
+        assert_eq!(
+            judged_as(&runner, body(text), &mut user(&[])),
+            failure,
+            "row {row}"
+        );
+    }
+}
+
+/// Checks and extractions on the same paths, and check paths that overlap,
+/// each get their own answer from the step's one read of the body.
+#[test]
+fn a_check_and_an_extraction_can_share_a_path() {
+    let step = json_check("$", Comparison::Exists(true));
+    let step = checking(step, "$.a.b", equals_number(JsonNumber::Int(7)));
+    let step = checking(step, "$.a", Comparison::NotEquals(Scalar::Null));
+    let step = extracting(step, "b", ExtractSource::JsonPath("$.a.b".parse().unwrap()));
+    let step = takes(step, "etag", "ETag");
+    let step = extracting(step, "a", ExtractSource::JsonPath("$.a".parse().unwrap()));
+    let a = JsonValue::Object(vec![("b".to_owned(), int(7))]);
+    // `{"b":7}` is 7 bytes.
+    let rows = [
+        (7, None, [Some(int(7)), Some(s("new")), Some(a)]),
+        (6, Some(StepFailure::Extract), [None, None, None]),
+    ];
+    for (size, failure, after) in rows {
+        let runner = reading_within(&[], ByteSize(size), vec![step.clone()]);
+        let mut user = user(&[("etag", s("old"))]);
+        let reply = answer(200, &[("etag", "new")], r#"{"a":{"b":7}}"#);
+        assert_eq!(judged_as(&runner, reply, &mut user), failure, "{size}");
+        let kept = ["b", "etag", "a"].map(|name| user.variables.get(name).cloned());
+        assert_eq!(kept, after, "{size}");
+    }
+}
+
 /// Task 1's `a_dropped_response_fails_body_contains_as_deadline`, with a
 /// JSON check: the step drops its `503` for a retry and finds no time left,
 /// so it has no body to check.
@@ -641,12 +773,18 @@ fn no_check_shows_a_secret() {
     let text = r#"{"s":"CANARY-body CANARY-var","t":"CANARY-expected"}"#;
     let passing = contains(json_check("$.s", has("${v}")), "${v}");
     let passing = checking(passing, "$.t", equals("CANARY-expected"));
-    let failing = json_check("$.s", equals("CANARY-expected"));
-    let runner = reading(&["v"], vec![passing, failing]);
+    // One fails on an expected value, and the last on a variable.
+    let failing = with(json_check("$.s", equals("CANARY-expected")), |r| {
+        r.required = false;
+    });
+    let failing_on_var = json_check("$.t", has("${v}"));
+    let runner = reading(&["v"], vec![passing, failing, failing_on_var]);
     let mut user = user(&[("v", s("CANARY-var"))]);
-    let replies = vec![body(text), body(text)];
+    let replies = vec![body(text), body(text), body(text)];
     let (fake, end, reports) = run_user(&runner, replies, &mut user);
-    assert_eq!(failures(&reports), [None, Some(StepFailure::Json)]);
+    let json = Some(StepFailure::Json);
+    assert_eq!(failures(&reports), [None, json, json]);
+    assert_eq!(ending(end.clone()), Some((2, StepFailure::Json)));
     let shown = format!(
         "{reports:?} {end:?} {:?} {:?} {runner:?}",
         user.variables,
