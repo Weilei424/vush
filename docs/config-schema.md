@@ -359,7 +359,7 @@ A step's checks run in this order, and the first that fails gives the category. 
 
 A step with no JSON check and no JSON extraction never reads the body as JSON. A step that fails at any of these clears every variable it extracts.
 
-Every template in `expect` (`body_contains` and the values of `equals`, `not_equals` and `contains`) is filled before the request is sent, with the variables as they were before the step, since the step's own `extract` writes after the checks. A name with no value fails the step as `unset_variable`: nothing is sent, and the step's variables are cleared. Every retry is judged against the same filled values.
+Every template in `expect` (`body_contains` and the values of `equals`, `not_equals` and `contains`) is filled before the request is sent, with the variables as they were before the step, since the step's own `extract` writes after the checks. A name with no value fails the step as `unset_variable`: nothing is sent, and the step's variables are cleared. The values are filled once, before the first attempt, and the step is judged once, on its last attempt's response.
 
 How the body's state decides each check:
 
@@ -440,7 +440,7 @@ Comparisons are typed, and nothing is converted. In `expect.json`, a failed comp
 
 - **Equal** means the same type and the same value. `null`, `true` and `false` each equal only themselves. Different types are never equal: `"5"` and `5`, `0` and `false`, `null` and `""`.
 - **`not_equals`** is the exact opposite of `equals` wherever `equals` is judged. Where the table says fails, both fail.
-- **Numbers** compare by value, exactly, across integers and fractions: `1`, `1.0` and `1e0` are equal, `-0.0` equals `0`, and `9007199254740993` is greater than `9007199254740992.0`. No integer is rounded to compare. A number with a fraction or an exponent is read as the nearest `f64`, in the body as in the file, so `0.1` equals `0.1`, and `1e-400` reads as `0`.
+- **Numbers** compare by value, exactly, across integers and fractions: `1`, `1.0` and `1e0` are equal, `-0.0` equals `0`, and `9007199254740993` is greater than `9007199254740992.0`. No integer is rounded to compare. A number with a fraction or an exponent is read as the nearest `f64`, however many digits it has, in the body as in the file, so `0.1` equals `0.1`, and `1e-400` reads as `0`.
 - **Strings** compare as text after their escapes are read, so `"\u0041"` equals `"A"`. Letter case counts, and there is no Unicode normalization: `é` as one character isn't `e` plus a combining accent.
 - **`contains`** passes when the string holds the text. An empty text passes for any string, and the table decides every other value. It never looks inside a list for an item.
 - **What can't be held** is an integer outside 64 bits, a number too large for a finite `f64`, and a string with half of a surrogate pair.
