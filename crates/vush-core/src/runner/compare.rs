@@ -150,7 +150,9 @@ fn order_to(seen: Seen<'_>, bound: JsonNumber) -> Option<Ordering> {
 /// because one is NaN. The pairs are the items at the same place in two
 /// lists and the values of the same key in two objects, whether or not
 /// the lengths or the keys match, and a pair that differs doesn't stop the
-/// search, so where a NaN sits doesn't change the answer.
+/// search, so where a paired NaN sits doesn't change the answer. A NaN with
+/// no partner, past the end of the shorter list or under a key the other
+/// object lacks, is never compared.
 fn equal(a: &JsonValue, b: &JsonValue) -> Option<bool> {
     match (a, b) {
         (JsonValue::Null, JsonValue::Null) => Some(true),
