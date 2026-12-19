@@ -348,7 +348,46 @@ Retries are off unless you add a `retry` block. An attempt is retried when it en
 |---|---|---|
 | `status` | an integer, or a list of integers | Each code is from 100 to 599, and a list can't be empty. If absent, any 2xx or 3xx status passes, so a 4xx or 5xx response fails the step |
 | `body_contains` | template | The response body must contain this text |
-| `json` | list of `{ path: <JSON path>, <comparison> }` | Each entry checks one value in a JSON response body |
+| `json` | list of `{ path: <JSON path>, <comparison> }` | Each entry checks one value in a JSON response body, with a [comparison](#comparisons) |
+
+A step's checks run in this order, and the first that fails gives the category. Nothing after it runs.
+
+1. **Status.**
+2. **`body_contains`**, which fails as `body_contains`.
+3. **Each `json` check**, in the order written, which fails as `json`.
+4. **`extract`**, as described under [`extract`](#extract).
+
+A step with no JSON check and no JSON extraction never reads the body as JSON. A step that fails at any of these clears every variable it extracts.
+
+Every template in `expect` (`body_contains` and the values of `equals`, `not_equals` and `contains`) is filled before the request is sent, with the variables as they were before the step, since the step's own `extract` writes after the checks. A name with no value fails the step as `unset_variable`: nothing is sent, and the step's variables are cleared. Every retry is judged against the same filled values.
+
+How the body's state decides each check:
+
+| The body | `body_contains` | A `json` check | A JSON extraction |
+|---|---|---|---|
+| Whole, and JSON | searched | judged | taken |
+| Whole, not JSON (an empty body included) | searched | `json` | `extract` |
+| Cut at `max_response_size` | passes if the text is in the kept part, else `truncated` | `truncated` | `truncated` |
+| Still compressed, not cut | `body_contains` | `json` | `extract` |
+| Still compressed and cut | `truncated` | `truncated` | `truncated` |
+| None kept (the step was cut short by a `repeat`'s deadline) | `deadline` | `deadline` | `deadline` |
+
+"Still compressed" is a body whose `Content-Encoding` names a coding other than `identity` that Vush didn't decode (see [`extract`](#extract) and [Compression](#compression)). "Not JSON" is invalid UTF-8 or JSON, anything but whitespace after the document, or nesting past 128 levels.
+
+**`body_contains`:**
+
+- It passes when the body holds those exact bytes. Letter case counts and nothing is trimmed. The body is the one Vush kept, decoded when `http.decompress` decoded it, and it doesn't have to be UTF-8.
+- An empty text passes whenever the body can be searched, a whole body or a cut one. The table above still decides the other states, so an empty text on a compressed body, or with no body kept, fails as the table says.
+- The search takes time linear in the body's length plus the text's, whatever the bytes.
+- A cut body passes when the text is in the kept part, and fails as `truncated` otherwise, since the rest might have held it.
+
+**`json`:**
+
+- When a step has a JSON check, the body is read once, with the paths of every JSON check and JSON extraction of the step. The extractions take their values from that read, with the rules under [`extract`](#extract) unchanged. A step with JSON extractions and no JSON check reads as before.
+- A check stores nothing, so `max_variable_size` doesn't apply to it, except to the one copy of a list or object compared in full with a variable (see [Comparisons](#comparisons)). A check on a list or object, such as `exists: true`, never copies it.
+- A cut body fails every JSON check as `truncated`, even when the value came before the cut. A compressed or non-JSON body fails as `json`, even for `exists: false`.
+
+A step a `repeat`'s deadline cut short that would fail fails as `deadline`, and a step that passed stays passed.
 
 #### `extract`
 
@@ -357,7 +396,7 @@ Retries are off unless you add a `retry` block. An attempt is retried when it en
 - `json_path: <JSON path>`: a value from a JSON response body
 - `header: <name>`: a response header
 
-Where the value is written depends on where the step runs (see [Variables](#variables)). Extraction runs last, after the status check, and reads the step's final response. A header on a redirect that was followed can't be extracted.
+Where the value is written depends on where the step runs (see [Variables](#variables)). Extraction runs last, after the checks, and reads the step's final response. A header on a redirect that was followed can't be extracted.
 
 - **A header:** the value of the first header with that name, in any letter case. It must be UTF-8, and it becomes a string. An empty value is a value. The name is an HTTP token of at most 65,535 bytes, as in `headers` (see [`request`](#request)), but unlike there it can name a header the client sets, such as `Content-Length`.
 - **A JSON path:** the value at the path, with its type: a string, a number, a boolean, a list, an object or `null`. A `null` is stored, but using it as text later fails the step as `unset_variable`. Body text is read as one JSON document in UTF-8, only whitespace (spaces, tabs and line breaks) may come before or after it, and a byte-order mark at the start is skipped. `Content-Type` isn't checked. If a key repeats, the last one is used, but a list or object is kept whole only when every number, string and key in it can be kept, even one under a key that repeats later. So for `{"token":1e999,"token":"ok"}`, `$.token` gives `"ok"`, and `$` fails as `extract`. A body nested more than 128 levels deep isn't read as JSON.
@@ -385,6 +424,32 @@ A comparison is exactly one of these keys. It is used in `expect.json` and in `w
 | `equals`, `not_equals` | a string, number, boolean or `null` | the value is equal, or not equal, to this |
 | `gt`, `gte`, `lt`, `lte` | a number | the value is greater than, greater than or equal to, less than, or less than or equal to this |
 | `contains` | a string | the value contains this text |
+
+The rules below are for `expect.json`, where a comparison is judged against the value at a path. A comparison in a `when` condition is judged against a variable, and what a missing variable means there is decided with [`if`](#if), which can't run yet.
+
+Comparisons are typed, and nothing is converted. In `expect.json`, a failed comparison fails the step as `json`:
+
+| The value at the path | `exists: true` | `exists: false` | `equals` / `not_equals` | `gt` `gte` `lt` `lte` | `contains` |
+|---|---|---|---|---|---|
+| Nothing there | fails | passes | fails | fails | fails |
+| `null` or a boolean | passes | fails | compared | fails | fails |
+| A number that can be held | passes | fails | compared by value | compared by value | fails |
+| A string | passes | fails | compared | fails | searched |
+| A list or an object | passes | fails | not equal to a scalar; compared in full with a whole `"${x}"` list or object | fails | fails |
+| A number or string that can't be held | passes | fails | fails | fails | fails |
+
+- **Equal** means the same type and the same value. `null`, `true` and `false` each equal only themselves. Different types are never equal: `"5"` and `5`, `0` and `false`, `null` and `""`.
+- **`not_equals`** is the exact opposite of `equals` wherever `equals` is judged. Where the table says fails, both fail.
+- **Numbers** compare by value, exactly, across integers and fractions: `1`, `1.0` and `1e0` are equal, `-0.0` equals `0`, and `9007199254740993` is greater than `9007199254740992.0`. No integer is rounded to compare. A number with a fraction or an exponent is read as the nearest `f64`, in the body as in the file, so `0.1` equals `0.1`, and `1e-400` reads as `0`.
+- **Strings** compare as text after their escapes are read, so `"\u0041"` equals `"A"`. Letter case counts, and there is no Unicode normalization: `é` as one character isn't `e` plus a combining accent.
+- **`contains`** passes when the string holds the text. An empty text passes for any string, and the table decides every other value. It never looks inside a list for an item.
+- **What can't be held** is an integer outside 64 bits, a number too large for a finite `f64`, and a string with half of a surrogate pair.
+
+**Values from variables.** A whole `"${x}"` in `equals` or `not_equals` keeps the variable's type: a number compares as a number, a boolean as a boolean, and `null` as `null`. Everything else is text: a template with any other text, such as `"Bearer ${t}"`, and every `contains` and `body_contains`. Values become text as described under [Variables](#variables), and a `null` there fails the step as `unset_variable`.
+
+A whole `"${x}"` holding a list or object compares in full: a list's items equal in order, and an object's keys the same with equal values in any order. A repeated key in the response counts once, the last one. A list or object that can't be kept, because a number, string or key in it can't be held (even one under a key that repeats later, as in `{"a":1e999,"a":1}`), fails `equals` and `not_equals` alike as `json`. The response's value is copied for this only when its text, as the response sent it, fits `max_variable_size`. A larger one fails the check as `json`. Against a response scalar, a list or object is simply not equal, and a response list or object against a scalar is not equal and is never read in full.
+
+A whole `"${x}"` nested past 128 levels, or holding a number that isn't finite, fails as `unset_variable`, so comparing can't overflow the stack or meet a NaN. Only a library caller can set one.
 
 ### `wait`
 
