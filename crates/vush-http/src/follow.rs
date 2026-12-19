@@ -29,6 +29,34 @@ fn about_the_body(name: &str) -> bool {
             .any(|dropped| name.eq_ignore_ascii_case(dropped))
 }
 
+/// Whether `location`, a redirect's `Location`, writes its authority empty
+/// as the URL parser reads it. The parser drops the leading and trailing C0
+/// control characters and spaces, and every tab, LF and CR. Then, wherever
+/// it takes the host from the text, after an `http:` or `https:` in any
+/// letter case or at the start of one without a scheme, it skips the whole
+/// run of `/` and `\` and reads the next segment as the host. So with three
+/// or more, the authority between the first two and the next is empty, and
+/// `http:///evil.com/x` or `\\\evil.com` would go to `evil.com`, a host the
+/// `Location` never named. The check on the resolved target can't see this,
+/// because by then the parser has found a host. Two, as in `//evil.com`,
+/// name the host. A `Location` with another scheme is left to the scheme
+/// check. `prepare` checks a request's URL the same way before parsing it.
+fn empty_authority(location: &str) -> bool {
+    let text: String = location
+        .trim_matches(|c: char| c <= ' ')
+        .chars()
+        .filter(|c| !matches!(c, '\t' | '\n' | '\r'))
+        .collect();
+    let rest = ["http:", "https:"]
+        .iter()
+        .find(|scheme| {
+            text.get(..scheme.len())
+                .is_some_and(|start| start.eq_ignore_ascii_case(scheme))
+        })
+        .map_or(text.as_str(), |scheme| &text[scheme.len()..]);
+    rest.chars().take_while(|c| matches!(c, '/' | '\\')).count() >= 3
+}
+
 fn invalid(message: &'static str) -> Failure {
     Failure {
         kind: FailureKind::InvalidRedirect,
@@ -64,6 +92,9 @@ pub(crate) fn follow(
         return Err(invalid(text::REDIRECT_MANY_LOCATIONS));
     }
     let location = std::str::from_utf8(location).map_err(|_| invalid(text::REDIRECT_UNPARSABLE))?;
+    if empty_authority(location) {
+        return Err(invalid(text::REDIRECT_NO_HOST));
+    }
 
     // A request that was sent always rebuilds, so a failure here is not expected.
     let sent = request_url(request).map_err(|failure| invalid(failure.message))?;
@@ -391,6 +422,45 @@ mod tests {
             assert_eq!(failure.kind, FailureKind::InvalidRedirect, "{message}");
             assert_eq!(failure.stage, FailureStage::Prepare, "{message}");
             assert_eq!(failure.message, message);
+        }
+    }
+
+    /// Codex's case. The parser skips the whole run of `/` and `\` before a
+    /// `Location`'s authority, after dropping tabs, LFs and CRs, so with
+    /// three or more the authority written is empty, and the parser would
+    /// read the next segment as the host. That fails as having no host,
+    /// before it is resolved. Two, or a path, is followed as before.
+    #[test]
+    fn a_location_with_an_empty_authority_has_no_host() {
+        let mut request = base("GET");
+        request.url = RequestUrl::Absolute("http://api.test/a/b".to_owned());
+        for location in [
+            "http:///evil.com/x",
+            "HTTP:///evil.com",
+            "https:///evil.com",
+            r"http:\\\evil.com",
+            r"http:/\/evil.com",
+            "http:/\t//evil.com",
+            r"\\\evil.com",
+            r"/\/evil.com",
+            "///evil.com/x",
+        ] {
+            let failure = follow(&request, &located(302, location)).unwrap_err();
+            assert_eq!(failure, invalid(text::REDIRECT_NO_HOST), "{location:?}");
+        }
+        let cases = [
+            ("http://evil.com/x", "http://evil.com/x"),
+            ("//evil.com/x", "http://evil.com/x"),
+            ("/x", "http://api.test/x"),
+            ("x", "http://api.test/a/x"),
+            ("?q", "http://api.test/a/b?q"),
+            ("/a///b", "http://api.test/a///b"),
+            ("http:x", "http://api.test/a/x"),
+            ("https:evil.com/x", "https://evil.com/x"),
+        ];
+        for (location, want) in cases {
+            let got = next(&request, &located(302, location));
+            assert_eq!(url_of(&got), want, "{location:?}");
         }
     }
 
