@@ -9,9 +9,9 @@ use std::time::Duration;
 
 use rustls::RootCertStore;
 use vush_core::plan::{
-    Body, ClosedStop, ClosedVusLoad, Expect, ExtractSource, Extraction, HttpSettings, HttpVersion,
-    JsonTemplate, LoadModel, PlanDraft, RepeatStep, RequestStep, RequestTarget, ResourceLimits,
-    Scenario, StatePolicy, Step, Template, WorkloadPlan,
+    Body, ClosedStop, ClosedVusLoad, Comparison, Expect, ExtractSource, Extraction, HttpSettings,
+    HttpVersion, JsonAssertion, JsonTemplate, LoadModel, PlanDraft, RepeatStep, RequestStep,
+    RequestTarget, ResourceLimits, Scalar, Scenario, StatePolicy, Step, Template, WorkloadPlan,
 };
 use vush_core::protocol::http::HttpExecutor;
 use vush_core::protocol::{
@@ -23,7 +23,7 @@ use vush_core::runner::{
 };
 
 use crate::common::{
-    BULK, Frozen, MIB, NO_DIR, RealClock, executor, expire, limited, method, reply, settings,
+    BULK, Frozen, MIB, NO_DIR, RealClock, executor, expire, gzip, limited, method, reply, settings,
     spawn_auto, spawn_h1, spawn_silent_after_head, until,
 };
 
@@ -683,6 +683,138 @@ async fn an_encoded_body_gives_no_token_on_the_wire() {
     assert_eq!(step, reports[1].step);
     assert_eq!(failure, StepFailure::UnsetVariable);
     assert!(user.variables.get("token").is_none());
+}
+
+/// An optional request step to `url` with the checks given.
+fn checked(url: String, body_contains: Option<&str>, json: Vec<JsonAssertion>) -> Step {
+    let mut step = request("GET", url);
+    step.required = false;
+    step.expect.body_contains = body_contains.map(template);
+    step.expect.json = json;
+    Step::Request(Box::new(step))
+}
+
+fn assertion(path: &str, op: Comparison) -> JsonAssertion {
+    JsonAssertion {
+        path: path.parse().unwrap(),
+        op,
+    }
+}
+
+/// Runs `steps` once as user 1 and returns each step's failure.
+async fn failures_of(executor: &vush_http::Executor, steps: Vec<Step>) -> Vec<Option<StepFailure>> {
+    let runner = runner(steps);
+    let mut user = UserState::new(executor.new_session());
+    let mut reports = Vec::new();
+    let end = run_as(
+        &runner,
+        executor,
+        &mut user,
+        1,
+        0,
+        &Variables::new(),
+        &mut reports,
+    )
+    .await;
+    assert_eq!(end, IterationEnd::Completed);
+    failures(&reports)
+}
+
+fn decoding(decompress: bool, limit: u64) -> vush_http::Executor {
+    let settings = HttpSettings {
+        decompress,
+        ..settings(HttpVersion::Http1, limit)
+    };
+    vush_http::Executor::with_roots(
+        &settings,
+        &ResourceLimits::default(),
+        Path::new(NO_DIR),
+        RootCertStore::empty(),
+    )
+    .unwrap()
+}
+
+/// Checks judge the decoded body when `decompress` is on, and the raw gzip
+/// bytes when it is off.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_decoded_body_passes_its_checks_on_the_wire() {
+    let addr = spawn_h1(|_| async {
+        reply(
+            200,
+            &[("content-encoding", "gzip")],
+            gzip(br#"{"ok":true,"msg":"hello"}"#),
+        )
+    })
+    .await;
+    let url = format!("http://{addr}/");
+    let ok = || vec![assertion("$.ok", Comparison::Equals(Scalar::Bool(true)))];
+    let steps = || {
+        vec![
+            checked(url.clone(), Some("hello"), ok()),
+            checked(url.clone(), None, ok()),
+        ]
+    };
+    assert_eq!(
+        failures_of(&decoding(true, MIB), steps()).await,
+        [None, None]
+    );
+    assert_eq!(
+        failures_of(&decoding(false, MIB), steps()).await,
+        [Some(StepFailure::BodyContains), Some(StepFailure::Json)]
+    );
+}
+
+/// With a 16-byte limit the first 16 bytes are kept. `early` is in them,
+/// `late` is not, and a JSON check can't be judged on a cut body.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cut_body_fails_late_checks_on_the_wire() {
+    let body = format!(r#"{:<64}late"#, r#"{"a":"early"}"#);
+    assert_eq!(body.len(), 68);
+    let addr = spawn_h1(move |_| {
+        let body = body.clone();
+        async move { reply(200, &[], body) }
+    })
+    .await;
+    let url = format!("http://{addr}/");
+    let steps = vec![
+        checked(url.clone(), Some("early"), vec![]),
+        checked(url.clone(), Some("late"), vec![]),
+        checked(url, None, vec![assertion("$.a", Comparison::Exists(true))]),
+    ];
+    assert_eq!(
+        failures_of(&limited(HttpVersion::Http1, 16), steps).await,
+        [
+            None,
+            Some(StepFailure::Truncated),
+            Some(StepFailure::Truncated)
+        ]
+    );
+}
+
+/// A login checks its answer and extracts a token, and the next request
+/// sends it and checks the echo of its own header.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_login_flow_checks_its_responses_on_the_wire() {
+    let addr = spawn_h1(|request| {
+        let answer = if request.uri().path() == "/login" {
+            reply(200, &[], r#"{"ok":true,"token":"t-1"}"#)
+        } else {
+            reply(200, &[], header_of(&request, "authorization"))
+        };
+        async move { answer }
+    })
+    .await;
+    let mut login = request("POST", format!("http://{addr}/login"));
+    login.expect.json = vec![assertion("$.ok", Comparison::Equals(Scalar::Bool(true)))];
+    login.extract = vec![extract_json("token", "$.token")];
+    let mut me = request("GET", format!("http://{addr}/me"));
+    me.headers = vec![("Authorization".to_owned(), template("Bearer ${token}"))];
+    me.expect.body_contains = Some(template("Bearer ${token}"));
+    let steps = vec![Step::Request(Box::new(login)), Step::Request(Box::new(me))];
+    assert_eq!(
+        failures_of(&executor(HttpVersion::Http1), steps).await,
+        [None, None]
+    );
 }
 
 // ---- Values too deep where they are placed ----
