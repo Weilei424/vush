@@ -357,7 +357,11 @@ fn is_scheme(text: &str) -> bool {
 /// Checks a URL, the `url` of a request or the `base_url` when `is_base`.
 /// Only the literal text before the first `${` is read, and the whole value
 /// when it has no reference. An empty value has no parts and is literal too,
-/// so it fails the scheme check. The authority, where a user name or
+/// so it fails the scheme check. A value with a reference fails it when its
+/// literal start can no longer become `http://` or `https://`, which the URL
+/// sent must start with, so a broken `://`, such as `http:\\` or one with a
+/// tab inside, is refused here and not only when it is sent. The authority,
+/// where a user name or
 /// password would be, is read as the URL parser reads it in `http` and
 /// `https` URLs: every tab, LF and CR after the `://` is dropped, every `/`
 /// and `\` right after the `://` is then skipped, and it ends at the next
@@ -372,7 +376,15 @@ pub(super) fn url(template: &Template, is_base: bool, at: &At<'_>, errors: &mut 
             && !scheme.eq_ignore_ascii_case("http")
             && !scheme.eq_ignore_ascii_case("https")
     });
-    let not_http = whole_literal && !has_http_scheme_prefix(prefix);
+    let can_still_be_http = || {
+        ["http://", "https://"].iter().any(|scheme| {
+            scheme
+                .as_bytes()
+                .get(..prefix.len())
+                .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
+        })
+    };
+    let not_http = !has_http_scheme_prefix(prefix) && (whole_literal || !can_still_be_http());
     if other_scheme || not_http {
         push(errors, at, PlanErrorKind::UnsupportedScheme);
     }
