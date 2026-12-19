@@ -4,7 +4,7 @@ mod common;
 
 use common::example_block;
 use vush_config::{Format, parse};
-use vush_core::plan::{Body, JsonNumber, JsonTemplate, Step, WorkloadPlan};
+use vush_core::plan::{Body, Comparison, JsonNumber, JsonTemplate, Scalar, Step, WorkloadPlan};
 
 #[test]
 fn aliases_and_merge_keys_equal_the_written_out_json() {
@@ -125,6 +125,28 @@ fn both_formats_agree_on_numbers() {
             ("f".to_owned(), number(JsonNumber::Int(0))),
         ])
     );
+}
+
+/// Codex's first review of P3.3. Rust's parser stops reading an exponent at
+/// about 655,360, so `0.`, 699,999 zeros and `1e700000`, which is exactly
+/// 1, read as 0 in a test file. Both formats read it as 1 now.
+#[test]
+fn a_long_number_reads_exactly_in_both_formats() {
+    let number = format!("0.{}1e700000", "0".repeat(699_999));
+    let yaml = format!(
+        "schema_version: 1\nname: n\nbase_url: \"http://localhost\"\nscenarios:\n  - name: s\n    load: {{model: closed_vus, vus: 1, duration: 1s}}\n    steps:\n      - request:\n          method: GET\n          path: /\n          expect:\n            json:\n              - {{path: $.n, equals: {number}}}\n"
+    );
+    let json = format!(
+        r#"{{"schema_version": 1, "name": "n", "base_url": "http://localhost", "scenarios": [{{"name": "s", "load": {{"model": "closed_vus", "vus": 1, "duration": "1s"}}, "steps": [{{"request": {{"method": "GET", "path": "/", "expect": {{"json": [{{"path": "$.n", "equals": {number}}}]}}}}}}]}}]}}"#
+    );
+    let one = Comparison::Equals(Scalar::Number(JsonNumber::Float(1.0)));
+    for (text, format) in [(yaml, Format::Yaml), (json, Format::Json)] {
+        let plan = parse(&text, format).unwrap_or_else(|e| panic!("{format:?}: {e:?}"));
+        let Step::Request(request) = &plan.scenarios()[0].steps[0] else {
+            panic!("a request");
+        };
+        assert_eq!(request.expect.json[0].op, one, "{format:?}");
+    }
 }
 
 #[test]
