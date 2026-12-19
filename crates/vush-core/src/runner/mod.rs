@@ -2,6 +2,7 @@
 
 mod attempt;
 mod build;
+mod check;
 mod extract;
 mod failure;
 mod inputs;
