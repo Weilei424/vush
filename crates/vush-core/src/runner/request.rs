@@ -8,6 +8,7 @@ use crate::protocol::http::{HttpBody, HttpExecutor, HttpRequest, RequestUrl};
 use crate::protocol::{JsonValue, Outcome, StepRecord};
 
 use super::check::{Checks, judge};
+use super::compare::Expected;
 use super::failure::StepFailure;
 use super::inputs::{Iteration, Variables};
 use super::render::{self, Unset, Values};
@@ -20,11 +21,11 @@ use super::step::{StepPolicy, StepResult, Timer, run_step};
 /// record and why it failed, if it did. The response is dropped before it
 /// returns.
 ///
-/// The whole request, and the text its checks look for, is built before the
-/// first attempt, and every retry sends that same request and is judged
-/// against that same text. When a reference in either has no value, the
-/// step fails as `unset_variable`: nothing is sent, and there is no record.
-/// So a check reads the variables as they were before the step.
+/// The whole request, and the values its checks expect, are built before
+/// the first attempt, so a check reads the variables as they were before
+/// the step. Every retry sends that same request and is judged against
+/// those same values. When a reference in either has no value, the step
+/// fails as `unset_variable`: nothing is sent, and there is no record.
 ///
 /// A step whose status passed is then judged by its body checks, and takes
 /// its `extract` values from the last attempt's response once they pass.
@@ -119,11 +120,11 @@ fn write_or_clear(
 /// `base_url`, which only a `path` joins to, so a missing value in it fails
 /// no other step. A `path` always has a `base`: the plan requires a
 /// `base_url` for one.
-fn build(
-    step: &RequestStep,
+fn build<'s>(
+    step: &'s RequestStep,
     base: Option<&Template>,
     values: &Values<'_>,
-) -> Result<(HttpRequest, Checks), Unset> {
+) -> Result<(HttpRequest, Checks<'s>), Unset> {
     let url = match &step.target {
         RequestTarget::Url(url) => RequestUrl::Absolute(render::url(url, values)?),
         RequestTarget::Path(path) => RequestUrl::Joined {
@@ -154,6 +155,12 @@ fn build(
             .as_ref()
             .map(|text| render::text(text, values))
             .transpose()?,
+        json: step
+            .expect
+            .json
+            .iter()
+            .map(|check| Ok((&check.path, Expected::fill(&check.op, values)?)))
+            .collect::<Result<_, Unset>>()?,
     };
     Ok((request, checks))
 }
