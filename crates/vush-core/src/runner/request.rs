@@ -7,7 +7,7 @@ use crate::plan::{Body, Extraction, RequestStep, RequestTarget, StatusMatch, Tem
 use crate::protocol::http::{HttpBody, HttpExecutor, HttpRequest, RequestUrl};
 use crate::protocol::{JsonValue, Outcome, StepRecord};
 
-use super::extract::extract;
+use super::check::{Checks, judge};
 use super::failure::StepFailure;
 use super::inputs::{Iteration, Variables};
 use super::render::{self, Unset, Values};
@@ -20,13 +20,14 @@ use super::step::{StepPolicy, StepResult, Timer, run_step};
 /// record and why it failed, if it did. The response is dropped before it
 /// returns.
 ///
-/// The whole request is built before the first attempt, and every retry
-/// sends that same request. When a reference in it has no value, the step
-/// fails as `unset_variable`: nothing is sent, and there is no record.
+/// The whole request, and the text its checks look for, is built before the
+/// first attempt, and every retry sends that same request and is judged
+/// against that same text. When a reference in either has no value, the
+/// step fails as `unset_variable`: nothing is sent, and there is no record.
+/// So a check reads the variables as they were before the step.
 ///
-/// A step whose status passed then takes its `extract` values from the last
-/// attempt's response. With no response kept to take them from, it fails as
-/// `extract`.
+/// A step whose status passed is then judged by its body checks, and takes
+/// its `extract` values from the last attempt's response once they pass.
 ///
 /// `deadline` is the limit the whole step keeps to, or `None` for no limit.
 /// A failure of a step the limit cut short is `deadline`, whatever the
@@ -48,7 +49,7 @@ pub(super) async fn run_request<E: HttpExecutor, T: Timer>(
         user: &iteration.user.variables,
         scopes: iteration.scopes,
     };
-    let Ok(request) = build(step, runner.plan().base_url(), &values) else {
+    let Ok((request, checks)) = build(step, runner.plan().base_url(), &values) else {
         let failed = Err(StepFailure::UnsetVariable);
         let variables = &mut iteration.user.variables;
         return (None, write_or_clear(variables, &step.extract, failed));
@@ -65,14 +66,18 @@ pub(super) async fn run_request<E: HttpExecutor, T: Timer>(
         response,
         cut_short,
     } = run_step(executor, timer, session, request, &policy).await;
-    let taken = match (judge(&record, &step.expect.status), &response) {
+    let taken = match (judge_status(&record, &step.expect.status), &response) {
         (Some(failure), _) => Err(failure),
-        (None, _) if step.extract.is_empty() => Ok(Vec::new()),
+        (None, _) if checks.is_empty() && step.extract.is_empty() => Ok(Vec::new()),
         (None, Some(response)) => {
             let limit = runner.scenario().limits.max_variable_size.0;
-            extract(&step.extract, response, limit)
+            judge(response, &checks, &step.extract, limit)
         }
-        (None, None) => Err(StepFailure::Extract),
+        // A passed status with no response kept means the step dropped the
+        // response for a retry and then found no time left, which only a
+        // step cut short does (see `StepResult::response`). Its checks have
+        // no body to judge.
+        (None, None) => Err(StepFailure::Deadline),
     };
     let taken = taken.map_err(|failure| {
         if cut_short {
@@ -109,15 +114,16 @@ fn write_or_clear(
     }
 }
 
-/// The request `step` sends, with every reference filled in from `values`.
-/// `base` is the plan's `base_url`, which only a `path` joins to, so a
-/// missing value in it fails no other step. A `path` always has a `base`:
-/// the plan requires a `base_url` for one.
+/// The request `step` sends and the checks its response must pass, with
+/// every reference filled in from `values`. `base` is the plan's
+/// `base_url`, which only a `path` joins to, so a missing value in it fails
+/// no other step. A `path` always has a `base`: the plan requires a
+/// `base_url` for one.
 fn build(
     step: &RequestStep,
     base: Option<&Template>,
     values: &Values<'_>,
-) -> Result<HttpRequest, Unset> {
+) -> Result<(HttpRequest, Checks), Unset> {
     let url = match &step.target {
         RequestTarget::Url(url) => RequestUrl::Absolute(render::url(url, values)?),
         RequestTarget::Path(path) => RequestUrl::Joined {
@@ -134,13 +140,22 @@ fn build(
         Some(Body::Form(fields)) => Some(HttpBody::Form(pairs(fields, values)?)),
         None => None,
     };
-    Ok(HttpRequest {
+    let request = HttpRequest {
         method: step.method.clone(),
         url,
         query: pairs(&step.query, values)?,
         headers: pairs(&step.headers, values)?,
         body,
-    })
+    };
+    let checks = Checks {
+        body_contains: step
+            .expect
+            .body_contains
+            .as_ref()
+            .map(|text| render::text(text, values))
+            .transpose()?,
+    };
+    Ok((request, checks))
 }
 
 fn pairs(
@@ -157,7 +172,7 @@ fn pairs(
 /// `expect` allows passes, one it doesn't allow is `status`, and anything
 /// else is `no_response`. A record with no attempt is `no_response` too,
 /// though [`run_step`] never makes one.
-fn judge(record: &StepRecord, expect: &StatusMatch) -> Option<StepFailure> {
+fn judge_status(record: &StepRecord, expect: &StatusMatch) -> Option<StepFailure> {
     match record.attempts().last().map(|attempt| attempt.outcome()) {
         Some(Outcome::Response { status, .. }) if allows(expect, status) => None,
         Some(Outcome::Response { .. }) => Some(StepFailure::Status),
