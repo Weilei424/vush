@@ -1,5 +1,8 @@
-//! `expect.body_contains`: how a step's body is judged after its status, and
-//! the text it looks for, filled in before the request is sent.
+//! `expect.body_contains` and `expect.json`: how a step's body is judged
+//! after its status, and the values its checks expect, filled in before the
+//! request is sent.
+
+use vush_core::plan::Scalar;
 
 use super::*;
 
@@ -11,27 +14,6 @@ fn contains(step: Step, text: &str) -> Step {
 /// A `GET /a` that checks that its body contains `text`.
 fn looks_for(text: &str) -> Step {
     contains(get("/a"), text)
-}
-
-/// `step`, which also extracts `var` from the header `header`.
-fn takes(step: Step, var: &str, header: &str) -> Step {
-    with(step, |r| {
-        r.extract.push(Extraction {
-            var: var.to_owned(),
-            source: ExtractSource::Header(header.to_owned()),
-        });
-    })
-}
-
-/// `step` with a retry of 2 attempts and a `backoff` between them.
-fn twice(step: Step, backoff: Duration) -> Step {
-    with(step, |r| {
-        r.retry = Some(RetryPolicy {
-            attempts: 2,
-            backoff,
-            allow_non_idempotent: false,
-        });
-    })
 }
 
 /// A runner of `steps` whose `vu_setup` extracts each of `names`, so a step
@@ -98,6 +80,53 @@ fn judged_as(
 /// The same, for the one step `step` and a new user.
 fn judged(step: Step, reply: Reply) -> Option<StepFailure> {
     judged_as(&runner(vec![step]), reply, &mut user(&[]))
+}
+
+/// The body most JSON checks here read.
+const BODY: &str = r#"{"n":5,"s":"5","b":true,"z":null,"o":{"a":1,"b":2}}"#;
+
+/// A `200` whose body is `body`.
+fn body(body: &str) -> Reply {
+    answer(200, &[], body)
+}
+
+/// `step`, which also checks the value at `path` in its JSON body with `op`.
+fn checking(step: Step, path: &str, op: Comparison) -> Step {
+    with(step, |r| {
+        r.expect.json.push(JsonAssertion {
+            path: path.parse().unwrap(),
+            op,
+        });
+    })
+}
+
+/// A `GET /a` that checks the value at `path` in its JSON body with `op`.
+fn json_check(path: &str, op: Comparison) -> Step {
+    checking(get("/a"), path, op)
+}
+
+/// `equals: text`, where `text` is a template.
+fn equals(text: &str) -> Comparison {
+    Comparison::Equals(Scalar::String(tpl(text)))
+}
+
+/// `not_equals: text`, where `text` is a template.
+fn not_equals(text: &str) -> Comparison {
+    Comparison::NotEquals(Scalar::String(tpl(text)))
+}
+
+/// `contains: text`, where `text` is a template.
+fn has(text: &str) -> Comparison {
+    Comparison::Contains(tpl(text))
+}
+
+/// `equals: number`.
+fn equals_number(number: JsonNumber) -> Comparison {
+    Comparison::Equals(Scalar::Number(number))
+}
+
+fn int(n: i64) -> JsonValue {
+    JsonValue::Number(JsonNumber::Int(n))
 }
 
 #[test]
@@ -314,4 +343,326 @@ fn a_step_cut_short_with_its_response_is_judged_by_its_checks() {
         assert_eq!(fake.requests().len(), 1, "{text}");
         assert_eq!(failures(&reports), [failure], "{text}");
     }
+}
+
+#[test]
+fn json_checks_judge_each_body_state() {
+    let there = || json_check("$.n", Comparison::Exists(true));
+    let absent = || json_check("$.x", Comparison::Exists(false));
+    assert_eq!(judged(there(), body(BODY)), None);
+    assert_eq!(judged(absent(), body(BODY)), None);
+    // `$.n`'s value came before the cut.
+    let kept = &BODY.as_bytes()[..10];
+    assert_eq!(kept, br#"{"n":5,"s""#);
+    let rows = [
+        ("a cut body", kept, true, false, StepFailure::Truncated),
+        (
+            "a compressed body",
+            BODY.as_bytes(),
+            false,
+            true,
+            StepFailure::Json,
+        ),
+        (
+            "a compressed, cut body",
+            kept,
+            true,
+            true,
+            StepFailure::Truncated,
+        ),
+    ];
+    for (case, bytes, truncated, encoded, failure) in rows {
+        for step in [there(), absent()] {
+            let reply = shaped(200, bytes, truncated, encoded);
+            assert_eq!(judged(step, reply), Some(failure), "{case}");
+        }
+    }
+    let nested = format!("{}{}", "[".repeat(129), "]".repeat(129));
+    let rows = [
+        ("HTML", "<html>"),
+        ("an empty body", ""),
+        ("129 nested lists", nested.as_str()),
+    ];
+    for (case, text) in rows {
+        for step in [there(), absent()] {
+            assert_eq!(judged(step, body(text)), Some(StepFailure::Json), "{case}");
+        }
+    }
+}
+
+#[test]
+fn a_byte_order_mark_is_skipped() {
+    let step = json_check("$.n", equals_number(JsonNumber::Int(5)));
+    assert_eq!(judged(step, body("\u{feff}{\"n\":5}")), None);
+}
+
+#[test]
+fn fractions_are_read_as_the_nearest_f64() {
+    let reply = || body(r#"{"f":0.1,"g":1e-400}"#);
+    let rows = [
+        ("$.f", equals_number(JsonNumber::Float(0.1)), None),
+        ("$.g", equals_number(JsonNumber::Int(0)), None),
+        (
+            "$.g",
+            Comparison::Gt(JsonNumber::Int(0)),
+            Some(StepFailure::Json),
+        ),
+    ];
+    for (row, (path, op, failure)) in rows.into_iter().enumerate() {
+        assert_eq!(judged(json_check(path, op), reply()), failure, "row {row}");
+    }
+}
+
+#[test]
+fn a_string_is_compared_after_its_escapes_are_read() {
+    let reply = || body(r#"{"e":"\u0041\/"}"#);
+    assert_eq!(judged(json_check("$.e", equals("A/")), reply()), None);
+    assert_eq!(
+        judged(json_check("$.e", equals("a/")), reply()),
+        Some(StepFailure::Json)
+    );
+}
+
+#[test]
+fn json_checks_run_in_order_after_body_contains() {
+    let step = checking(looks_for("nope"), "$.n", equals_number(JsonNumber::Int(6)));
+    assert_eq!(judged(step, body(BODY)), Some(StepFailure::BodyContains));
+
+    let first = json_check("$.n", equals_number(JsonNumber::Int(5)));
+    let step = checking(first, "$.s", equals_number(JsonNumber::Int(5)));
+    let step = takes(step, "etag", "ETag");
+    let rows = [
+        (BODY, Some(StepFailure::Json), None),
+        (r#"{"n":5,"s":5}"#, None, Some(s("new"))),
+    ];
+    for (text, failure, after) in rows {
+        let mut user = user(&[("etag", s("old"))]);
+        let reply = answer(200, &[("etag", "new")], text);
+        let found = judged_as(&runner(vec![step.clone()]), reply, &mut user);
+        assert_eq!(found, failure, "{text}");
+        assert_eq!(user.variables.get("etag"), after.as_ref(), "{text}");
+    }
+}
+
+#[test]
+fn a_whole_reference_keeps_its_type() {
+    let json = Some(StepFailure::Json);
+    let rows = [
+        ("$.n", equals("${n}"), None),
+        ("$.n", not_equals("${n}"), json),
+        ("$.s", equals("${n}"), json),
+        ("$.s", not_equals("${n}"), None),
+        ("$.s", equals("${t}"), None),
+        ("$.n", equals("${t}"), json),
+        ("$.b", equals("${b}"), None),
+        ("$.b", not_equals("${b}"), json),
+        ("$.z", equals("${z}"), None),
+        ("$.z", not_equals("${z}"), json),
+        ("$.s", equals("${z}"), json),
+        ("$.s", has("${n}"), None),
+        ("$.s", equals("x${n}"), json),
+        ("$.s", not_equals("x${n}"), None),
+    ];
+    let names = ["n", "t", "b", "z"];
+    for (row, (path, op, failure)) in rows.into_iter().enumerate() {
+        let runner = reading(&names, vec![json_check(path, op)]);
+        let mut user = user(&[
+            ("n", int(5)),
+            ("t", s("5")),
+            ("b", JsonValue::Bool(true)),
+            ("z", JsonValue::Null),
+        ]);
+        assert_eq!(
+            judged_as(&runner, body(BODY), &mut user),
+            failure,
+            "row {row}"
+        );
+    }
+}
+
+#[test]
+fn an_unset_name_in_a_comparison_sends_nothing() {
+    let rows = [
+        ("$.n", equals("${missing}")),
+        ("$.n", not_equals("${missing}")),
+        ("$.s", has("${missing}")),
+        ("$.s", has("${z}")),
+        ("$.s", equals("x${z}")),
+    ];
+    for (row, (path, op)) in rows.into_iter().enumerate() {
+        // A first check whose value is set doesn't send it either.
+        let step = checking(json_check("$.n", Comparison::Exists(true)), path, op);
+        let step = takes(step, "etag", "ETag");
+        let runner = reading(&["missing", "z"], vec![step]);
+        let mut user = user(&[("z", JsonValue::Null), ("etag", s("old"))]);
+        let (fake, end, reports) = run_user(&runner, vec![], &mut user);
+        assert!(fake.requests().is_empty(), "row {row}");
+        assert_eq!(reports.len(), 1, "row {row}");
+        assert_eq!(reports[0].record, None, "row {row}");
+        assert_eq!(
+            reports[0].failure,
+            Some(StepFailure::UnsetVariable),
+            "row {row}"
+        );
+        assert_eq!(
+            ending(end),
+            Some((0, StepFailure::UnsetVariable)),
+            "row {row}"
+        );
+        assert_eq!(user.variables.get("etag"), None, "row {row}");
+    }
+}
+
+#[test]
+fn a_value_that_cant_be_held_only_exists() {
+    let reply = || body(r#"{"big":1e999,"half":"\ud800"}"#);
+    for path in ["$.big", "$.half"] {
+        let there = json_check(path, Comparison::Exists(true));
+        assert_eq!(judged(there, reply()), None, "{path}");
+        let absent = json_check(path, Comparison::Exists(false));
+        assert_eq!(judged(absent, reply()), Some(StepFailure::Json), "{path}");
+    }
+    let one = JsonNumber::Int(1);
+    let rows = [
+        ("$.big", equals_number(one)),
+        ("$.big", Comparison::NotEquals(Scalar::Number(one))),
+        ("$.big", Comparison::Gt(one)),
+        ("$.half", equals("x")),
+        ("$.half", not_equals("x")),
+        ("$.half", has("")),
+    ];
+    for (row, (path, op)) in rows.into_iter().enumerate() {
+        assert_eq!(
+            judged(json_check(path, op), reply()),
+            Some(StepFailure::Json),
+            "row {row}"
+        );
+    }
+}
+
+#[test]
+fn a_list_or_object_variable_compares_in_full() {
+    let o = JsonValue::Object(vec![("b".to_owned(), int(2)), ("a".to_owned(), int(1))]);
+    let l = JsonValue::Array(vec![JsonValue::Number(JsonNumber::Float(1.0)), s("a")]);
+    let json = Some(StepFailure::Json);
+    let repeated = r#"{"o":{"a":1,"a":2,"b":2}}"#;
+    let repeated_last = r#"{"o":{"a":2,"a":1,"b":2}}"#;
+    let unheld = r#"{"o":{"a":1e999,"a":1,"b":2}}"#;
+    let rows = [
+        (BODY, "$.o", equals("${o}"), None),
+        (BODY, "$.o", not_equals("${o}"), json),
+        (repeated, "$.o", equals("${o}"), json),
+        (repeated, "$.o", not_equals("${o}"), None),
+        (repeated_last, "$.o", equals("${o}"), None),
+        (unheld, "$.o", equals("${o}"), json),
+        (unheld, "$.o", not_equals("${o}"), json),
+        (r#"{"l":[1,"a"]}"#, "$.l", equals("${l}"), None),
+        (r#"{"l":["a",1]}"#, "$.l", equals("${l}"), json),
+        (r#"{"l":["a",1]}"#, "$.l", not_equals("${l}"), None),
+        // A list or object never equals a scalar, either way round.
+        (BODY, "$.n", equals("${o}"), json),
+        (BODY, "$.n", not_equals("${o}"), None),
+        (BODY, "$.o", equals("${n}"), json),
+        (BODY, "$.o", not_equals("${n}"), None),
+    ];
+    for (row, (text, path, op, failure)) in rows.into_iter().enumerate() {
+        let runner = reading(&["o", "l", "n"], vec![json_check(path, op)]);
+        let mut user = user(&[("o", o.clone()), ("l", l.clone()), ("n", int(5))]);
+        assert_eq!(
+            judged_as(&runner, body(text), &mut user),
+            failure,
+            "row {row}"
+        );
+    }
+}
+
+#[test]
+fn a_variable_too_deep_or_not_finite_is_unset() {
+    let nested = |levels| {
+        let mut value = s("x");
+        for _ in 0..levels {
+            value = JsonValue::Array(vec![value]);
+        }
+        value
+    };
+    let not_finite = JsonValue::Number(JsonNumber::Float(f64::NAN));
+    let rows = [
+        (
+            "nested 129 levels",
+            nested(129),
+            Some(StepFailure::UnsetVariable),
+        ),
+        ("NaN", not_finite.clone(), Some(StepFailure::UnsetVariable)),
+        (
+            "NaN in a list",
+            JsonValue::Array(vec![not_finite]),
+            Some(StepFailure::UnsetVariable),
+        ),
+        // Nested 128 levels, it is compared, and isn't `5`.
+        ("nested 128 levels", nested(128), Some(StepFailure::Json)),
+    ];
+    for (case, x, failure) in rows {
+        let runner = reading(&["x"], vec![json_check("$.n", equals("${x}"))]);
+        let mut user = user(&[("x", x)]);
+        let (fake, end, reports) = run_user(&runner, vec![body(BODY)], &mut user);
+        let sent = failure != Some(StepFailure::UnsetVariable);
+        assert_eq!(fake.requests().len(), usize::from(sent), "{case}");
+        assert_eq!(failures(&reports), [failure], "{case}");
+        assert_eq!(ending(end), failure.map(|failure| (0, failure)), "{case}");
+    }
+}
+
+/// Task 1's `a_dropped_response_fails_body_contains_as_deadline`, with a
+/// JSON check: the step drops its `503` for a retry and finds no time left,
+/// so it has no body to check.
+#[test]
+fn a_json_check_on_a_dropped_response_fails_as_deadline() {
+    let secs = Duration::from_secs;
+    let step = json_check("$.n", Comparison::Exists(true));
+    let step = with(twice(step, secs(1)), |r| {
+        r.expect.status = StatusMatch::OneOf(vec![503]);
+    });
+    let runner = runner(vec![repeat(1, secs(3), vec![step])]);
+    let replies = vec![ok(503, secs(1))];
+    let (_, end, reports) = run_on(&runner, replies, secs(5), &mut user(&[]));
+    assert_eq!(
+        outcomes(&reports[0]),
+        [Outcome::Response {
+            status: 503,
+            truncated: false,
+        }]
+    );
+    assert_eq!(failures(&reports), [Some(StepFailure::Deadline)]);
+    assert_eq!(ending(end), Some((0, StepFailure::Deadline)));
+}
+
+#[test]
+fn no_check_shows_a_secret() {
+    let text = r#"{"s":"CANARY-body CANARY-var","t":"CANARY-expected"}"#;
+    let passing = contains(json_check("$.s", has("${v}")), "${v}");
+    let passing = checking(passing, "$.t", equals("CANARY-expected"));
+    let failing = json_check("$.s", equals("CANARY-expected"));
+    let runner = reading(&["v"], vec![passing, failing]);
+    let mut user = user(&[("v", s("CANARY-var"))]);
+    let replies = vec![body(text), body(text)];
+    let (fake, end, reports) = run_user(&runner, replies, &mut user);
+    assert_eq!(failures(&reports), [None, Some(StepFailure::Json)]);
+    let shown = format!(
+        "{reports:?} {end:?} {:?} {:?} {runner:?}",
+        user.variables,
+        fake.requests()
+    );
+    assert!(!shown.contains("CANARY"), "{shown}");
+
+    let step = Step::If(IfStep {
+        when: Condition::Compare {
+            var: VarRef::VuId,
+            op: equals("CANARY-if"),
+        },
+        then: vec![get("/a")],
+        otherwise: vec![],
+    });
+    let error = ScenarioRunner::new(plan(None, vec![scenario(vec![step])]), 0).unwrap_err();
+    let shown = format!("{error} {error:?}");
+    assert!(!shown.contains("CANARY"), "{shown}");
 }
