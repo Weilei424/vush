@@ -4,6 +4,7 @@ mod attempt;
 mod build;
 mod check;
 mod compare;
+mod condition;
 mod extract;
 mod failure;
 mod inputs;
@@ -16,7 +17,7 @@ mod step;
 mod walk;
 
 pub use attempt::{AttemptResult, run_attempt};
-pub use build::{RunnerError, Unsupported};
+pub use build::RunnerError;
 pub use failure::StepFailure;
 pub use inputs::{Iteration, Scopes, UserState, Variables, Vu};
 pub use report::{IterationEnd, StepId, StepReport, StepSink};
