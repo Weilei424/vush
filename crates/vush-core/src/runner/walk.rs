@@ -333,8 +333,8 @@ mod tests {
 
     use super::*;
     use crate::plan::{
-        ClosedStop, ClosedVusLoad, HttpSettings, LoadModel, PlanDraft, RepeatStep, ResourceLimits,
-        Scenario, StatePolicy, WorkloadPlan,
+        ClosedStop, ClosedVusLoad, Comparison, Condition, HttpSettings, IfStep, LoadModel,
+        PlanDraft, RepeatStep, ResourceLimits, Scenario, StatePolicy, WorkloadPlan,
     };
     use crate::protocol::Failure;
     use crate::protocol::http::{HttpHop, HttpRequest, HttpResponse};
@@ -494,6 +494,26 @@ mod tests {
         assert_eq!(
             walk_within(vec![Step::Wait(s(1))], half),
             (deadline_at(0), vec![half])
+        );
+    }
+
+    /// An `if` has no deadline of its own, but it stays the running step of
+    /// the scenario's `steps` while its branch runs, so the outer limit alone
+    /// names the `if`, not the branch's step.
+    #[test]
+    fn an_outer_limit_in_a_branch_names_the_if() {
+        let s = Duration::from_secs;
+        let branch = Step::If(IfStep {
+            when: Condition::Compare {
+                var: "vu.id".parse().unwrap(),
+                op: Comparison::Exists(true),
+            },
+            then: vec![Step::Wait(s(1)), Step::Wait(s(5))],
+            otherwise: vec![],
+        });
+        assert_eq!(
+            walk_within(vec![Step::Wait(s(1)), branch], s(3)),
+            (deadline_at(1), vec![s(1), s(1), s(1)])
         );
     }
 
