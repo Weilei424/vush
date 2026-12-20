@@ -8,6 +8,7 @@
 
 use std::collections::BTreeSet;
 use std::num::NonZeroU32;
+use std::sync::Arc;
 use std::time::Duration;
 
 mod common;
@@ -22,6 +23,7 @@ use vush_core::plan::{
     Stage, StatePolicy, StatusMatch, Step, Template, Threshold, ThresholdCheck, TlsSettings,
     VarRef, WorkloadPlan, parse_duration,
 };
+use vush_core::runner::ScenarioRunner;
 
 fn dur(text: &str) -> Duration {
     parse_duration(text).unwrap()
@@ -649,4 +651,15 @@ fn yaml_example_parses_to_the_hand_built_plan() {
 fn json_example_parses_to_the_hand_built_plan() {
     let parsed = parse(example_block("json"), Format::Json).expect("valid");
     assert_eq!(parsed, WorkloadPlan::new(example_draft()).expect("valid"));
+}
+
+#[test]
+fn the_schema_examples_scenarios_build_runners() {
+    let plan = Arc::new(parse(example_block("yaml"), Format::Yaml).unwrap());
+    for index in 0..plan.scenarios().len() {
+        assert!(
+            ScenarioRunner::new(plan.clone(), index).is_ok(),
+            "scenario {index} builds no runner"
+        );
+    }
 }
