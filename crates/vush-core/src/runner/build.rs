@@ -1,44 +1,21 @@
-//! Building a runner: numbering a scenario's steps and refusing what can't
-//! run yet.
+//! Building a runner: numbering a scenario's steps so the walk can find
+//! them.
 
 use std::fmt;
 
-use crate::plan::{PathSegment, PlanPath, Scenario, Step};
+use crate::plan::{PathSegment, Scenario, Step};
 
-/// What a runner can't run yet. Each later item of Phase 3 lifts one.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Unsupported {
-    /// An `if` step.
-    If,
-}
-
-/// Why a runner could not be built.
-///
-/// `Display` writes the path as [`PlanPath`] does: keys as written, apart
-/// from the cut at the key length limit. Code that shows an error to people
-/// must escape the path's keys, as `vush-config`'s `render_path` does.
+/// Why a runner could not be built. It holds no value from the plan.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RunnerError {
     /// The plan has no scenario at the index.
     NoScenario,
-    /// The scenario holds something that can't run yet. `path` is a plan
-    /// path, so it holds no value from the file.
-    Unsupported {
-        feature: Unsupported,
-        path: PlanPath,
-    },
 }
 
 impl fmt::Display for RunnerError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NoScenario => f.write_str("the plan has no scenario at that index"),
-            Self::Unsupported { feature, path } => {
-                let what = match feature {
-                    Unsupported::If => "an `if` step",
-                };
-                write!(f, "{path}: {what} can't run yet")
-            }
         }
     }
 }
@@ -46,13 +23,31 @@ impl fmt::Display for RunnerError {
 impl std::error::Error for RunnerError {}
 
 /// The numbered steps of one scenario. Steps are numbered from 0 in
-/// pre-order, and entry `i` of `sizes` is how many steps sit inside step
-/// `i`, at any depth.
+/// pre-order, the order the file has them: a `repeat`, then its steps; an
+/// `if`, then its `then` steps, then its `else` steps.
 pub(super) struct StepTable {
+    /// Entry `i` is how many steps sit inside step `i`, at any depth.
     sizes: Vec<usize>,
-    /// How many step lists can be open at once: 1, plus the deepest
-    /// `repeat` nesting.
+    /// Entry `i` is the number of the first `else` step of step `i`, or the
+    /// number after it when it has none: always for a step that isn't an
+    /// `if`.
+    else_starts: Vec<usize>,
+    /// How many step lists can be open at once: 1, plus the deepest nesting
+    /// of `repeat` steps and `if` branches.
     depth: usize,
+}
+
+/// The list [`StepTable::find`] enters on its way down to a step.
+#[derive(Clone, Copy)]
+pub(super) enum Within {
+    /// The scenario's `steps`.
+    Steps,
+    /// A `repeat`'s steps.
+    Repeat,
+    /// An `if`'s `then` steps.
+    Then,
+    /// An `if`'s `else` steps.
+    Else,
 }
 
 impl StepTable {
@@ -66,26 +61,34 @@ impl StepTable {
         id + 1 + self.sizes[id]
     }
 
-    /// How many step lists can be open at once: 1, plus the deepest
-    /// `repeat` nesting.
+    /// The number of the first `else` step of the `if` numbered `id`, which
+    /// is [`after`](Self::after)`(id)` when its `else` is empty.
+    pub(super) fn else_first(&self, id: usize) -> usize {
+        self.else_starts[id]
+    }
+
+    /// How many step lists can be open at once: 1, plus the deepest nesting
+    /// of `repeat` steps and `if` branches.
     pub(super) fn depth(&self) -> usize {
         self.depth
     }
 
     /// Finds step `id` in `steps`, the scenario's own list, by descending
-    /// through the sizes. It calls `at` with the step's position in each
-    /// list on the way down, outermost first. A number past the last gives
+    /// through the sizes, into a `repeat`'s steps or the branch of an `if`
+    /// that holds the number. It calls `at` with each list it enters and the
+    /// step's position there, outermost first. A number past the last gives
     /// `None`.
     pub(super) fn find<'s>(
         &self,
         steps: &'s [Step],
         id: usize,
-        mut at: impl FnMut(usize),
+        mut at: impl FnMut(Within, usize),
     ) -> Option<&'s Step> {
         if id >= self.sizes.len() {
             return None;
         }
         let mut steps = steps;
+        let mut within = Within::Steps;
         // The number of `steps[0]`.
         let mut first = 0;
         loop {
@@ -95,16 +98,23 @@ impl StepTable {
                 number = self.after(number);
                 position += 1;
             }
-            at(position);
+            at(within, position);
             let step = steps.get(position)?;
             if number == id {
                 return Some(step);
             }
-            let Step::Repeat(block) = step else {
-                return None;
+            (within, steps, first) = match step {
+                Step::Repeat(block) => (Within::Repeat, block.steps.as_slice(), number + 1),
+                Step::If(block) if id < self.else_first(number) => {
+                    (Within::Then, block.then.as_slice(), number + 1)
+                }
+                Step::If(block) => (
+                    Within::Else,
+                    block.otherwise.as_slice(),
+                    self.else_first(number),
+                ),
+                Step::Request(_) | Step::Wait(_) => return None,
             };
-            steps = &block.steps;
-            first = number + 1;
         }
     }
 }
@@ -118,53 +128,38 @@ pub(super) fn steps_path(index: usize) -> Vec<PathSegment> {
     ]
 }
 
-/// Numbers the steps of `scenario`, which is at `index` in its plan, and
-/// refuses the first thing that can't run, in plan order.
-pub(super) fn build(scenario: &Scenario, index: usize) -> Result<StepTable, RunnerError> {
+/// Numbers the steps of `scenario`. Every step a plan holds can run, so it
+/// can't fail.
+pub(super) fn build(scenario: &Scenario) -> StepTable {
     let mut table = StepTable {
         sizes: Vec::new(),
+        else_starts: Vec::new(),
         depth: 1,
     };
-    let mut path = steps_path(index);
-    number(&scenario.steps, &mut path, &mut table, 1)?;
-    Ok(table)
+    number(&scenario.steps, &mut table, 1);
+    table
 }
 
-fn refuse(feature: Unsupported, path: &[PathSegment], tail: &[&str]) -> RunnerError {
-    let mut segments = path.to_vec();
-    segments.extend(tail.iter().map(|key| PathSegment::for_key(key)));
-    RunnerError::Unsupported {
-        feature,
-        path: PlanPath::new(segments),
-    }
-}
-
-/// Numbers a step list whose own place is `path`, and which sits `level`
-/// lists deep: 1 for the scenario's `steps`.
-fn number(
-    steps: &[Step],
-    path: &mut Vec<PathSegment>,
-    table: &mut StepTable,
-    level: usize,
-) -> Result<(), RunnerError> {
+/// Numbers a step list that sits `level` lists deep: 1 for the scenario's
+/// `steps`.
+fn number(steps: &[Step], table: &mut StepTable, level: usize) {
     table.depth = table.depth.max(level);
-    for (position, step) in steps.iter().enumerate() {
-        path.push(PathSegment::Index(position));
+    for step in steps {
         let own = table.sizes.len();
         table.sizes.push(0);
+        table.else_starts.push(0);
+        let mut else_start = None;
         match step {
             Step::Request(_) | Step::Wait(_) => {}
-            Step::If(_) => return Err(refuse(Unsupported::If, path, &["if"])),
-            Step::Repeat(block) => {
-                path.push(PathSegment::Key("repeat".to_owned()));
-                path.push(PathSegment::Key("steps".to_owned()));
-                number(&block.steps, path, table, level + 1)?;
-                path.pop();
-                path.pop();
+            Step::If(block) => {
+                number(&block.then, table, level + 1);
+                else_start = Some(table.sizes.len());
+                number(&block.otherwise, table, level + 1);
             }
+            Step::Repeat(block) => number(&block.steps, table, level + 1),
         }
-        table.sizes[own] = table.sizes.len() - own - 1;
-        path.pop();
+        let end = table.sizes.len();
+        table.sizes[own] = end - own - 1;
+        table.else_starts[own] = else_start.unwrap_or(end);
     }
-    Ok(())
 }
