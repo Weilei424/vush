@@ -3,7 +3,7 @@
 use std::fmt;
 use std::sync::Arc;
 
-use super::build::{RunnerError, StepTable, build, steps_path};
+use super::build::{RunnerError, StepTable, Within, build, steps_path};
 use super::inputs::Iteration;
 use super::report::{IterationEnd, StepId, StepSink};
 use super::step::Timer;
@@ -11,8 +11,8 @@ use super::walk::walk;
 use crate::plan::{PathSegment, PlanPath, Scenario, Step, WorkloadPlan};
 use crate::protocol::http::HttpExecutor;
 
-/// One scenario of a plan, with its steps numbered and checked, ready to
-/// run. It is read-only, so many users can share it.
+/// One scenario of a plan, with its steps numbered, ready to run. It is
+/// read-only, so many users can share it.
 pub struct ScenarioRunner {
     plan: Arc<WorkloadPlan>,
     index: usize,
@@ -20,14 +20,15 @@ pub struct ScenarioRunner {
 }
 
 impl ScenarioRunner {
-    /// Builds a runner for scenario `scenario` of `plan`. It refuses what
-    /// can't run yet before any traffic is sent.
+    /// Builds a runner for scenario `scenario` of `plan`, numbering its
+    /// steps. Every step a plan holds can run, `if` included, so the only
+    /// error is a plan with no scenario at that index.
     pub fn new(plan: Arc<WorkloadPlan>, scenario: usize) -> Result<Self, RunnerError> {
         let found = plan
             .scenarios()
             .get(scenario)
             .ok_or(RunnerError::NoScenario)?;
-        let table = build(found, scenario)?;
+        let table = build(found);
         Ok(Self {
             plan,
             index: scenario,
@@ -51,22 +52,29 @@ impl ScenarioRunner {
     /// The step numbered `id`, for a request's `name` and for diagnostics.
     /// A number past the last gives `None`.
     pub fn step(&self, id: StepId) -> Option<&Step> {
-        self.table.find(&self.scenario().steps, id.index(), |_| {})
+        self.table
+            .find(&self.scenario().steps, id.index(), |_, _| {})
     }
 
-    /// The place of the step numbered `id` in its list, such as
-    /// `scenarios[0].steps[1].repeat.steps[0]`, without the step's kind. A
-    /// number past the last gives `None`.
+    /// The place of the step numbered `id` in its list, without the step's
+    /// kind, spelled as `vush validate` spells it: a `repeat`'s steps as
+    /// `scenarios[0].steps[1].repeat.steps[0]`, and an `if`'s branches as
+    /// `scenarios[0].steps[2].if.then[0]` and
+    /// `scenarios[0].steps[2].if.else[1]`. A number past the last gives
+    /// `None`.
     pub fn path(&self, id: StepId) -> Option<PlanPath> {
         let mut segments = steps_path(self.index);
-        let mut nested = false;
         self.table
-            .find(&self.scenario().steps, id.index(), |position| {
-                if nested {
-                    segments.push(PathSegment::Key("repeat".to_owned()));
-                    segments.push(PathSegment::Key("steps".to_owned()));
+            .find(&self.scenario().steps, id.index(), |within, position| {
+                let keys: &[&str] = match within {
+                    Within::Steps => &[],
+                    Within::Repeat => &["repeat", "steps"],
+                    Within::Then => &["if", "then"],
+                    Within::Else => &["if", "else"],
+                };
+                for &key in keys {
+                    segments.push(PathSegment::Key(key.to_owned()));
                 }
-                nested = true;
                 segments.push(PathSegment::Index(position));
             })?;
         Some(PlanPath::new(segments))
@@ -95,6 +103,18 @@ impl ScenarioRunner {
     ///   or when it is a whole `"${x}"` in `equals` or `not_equals` whose
     ///   value nests past 128 levels or holds a number that isn't finite.
     ///   The plan's `base_url` is read only for a request that uses `path`.
+    /// - **Conditions.** An `if` judges its `when` once, as it starts,
+    ///   against the variables as they are then, so it sees what the steps
+    ///   before it wrote or cleared. A comparison reads its `var` from the
+    ///   same values as a reference, and fills its value as a check's is
+    ///   filled. `all` and `any` judge left to right and stop at the first
+    ///   condition that decides them, so a condition past it is never read.
+    ///   When `when` holds, the `if` runs its `then` steps, and otherwise
+    ///   its `else` steps; an empty `else` moves on to the step after the
+    ///   `if`. A comparison other than `exists` on a variable with no value,
+    ///   or one whose value can't be filled, can't be judged: the iteration
+    ///   ends at once as `Failed`, naming the `if`, with `unset_variable`.
+    ///   No branch step runs, no variable changes and nothing is reported.
     /// - **Checks.** A step's final response is judged by its status, then
     ///   its `body_contains`, then each of its `expect.json` checks in
     ///   order, and the first that fails gives the step's category. Its
@@ -108,8 +128,8 @@ impl ScenarioRunner {
     ///   iteration reads them.
     /// - **Reports.** `sink` is called synchronously, once for each request
     ///   step that started, as soon as the step is judged and before the
-    ///   next step starts. `wait` and `repeat` aren't reported. A sink must
-    ///   not wait or block.
+    ///   next step starts. `wait`, `repeat` and `if` aren't reported. A sink
+    ///   must not wait or block.
     /// - **Endings.** The iteration is `Completed` when its `steps` ran to
     ///   the end, even if optional steps failed. A failed required step ends
     ///   it at once, wherever it is, as `Failed` naming that step and its
@@ -128,8 +148,12 @@ impl ScenarioRunner {
     ///   report, and that reading decides whether the step ended past the
     ///   limit and which `repeat` the ending names. The time the sink takes
     ///   counts against the step due next. A loop whose last step ends
-    ///   exactly at its limit finishes normally. The iteration's `steps` have
-    ///   no limit of their own.
+    ///   exactly at its limit finishes normally. An `if` due with no time
+    ///   left doesn't start, so the limit ends the iteration before its
+    ///   `when` is judged. The branch an `if` chose keeps to the limit around
+    ///   the `if`, and has no deadline of its own, so an `if` is never the
+    ///   `repeat` a limit's ending names. The iteration's `steps` have no
+    ///   limit of their own.
     /// - **Cancelling.** Dropping the future cancels the iteration: the step
     ///   in progress is dropped without a report and changes no variable, the
     ///   executor and the session stay usable, and the reports already made
