@@ -1,0 +1,413 @@
+//! Judging an `if` step's `when` against an iteration's values.
+
+use std::slice;
+
+use crate::plan::{Comparison, Condition, VarRef};
+
+use super::compare::{Expected, Seen, holds};
+use super::render::{Unset, Values};
+
+/// A condition opened on the way down to a comparison, still to be decided.
+enum Open<'c> {
+    /// A `not`, which turns its condition's answer over.
+    Not,
+    /// An `all`, with the conditions after the one being judged.
+    All(slice::Iter<'c, Condition>),
+    /// An `any`, with the conditions after the one being judged.
+    Any(slice::Iter<'c, Condition>),
+}
+
+/// Whether `when` holds, against `values` as they are now. `Err(Unset)`
+/// means it can't be judged: a comparison it reaches reads a variable with
+/// no value and isn't `exists`, or has a `${...}` in its value that can't be
+/// filled. That ends the whole `when`, wherever the comparison sits.
+///
+/// `all` and `any` judge their conditions left to right, and stop at the
+/// first that decides them: a false one for `all`, a true one for `any`. A
+/// condition past it is never read, so it can't fail the `when`. An `all`
+/// with no conditions is true, and an `any` with none is false, though a
+/// plan holds neither.
+///
+/// It loops with a stack of its own, never calling itself, so a `when`
+/// nested however deep costs no call stack, and its work is linear in the
+/// size of the `when`.
+pub(super) fn decide(when: &Condition, values: &Values<'_>) -> Result<bool, Unset> {
+    let mut open = Vec::new();
+    let mut current = when;
+    'judge: loop {
+        // Down to the first comparison of `current`, opening each condition
+        // on the way.
+        let mut answer = loop {
+            match current {
+                Condition::Compare { var, op } => break compare(var, op, values)?,
+                Condition::Not(inner) => {
+                    open.push(Open::Not);
+                    current = inner;
+                }
+                Condition::All(list) => match list.split_first() {
+                    Some((first, rest)) => {
+                        open.push(Open::All(rest.iter()));
+                        current = first;
+                    }
+                    None => break true,
+                },
+                Condition::Any(list) => match list.split_first() {
+                    Some((first, rest)) => {
+                        open.push(Open::Any(rest.iter()));
+                        current = first;
+                    }
+                    None => break false,
+                },
+            }
+        };
+        // Up through the open conditions, until one has a condition left to
+        // judge or none is open.
+        while let Some(innermost) = open.last_mut() {
+            match innermost {
+                Open::Not => answer = !answer,
+                Open::All(rest) if answer => {
+                    if let Some(next) = rest.next() {
+                        current = next;
+                        continue 'judge;
+                    }
+                }
+                Open::Any(rest) if !answer => {
+                    if let Some(next) = rest.next() {
+                        current = next;
+                        continue 'judge;
+                    }
+                }
+                // A false condition decides an `all`, and a true one an
+                // `any`.
+                Open::All(_) | Open::Any(_) => {}
+            }
+            open.pop();
+        }
+        return Ok(answer);
+    }
+}
+
+/// Judges `var` with `op`. Only `exists` judges a variable with no value;
+/// any other comparison of one can't be judged.
+fn compare(var: &VarRef, op: &Comparison, values: &Values<'_>) -> Result<bool, Unset> {
+    let expected = Expected::fill(op, values)?;
+    match values.get(var) {
+        Ok(value) => Ok(holds(Seen::Value(&value), &expected)),
+        Err(Unset) if matches!(expected, Expected::Exists(_)) => {
+            Ok(holds(Seen::Missing, &expected))
+        }
+        Err(Unset) => Err(Unset),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::num::NonZeroU32;
+
+    use super::*;
+    use crate::plan::JsonNumber::{self, Float, Int};
+    use crate::plan::{Scalar, Template};
+    use crate::protocol::JsonValue;
+    use crate::runner::inputs::{Scopes, Variables, Vu};
+
+    const T: Result<bool, Unset> = Ok(true);
+    const F: Result<bool, Unset> = Ok(false);
+    const U: Result<bool, Unset> = Err(Unset);
+
+    fn tpl(text: &str) -> Template {
+        text.parse().unwrap()
+    }
+
+    fn s(text: &str) -> JsonValue {
+        JsonValue::String(text.to_owned())
+    }
+
+    fn int(n: i64) -> JsonValue {
+        JsonValue::Number(Int(n))
+    }
+
+    fn float(x: f64) -> JsonValue {
+        JsonValue::Number(Float(x))
+    }
+
+    fn list(items: Vec<JsonValue>) -> JsonValue {
+        JsonValue::Array(items)
+    }
+
+    fn object(members: Vec<(&str, JsonValue)>) -> JsonValue {
+        JsonValue::Object(
+            members
+                .into_iter()
+                .map(|(key, value)| (key.to_owned(), value))
+                .collect(),
+        )
+    }
+
+    /// A comparison of the variable `var` names, such as `x` or `env.PORT`.
+    fn when(var: &str, op: Comparison) -> Condition {
+        Condition::Compare {
+            var: var.parse().unwrap(),
+            op,
+        }
+    }
+
+    /// `equals: text`, where `text` is a template.
+    fn equals(text: &str) -> Comparison {
+        Comparison::Equals(Scalar::String(tpl(text)))
+    }
+
+    /// `not_equals: text`, where `text` is a template.
+    fn not_equals(text: &str) -> Comparison {
+        Comparison::NotEquals(Scalar::String(tpl(text)))
+    }
+
+    /// `contains: text`, where `text` is a template.
+    fn has(text: &str) -> Comparison {
+        Comparison::Contains(tpl(text))
+    }
+
+    /// `equals: number`.
+    fn equals_number(number: JsonNumber) -> Comparison {
+        Comparison::Equals(Scalar::Number(number))
+    }
+
+    fn not(inner: Condition) -> Condition {
+        Condition::Not(Box::new(inner))
+    }
+
+    /// A store that holds `pairs`.
+    fn store(pairs: &[(&str, JsonValue)]) -> Variables {
+        let mut variables = Variables::new();
+        for (name, value) in pairs {
+            variables.set(*name, value.clone());
+        }
+        variables
+    }
+
+    /// Judges `when` with `user` as the user's variables and `env` as the
+    /// `env.` scope, in user 1's first iteration, with nothing in the other
+    /// scopes.
+    fn judge_in(user: &Variables, env: &Variables, when: &Condition) -> Result<bool, Unset> {
+        let empty = Variables::new();
+        decide(
+            when,
+            &Values {
+                vu: Vu {
+                    id: NonZeroU32::MIN,
+                    iteration: 0,
+                },
+                user,
+                scopes: Scopes {
+                    env,
+                    global: &empty,
+                    scenario: &empty,
+                },
+            },
+        )
+    }
+
+    /// Judges `when` with `pairs` as the user's variables, in user 1's first
+    /// iteration, with empty scopes.
+    fn judge(pairs: &[(&str, JsonValue)], when: &Condition) -> Result<bool, Unset> {
+        judge_in(&store(pairs), &Variables::new(), when)
+    }
+
+    /// Every row of the spec's table for a variable `x`. Each row puts the
+    /// comparisons `exists: true`, `exists: false`, `equals: same`, `equals:
+    /// other`, `not_equals: same`, `not_equals: other`, `gt: 4` and
+    /// `contains: "a"` to `x`, with `y` set where `same` is a whole
+    /// `"${y}"`.
+    #[test]
+    fn the_table_judges_a_variable() {
+        let whole = || Scalar::String(tpl("${y}"));
+        let one = || Scalar::Number(Int(1));
+        let rows = [
+            (
+                None,
+                None,
+                Scalar::String(tpl("a")),
+                one(),
+                [F, T, U, U, U, U, U, U],
+            ),
+            (
+                Some(JsonValue::Null),
+                None,
+                Scalar::Null,
+                one(),
+                [T, F, T, F, F, T, F, F],
+            ),
+            (
+                Some(JsonValue::Bool(true)),
+                None,
+                Scalar::Bool(true),
+                Scalar::Bool(false),
+                [T, F, T, F, F, T, F, F],
+            ),
+            (
+                Some(int(5)),
+                None,
+                Scalar::Number(Float(5.0)),
+                Scalar::String(tpl("5")),
+                [T, F, T, F, F, T, T, F],
+            ),
+            (
+                Some(s("abc")),
+                None,
+                Scalar::String(tpl("abc")),
+                Scalar::String(tpl("ABC")),
+                [T, F, T, F, F, T, F, T],
+            ),
+            (
+                Some(list(vec![int(1), int(2)])),
+                Some(list(vec![int(1), int(2)])),
+                whole(),
+                one(),
+                [T, F, T, F, F, T, F, F],
+            ),
+            (
+                Some(object(vec![("a", int(1)), ("b", int(2))])),
+                Some(object(vec![("b", int(2)), ("a", int(1))])),
+                whole(),
+                one(),
+                [T, F, T, F, F, T, F, F],
+            ),
+        ];
+        for (row, (x, y, same, other, want)) in rows.into_iter().enumerate() {
+            let mut pairs = Vec::new();
+            pairs.extend(x.map(|x| ("x", x)));
+            pairs.extend(y.map(|y| ("y", y)));
+            let ops = [
+                Comparison::Exists(true),
+                Comparison::Exists(false),
+                Comparison::Equals(same.clone()),
+                Comparison::Equals(other.clone()),
+                Comparison::NotEquals(same),
+                Comparison::NotEquals(other),
+                Comparison::Gt(Int(4)),
+                has("a"),
+            ];
+            let got = ops.map(|op| judge(&pairs, &when("x", op)));
+            assert_eq!(got, want, "row {row}");
+        }
+    }
+
+    #[test]
+    fn a_stored_null_exists_and_equals_only_null() {
+        let pairs = [("x", JsonValue::Null)];
+        assert_eq!(
+            judge(&pairs, &when("x", Comparison::Equals(Scalar::Null))),
+            T
+        );
+        assert_eq!(judge(&pairs, &when("x", equals(""))), F);
+        let no = Comparison::Equals(Scalar::Bool(false));
+        assert_eq!(judge(&pairs, &when("x", no)), F);
+        assert_eq!(judge(&pairs, &when("x", has(""))), F);
+    }
+
+    #[test]
+    fn vu_numbers_are_never_missing() {
+        assert_eq!(judge(&[], &when("vu.id", equals_number(Int(1)))), T);
+        assert_eq!(judge(&[], &when("vu.iteration", equals_number(Int(0)))), T);
+        assert_eq!(judge(&[], &when("vu.iteration", Comparison::Gt(Int(0)))), F);
+        assert_eq!(judge(&[], &when("vu.id", Comparison::Exists(false))), F);
+    }
+
+    #[test]
+    fn scopes_are_read_by_their_prefix() {
+        let env = store(&[("PORT", s("8080"))]);
+        let user = Variables::new();
+        let port = |op| judge_in(&user, &env, &when("env.PORT", op));
+        assert_eq!(port(equals_number(Int(8080))), F);
+        assert_eq!(port(equals("8080")), T);
+        for var in ["env.NONE", "global.g", "scenario.s"] {
+            let missing = |op| judge_in(&user, &env, &when(var, op));
+            assert_eq!(missing(Comparison::Exists(false)), T, "{var}");
+            assert_eq!(missing(equals("x")), U, "{var}");
+        }
+    }
+
+    #[test]
+    fn a_nan_follows_the_comparison_rule() {
+        let pairs = [("x", float(f64::NAN))];
+        let x = |op| judge(&pairs, &when("x", op));
+        assert_eq!(x(Comparison::Exists(true)), T);
+        assert_eq!(x(equals_number(Int(5))), F);
+        assert_eq!(x(Comparison::NotEquals(Scalar::Number(Int(5)))), F);
+        assert_eq!(x(Comparison::Gt(Int(4))), F);
+        assert_eq!(x(not_equals("a")), T);
+    }
+
+    #[test]
+    fn values_are_filled_when_judged() {
+        let x_is = |x: JsonValue, y: JsonValue, op| judge(&[("x", x), ("y", y)], &when("x", op));
+        assert_eq!(x_is(int(5), int(5), equals("${y}")), T);
+        assert_eq!(x_is(s("5"), int(5), equals("${y}")), F);
+        assert_eq!(x_is(s("abc"), s("b"), has("${y}")), T);
+        assert_eq!(x_is(s("id-5"), int(5), equals("id-${y}")), T);
+        assert_eq!(judge(&[("x", int(5))], &when("x", equals("${none}"))), U);
+        let with_z = |x: JsonValue, op| judge(&[("x", x), ("z", JsonValue::Null)], &when("x", op));
+        assert_eq!(with_z(s("abc"), has("${z}")), U);
+        assert_eq!(with_z(s("abc"), equals("a${z}")), U);
+        assert_eq!(with_z(JsonValue::Null, equals("${z}")), T);
+    }
+
+    #[test]
+    fn a_whole_reference_too_deep_or_not_finite_is_unset() {
+        let mut deep = s("y");
+        for _ in 0..129 {
+            deep = list(vec![deep]);
+        }
+        let pairs = [("x", int(1)), ("y", deep)];
+        assert_eq!(judge(&pairs, &when("x", equals("${y}"))), U);
+        let pairs = [("x", int(1)), ("y", float(f64::INFINITY))];
+        assert_eq!(judge(&pairs, &when("x", not_equals("${y}"))), U);
+    }
+
+    #[test]
+    fn all_and_any_stop_at_their_decision() {
+        let t = || when("x", Comparison::Exists(true));
+        let f = || when("x", Comparison::Exists(false));
+        let u = || when("none", equals("a"));
+        let all = Condition::All;
+        let any = Condition::Any;
+        let pairs = [("x", int(1))];
+        let cases = [
+            (all(vec![f(), u()]), F),
+            (all(vec![t(), u()]), U),
+            (any(vec![t(), u()]), T),
+            (any(vec![f(), u()]), U),
+            (all(vec![u(), f()]), U),
+            (any(vec![u(), t()]), U),
+            (not(u()), U),
+            (not(f()), T),
+            (all(vec![t(), t()]), T),
+            (any(vec![f(), f()]), F),
+            (all(vec![t(), any(vec![f(), not(f())])]), T),
+        ];
+        for (index, (condition, want)) in cases.into_iter().enumerate() {
+            assert_eq!(judge(&pairs, &condition), want, "case {index}");
+        }
+    }
+
+    #[test]
+    fn a_deep_condition_judges_on_a_small_stack() {
+        let judged = std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(|| {
+                let t = || when("vu.id", Comparison::Exists(true));
+                let mut nots = t();
+                let mut alls = t();
+                let mut anys = t();
+                for _ in 0..1000 {
+                    nots = not(nots);
+                    alls = Condition::All(vec![alls]);
+                    anys = Condition::Any(vec![anys]);
+                }
+                [nots, alls, anys].map(|condition| judge(&[], &condition))
+            })
+            .expect("the thread starts")
+            .join()
+            .expect("no stack overflow");
+        assert_eq!(judged, [T, T, T]);
+    }
+}
