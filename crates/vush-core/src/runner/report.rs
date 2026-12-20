@@ -12,7 +12,8 @@ use super::failure::StepFailure;
 ///
 /// Building a runner numbers every step of the scenario's `steps`, at any
 /// depth, from 0 in pre-order: a block, then the steps inside it, then the
-/// step after the block. Every round of a `repeat` uses the same numbers.
+/// step after the block. An `if`'s `then` steps come before its `else`
+/// steps. Every round of a `repeat` uses the same numbers.
 /// Numbers belong to one runner: they aren't stable across plans or
 /// versions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
