@@ -425,7 +425,7 @@ A comparison is exactly one of these keys. It is used in `expect.json` and in `w
 | `gt`, `gte`, `lt`, `lte` | a number | the value is greater than, greater than or equal to, less than, or less than or equal to this |
 | `contains` | a string | the value contains this text |
 
-The rules below are for `expect.json`, where a comparison is judged against the value at a path. A comparison in a `when` condition is judged against a variable, and what a missing variable means there is decided with [`if`](#if), which can't run yet.
+The rules below are for `expect.json`, where a comparison is judged against the value at a path. A comparison in a `when` condition is judged against a variable, and how it is judged, and what a missing variable means there, is described under [`if`](#if).
 
 Comparisons are typed, and nothing is converted. In `expect.json`, a failed comparison fails the step as `json`:
 
@@ -475,6 +475,36 @@ A condition is exactly one of:
 - `{ not: <condition> }`: the condition does not hold
 
 `when` is not an expression language. Conditions are built only from these four forms.
+
+**Running an `if`.** An `if` is a step. It starts once the step before it has ended. Under a `repeat`, it is due like any step: at or past the loop's limit it doesn't start, and the limit ends the iteration. `when` is judged once, as the `if` starts, against the user's variables as they are then, so a step earlier in the same iteration that wrote or cleared a variable is seen. Judging reads no clock and sends nothing. When `when` holds, the `then` steps run, and otherwise the `else` steps run. A missing or empty `else` moves on to the step after the `if`. When the branch ends, the step after the `if` starts. An `if` isn't reported, as `wait` and `repeat` aren't, and the request steps in a branch are reported as they end.
+
+A step in a branch keeps every rule it has elsewhere: `required`, retries, checks, `extract`, `wait`, and nested `repeat` and `if`. A required step that fails in a branch ends the iteration. A variable a branch writes or clears stays written or cleared after it. A branch keeps to the limit of the `repeat` around the `if`, and an `if` has no limit of its own. A step in a branch that is due with no time left, ends past the limit, or is cut short by it ends the iteration as `deadline`, naming the outermost `repeat` whose deadline has passed.
+
+**Judging a condition.** Conditions are judged left to right:
+
+- `{ var: x, <comparison> }` judges the current value of the variable.
+- `all` is false at its first false condition, and true when none is false.
+- `any` is true at its first true condition, and false when none is true.
+- `not` is the opposite of its condition.
+
+`all` and `any` stop at the condition that decides them. A condition after it is never read, so it can't end the iteration, and a guard written first protects the conditions after it: `all: [{ var: d, exists: true }, { var: d, gte: 10 }]` is false when `d` has no value, and never judges `gte`.
+
+**Comparisons on a variable.** A comparison in `when` judges a variable with the typed rules above, as `expect.json` judges the value at a path. Where the table above says a comparison fails, a comparison in `when` is false: that is not an error, so `not` makes it true. Only a missing variable differs:
+
+| The variable | `exists: true` | `exists: false` | `equals` / `not_equals` | `gt` `gte` `lt` `lte` | `contains` |
+|---|---|---|---|---|---|
+| Missing | false | true | `unset_variable` | `unset_variable` | `unset_variable` |
+| `null` or a boolean | true | false | compared | false | false |
+| A number | true | false | compared by value | compared by value | false |
+| A string | true | false | compared | false | searched |
+| A list or an object | true | false | not equal to a scalar; compared in full with a whole `"${y}"` list or object | false | false |
+
+- **Missing** means the name has no value: a user variable no step has written yet, or one that a failed step cleared; a `global.` or `scenario.` name no hook wrote; an `env.` name the run didn't supply. `vu.id` and `vu.iteration` are never missing. Only `exists` asks whether a variable is there.
+- **A stored `null` exists.** It equals only `null`.
+- **A comparison that can't be judged** is one on a missing variable that isn't `exists`, or one whose value holds a `${...}` that can't be filled. It ends the iteration at once as `Failed`, naming the `if` step, with `unset_variable`, wherever it sits: `not`, `all` and `any` don't turn it into true or false. No step runs, no variable changes and nothing is reported. An `if` has no `required` key, so this always ends the iteration.
+- **A list or object variable** compares in full against a whole `"${y}"` list or object, as `expect.json` does. It is read where it is stored, so nothing is copied or read again.
+
+**Values in a comparison.** A comparison's value is filled when the `if` starts, from the variables as they are then, with the rules above for `expect`. A whole `"${y}"` in `equals` or `not_equals` keeps the variable's type. Any other template, such as `"Bearer ${t}"`, and every `contains` value, is text, and a `null` used as text can't be filled. A name with no value in a comparison's value can't be filled either, and a whole `"${y}"` nested past 128 levels, or holding a number that isn't finite, can't be filled. A comparison that is never reached, because an `all` or `any` was decided first, fills nothing.
 
 ### `repeat`
 
