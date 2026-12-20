@@ -82,8 +82,8 @@ fn filled<'v>(scalar: &Scalar, values: &Values<'v>) -> Result<Cow<'v, JsonValue>
     }
 }
 
-/// What a comparison sees: at a path in a body, or, from P3.4, in a
-/// variable. It can hold a value from either, so it has no `Debug`.
+/// What a comparison sees: at a path in a body, or in a variable. It can
+/// hold a value from either, so it has no `Debug`.
 #[derive(Clone, Copy)]
 pub(super) enum Seen<'v> {
     /// Nothing there.
