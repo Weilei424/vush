@@ -316,8 +316,13 @@ fn a_when_that_cant_be_judged_ends_the_iteration() {
         when("none", equals("v")),
         when("none", not_equals("v")),
         when("none", Comparison::Gt(JsonNumber::Int(4))),
+        when("none", Comparison::Gte(JsonNumber::Int(4))),
+        when("none", Comparison::Lt(JsonNumber::Int(4))),
+        when("none", Comparison::Lte(JsonNumber::Int(4))),
         when("none", has("v")),
         when("x", equals("${none}")),
+        when("x", not_equals("${none}")),
+        when("x", has("${none}")),
         when("x", has("${z}")),
     ];
     for (index, condition) in conditions.into_iter().enumerate() {
@@ -437,6 +442,51 @@ fn a_branch_keeps_to_the_limit_around_its_if() {
     assert_eq!(ran.sleeps, [secs(5), secs(5)]);
     assert_eq!(ran.paths, ["/after"]);
     assert_eq!(ran.end, IterationEnd::Completed);
+}
+
+/// A request in a branch that ends past the limit around its `if` fails as
+/// `deadline`, required or not, and the ending names the `repeat`.
+#[test]
+fn a_request_cut_short_in_a_branch_fails_as_deadline() {
+    let secs = Duration::from_secs;
+    for (index, slow) in [get("/slow"), optional(get("/slow"))]
+        .into_iter()
+        .enumerate()
+    {
+        let steps = vec![repeat(
+            1,
+            secs(10),
+            vec![branch(holds(), vec![slow], vec![])],
+        )];
+        let ran = iterate(&branching(steps), vec![ok(200, secs(20))], &mut yes());
+        assert_eq!(ran.paths, ["/slow"], "case {index}");
+        assert_eq!(
+            failures(&ran.reports),
+            [Some(StepFailure::Deadline)],
+            "case {index}"
+        );
+        assert_eq!(
+            ending(ran.end),
+            Some((0, StepFailure::Deadline)),
+            "case {index}"
+        );
+    }
+}
+
+/// Both `repeat`s' deadlines have passed when the `wait` ends, so the ending
+/// names the outer one (#0), not the one in the branch (#2).
+#[test]
+fn the_outermost_passed_repeat_is_named() {
+    let secs = Duration::from_secs;
+    let inner = repeat(1, secs(5), vec![wait(secs(10))]);
+    let steps = vec![repeat(
+        1,
+        secs(5),
+        vec![branch(holds(), vec![inner], vec![])],
+    )];
+    let ran = iterate(&branching(steps), vec![], &mut yes());
+    assert_eq!(ran.sleeps, [secs(5)]);
+    assert_eq!(ending(ran.end), Some((0, StepFailure::Deadline)));
 }
 
 #[test]
