@@ -78,7 +78,8 @@ impl Frame<'_> {
 ///   runs as a list of its own, with one round, no deadline of its own and
 ///   the limit of the list around the `if`, which stays the running step of
 ///   that list until the branch closes. An empty branch moves on to the step
-///   after the `if`, with no reading as it ends. An `if` isn't reported.
+///   after the `if`, which under a limit takes one reading as it ends. An
+///   `if` isn't reported.
 /// - An `if` whose `when` can't be judged ends the iteration at once as
 ///   `Failed`, naming the `if`, with `unset_variable`: no branch step runs
 ///   and no variable changes.
@@ -94,14 +95,15 @@ impl Frame<'_> {
 ///   is `None` for no limit.
 /// - Under a limit, the walk reads the clock once as a step is due. The step
 ///   doesn't start when that reading is at or past the limit.
-/// - Under a limit, the walk also reads the clock once as a request or
-///   `wait` step ends: for a request step, before it is reported, and for a
-///   `wait`, as it wakes. That one reading decides whether the step ended
+/// - Under a limit, the walk also reads the clock once as a request, `wait`
+///   or `if` step whose chosen branch is empty ends: for a request step,
+///   before it is reported, for a `wait`, as it wakes, and for an `if`, once
+///   `when` is judged. That one reading decides whether the step ended
 ///   past its limit, and names a limit's ending. So the time a sink takes
 ///   can't make the step it reports end past its limit, but it counts
 ///   against the step due next.
-/// - A request or `wait` step that ends after its list's limit ends the
-///   iteration, a request step once it is reported, unless a `required`
+/// - A request, `wait` or empty-branch `if` step that ends after its list's
+///   limit ends the iteration, a request step once it is reported, unless a `required`
 ///   failure of its own ended it first. One that ends exactly at the limit
 ///   doesn't, so a list whose last step ends there still finishes normally,
 ///   and the step due next is checked in turn.
@@ -248,7 +250,9 @@ pub(super) async fn walk<E: HttpExecutor, T: Timer, S: StepSink>(
                     (&block.otherwise, table.else_first(id))
                 };
                 if steps.is_empty() {
-                    None
+                    // Judging took time, and nothing else reads the clock
+                    // as this `if` ends.
+                    limit.map(|_| timer.now())
                 } else {
                     // The `if` stays the running step of this list until
                     // its branch closes.
@@ -327,6 +331,7 @@ impl Future for Yield {
 mod tests {
     use std::num::{NonZeroU32, NonZeroU64};
     use std::pin::pin;
+    use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::{Arc, Mutex};
     use std::task::Waker;
     use std::time::Duration;
@@ -469,6 +474,122 @@ mod tests {
             outer,
         ));
         (end, timer.sleeps.into_inner().unwrap())
+    }
+
+    /// A clock that moves `tick` each time it is read, and counts the
+    /// readings. The plans it walks never sleep.
+    struct Ticks {
+        start: Instant,
+        tick: Duration,
+        readings: AtomicU32,
+    }
+
+    impl Timer for Ticks {
+        async fn sleep(&self, _: Duration) {
+            panic!("these plans never sleep")
+        }
+
+        async fn sleep_until(&self, _: Instant) {
+            panic!("these plans never sleep")
+        }
+
+        fn now(&self) -> Instant {
+            let reading = self.readings.fetch_add(1, Ordering::Relaxed) + 1;
+            self.start + self.tick * reading
+        }
+    }
+
+    /// Walks `steps` on a clock that moves 1 ms a reading, with an outer
+    /// limit `ahead` of its start if given, and gives how the walk ended and
+    /// how many readings it took.
+    fn walk_ticking(steps: Vec<Step>, ahead: Option<Duration>) -> (IterationEnd, u32) {
+        let timer = Ticks {
+            start: Instant::now(),
+            tick: Duration::from_millis(1),
+            readings: AtomicU32::new(0),
+        };
+        let outer = ahead.map(|ahead| timer.start + ahead);
+        let empty = Variables::new();
+        let mut iteration = Iteration {
+            vu: Vu {
+                id: NonZeroU32::MIN,
+                iteration: 0,
+            },
+            user: &mut UserState::new(()),
+            scopes: Scopes {
+                env: &empty,
+                global: &empty,
+                scenario: &empty,
+            },
+        };
+        let mut sink = |_: StepReport| panic!("a plan of waits reports nothing");
+        let end = block_on(walk(
+            &runner(steps),
+            &Unused,
+            &timer,
+            &mut iteration,
+            &mut sink,
+            outer,
+        ));
+        (end, timer.readings.into_inner())
+    }
+
+    /// An `if` whose `when` is false, with a `then` and an empty `else`.
+    fn if_with_empty_else() -> Step {
+        Step::If(IfStep {
+            when: Condition::Compare {
+                var: "vu.id".parse().unwrap(),
+                op: Comparison::Exists(false),
+            },
+            then: vec![Step::Wait(Duration::ZERO)],
+            otherwise: vec![],
+        })
+    }
+
+    /// The `if` takes a reading as it is due and one as it ends, so a loop
+    /// that started at 1 ms sees it end at 3 ms.
+    #[test]
+    fn an_empty_branch_keeps_to_a_loop_limit() {
+        let ms = Duration::from_millis;
+        let looped = |deadline| {
+            Step::Repeat(RepeatStep {
+                count: NonZeroU32::MIN,
+                deadline,
+                steps: vec![if_with_empty_else()],
+            })
+        };
+        assert_eq!(
+            walk_ticking(vec![looped(ms(2) - Duration::from_nanos(1))], None),
+            (deadline_at(0), 3)
+        );
+        assert_eq!(
+            walk_ticking(vec![looped(ms(2))], None),
+            (IterationEnd::Completed, 3)
+        );
+    }
+
+    #[test]
+    fn an_empty_branch_keeps_to_the_outer_limit() {
+        let ms = Duration::from_millis;
+        assert_eq!(
+            walk_ticking(
+                vec![if_with_empty_else()],
+                Some(ms(2) - Duration::from_nanos(1))
+            ),
+            (deadline_at(0), 2)
+        );
+        assert_eq!(
+            walk_ticking(vec![if_with_empty_else()], Some(ms(2))),
+            (IterationEnd::Completed, 2)
+        );
+    }
+
+    #[test]
+    fn an_empty_branch_reads_no_clock_without_a_limit() {
+        assert_eq!(
+            walk_ticking(vec![if_with_empty_else()], None),
+            (IterationEnd::Completed, 0)
+        );
     }
 
     fn deadline_at(index: usize) -> IterationEnd {
