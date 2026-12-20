@@ -22,11 +22,13 @@ use vush_core::protocol::{
 };
 use vush_core::runner::{
     Iteration, IterationEnd, RunnerError, ScenarioRunner, Scopes, StepFailure, StepReport, Timer,
-    Unsupported, UserState, Variables, Vu,
+    UserState, Variables, Vu,
 };
 
 #[path = "scenario/checks.rs"]
 mod checks;
+#[path = "scenario/conditions.rs"]
+mod conditions;
 #[path = "scenario/extraction.rs"]
 mod extraction;
 #[path = "scenario/variables.rs"]
@@ -137,13 +139,6 @@ fn runner(steps: Vec<Step>) -> ScenarioRunner {
     ScenarioRunner::new(plan(None, vec![scenario(steps)]), 0).unwrap()
 }
 
-fn refused(steps: Vec<Step>) -> (Unsupported, String) {
-    match ScenarioRunner::new(plan(None, vec![scenario(steps)]), 0) {
-        Err(RunnerError::Unsupported { feature, path }) => (feature, path.to_string()),
-        other => panic!("expected Unsupported, got {other:?}"),
-    }
-}
-
 fn header_step(value: &str) -> Step {
     with(get("/a"), |r| {
         r.headers = vec![("Authorization".to_owned(), tpl(value))];
@@ -203,44 +198,6 @@ fn extract(request: &mut RequestStep) {
 }
 
 #[test]
-fn each_unsupported_feature_is_refused_at_its_path() {
-    assert_eq!(
-        refused(vec![if_step()]),
-        (Unsupported::If, "scenarios[0].steps[0].if".to_owned())
-    );
-    assert_eq!(
-        refused(vec![
-            get("/a"),
-            repeat(1, Duration::from_secs(60), vec![if_step()]),
-        ]),
-        (
-            Unsupported::If,
-            "scenarios[0].steps[1].repeat.steps[0].if".to_owned()
-        )
-    );
-}
-
-#[test]
-fn only_the_first_refusal_in_plan_order_is_reported() {
-    let minute = Duration::from_secs(60);
-    let all = with(get("/a"), |r| {
-        r.expect.body_contains = Some(tpl("ok"));
-        check_json(r);
-    });
-    assert_eq!(
-        refused(vec![all.clone(), if_step(), if_step()]),
-        (Unsupported::If, "scenarios[0].steps[1].if".to_owned())
-    );
-    assert_eq!(
-        refused(vec![all, repeat(1, minute, vec![if_step()]), if_step()]),
-        (
-            Unsupported::If,
-            "scenarios[0].steps[1].repeat.steps[0].if".to_owned()
-        )
-    );
-}
-
-#[test]
 fn a_missing_scenario_is_no_scenario() {
     let plan = plan(None, vec![scenario(vec![get("/a")])]);
     let error = ScenarioRunner::new(plan, 1).unwrap_err();
@@ -249,32 +206,7 @@ fn a_missing_scenario_is_no_scenario() {
 }
 
 #[test]
-fn refusals_show_their_path_and_no_value() {
-    const CANARY: &str = "CANARY";
-    const S: &str = "scenarios[0].steps[0]";
-    let step = Step::If(IfStep {
-        when: Condition::Compare {
-            var: VarRef::VuId,
-            op: Comparison::Exists(true),
-        },
-        then: vec![with(get("/a"), |r| {
-            r.target = RequestTarget::Url(tpl("http://127.0.0.1/CANARY"));
-            r.expect.body_contains = Some(tpl(CANARY));
-            r.expect.json = vec![JsonAssertion {
-                path: "$.CANARY".parse().unwrap(),
-                op: Comparison::Exists(true),
-            }];
-        })],
-        otherwise: vec![],
-    });
-    let error = ScenarioRunner::new(plan(None, vec![scenario(vec![step])]), 0).unwrap_err();
-    let text = error.to_string();
-    assert_eq!(text, format!("{S}.if: an `if` step can't run yet"));
-    assert!(!text.contains(CANARY), "{text}");
-}
-
-#[test]
-fn a_scenario_with_nothing_unsupported_builds() {
+fn a_scenario_with_if_steps_builds() {
     let minute = Duration::from_secs(60);
     let steps = vec![
         with(get("/a"), |r| {
@@ -290,6 +222,7 @@ fn a_scenario_with_nothing_unsupported_builds() {
         header_step("Bearer ${env.TOKEN}"),
         get_path("/${vu.id}"),
         with(header_step("Bearer ${token}"), extract),
+        if_step(),
     ];
     let built = ScenarioRunner::new(
         plan(Some("http://${env.HOST}"), vec![scenario(steps.clone())]),
@@ -297,7 +230,7 @@ fn a_scenario_with_nothing_unsupported_builds() {
     );
     assert_eq!(
         format!("{:?}", built.unwrap()),
-        "ScenarioRunner { scenario: 0, steps: 9 }"
+        "ScenarioRunner { scenario: 0, steps: 11 }"
     );
     let mut second = scenario(vec![get("/a")]);
     second.name = "s1".to_owned();
