@@ -614,11 +614,20 @@
     - The schema and the runner's docs said every retry is judged against the filled values. They now say the values are filled once, before the first attempt, and the step is judged once, on its last attempt's response, as the code already did.
   - [x] Fix from Codex's second review of P3.3 (2026-12-19, on `f0dc751`): the architecture notes said response JSON is read so that memory doesn't grow with the body. A check copies each string or number it reads, bounded only by `max_response_size`, once for each path that reads it, so those copies can add up to more than the body. The notes now say so, and that P3.6 tracks bounding them.
   - [x] CI green on all four runners after the user pushes (plan Task 6). Run 50530685373 on `f85b959`, 2026-12-19, covering every fix through Codex's second review.
-- [ ] P3.4 Add structured `if/else` and conditions. Think time (`wait`) and bounded loops (`repeat`) moved to P3.1 on 2026-12-12.
-  - From P3.1: an `if` whose `when` reads a name with no value ends the iteration with `unset_variable`. Lift the runner's `If` refusal, and with it `Unsupported`.
-  - From P3.2: `exists: false` holds for a variable whose step failed, since a failed step clears it. A stored `null` exists.
-  - From P3.3: the comparisons take a variable in place of a path. Decide what a missing variable means for each one: P3.1 says `unset_variable`, and `exists: false` holds. A whole `"${x}"` in a `when` comparison keeps its type, as in `expect`.
+- [ ] P3.4 Add structured `if/else` and conditions (design approved 2026-12-19). Think time (`wait`) and bounded loops (`repeat`) moved to P3.1 on 2026-12-12.
+  - Spec: `docs/superpowers/specs/2026-12-19-phase-3-4-if-steps-design.md` · Plan: `docs/superpowers/plans/2026-12-19-phase-3-4-if-steps.md` (local only).
+  - Decided 2026-12-19:
+    - **Missing variables.** Only `exists` asks whether a variable is there. Any other comparison on a variable with no value ends the iteration as `unset_variable`, naming the `if`, as P3.1 recorded. A variable a failed step cleared is missing, and a stored `null` exists.
+    - **Typed, as in P3.3.** A comparison in `when` judges a variable with P3.3's comparisons. Where `expect.json` would fail, the comparison is false, so `not` makes it true. A whole `"${x}"` keeps its type. A list or object variable compares in place, with no copy.
+    - **`all` and `any` stop early**, left to right, at the first condition that decides them, so a guard written first protects the conditions after it.
+    - **Branches run as frames** in P3.1's walk, with one round, no deadline of their own and the limit around the `if`. `when` is judged once, as the `if` starts, after the clock reading every due step takes, so a passed limit wins over `unset_variable`.
+    - **Reports and paths.** An `if` isn't reported. Steps are numbered `if`, `then`, `else`, and paths read `…if.then[0]` and `…if.else[0]`. `RunnerError::Unsupported` and `Unsupported` are removed.
+  - [ ] Run `if` steps: branches in the step table and the walk, the condition judge, and no refusal (plan Task 1).
+  - [ ] Every example builds a runner, and branches on the real executor (plan Task 2).
+  - [ ] Documents (plan Task 3).
+  - [ ] CI green on all four runners after the user pushes (plan Task 4).
 - [ ] P3.5 Implement global/per-scenario declarative setup/teardown and define their failure policies.
+  - From P3.4: a hook's step list may hold an `if`, run with P3.4's rules. The `global.` and `scenario.` values hooks write are what a `when` reads there; until then they are missing, so only `exists` can test them.
   - From P3.2: hooks extract with the same code, and write `global.` or `scenario.` values in place of the user's variables.
   - From P3.1:
     - Run hooks on P3.1's walk, each run with a session of its own and `hook_timeout` as its outer limit. Number hook steps after `steps`, so P3.1's numbers don't move. Fill `scopes.global` and `scopes.scenario`.
@@ -643,6 +652,7 @@
   - From P2.4: `reset_each_iteration` restores a clone of the session taken after `vu_setup`. A clone has its own cookie jar.
   - From P2.7: the pool's sweep task outlives its pool by up to 90 s, because it sleeps first and sees the pool gone only at its next tick. Under `pool: vu`, each session's pool starts its own sweep task, where hyper-util's idle task exited when its pool was dropped. Decide whether the sweep should stop with its pool when per-VU pools arrive.
 - [ ] P4.4 Implement per-VU setup/teardown and cleanup on retirement/scale-down.
+  - From P3.4: `vu_setup` and `vu_teardown` may hold `if`, judged against the user's variables at that moment.
 - [ ] P4.5 Verify isolation under concurrency, memory bounds and closed-loop semantics.
 
 ## Phase 5 Execution Checklist — Open/load control and overload
@@ -661,6 +671,7 @@
 
 - [ ] P6.1 Document metric names/units/windows; bounded histograms and label cardinality.
   - From P3.3: each step's failure category is a metric dimension, and the attempt records give the network cause behind `no_response`.
+  - From P3.4: an iteration that an `if` ended has no step report. Count it from the iteration's ending, `unset_variable` naming the `if`.
 - [ ] P6.2 Aggregate request/iteration time, scheduler/queue delay, achieved rates, errors, drop reasons and in-flight counts.
   - From P2.2: `setup` goes to the first hop that asks for the connection's setup times. Under a shared pool, that may not be the hop that waited for the connection.
   - From P2.4: decide whether to count the cookies a full jar evicts and the `Set-Cookie` values it ignores. Today nothing counts them.
