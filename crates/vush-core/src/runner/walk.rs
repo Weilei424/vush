@@ -14,8 +14,10 @@ use crate::plan::{MAX_DURATION, Step};
 use crate::protocol::http::HttpExecutor;
 
 use super::build::StepTable;
+use super::condition::decide;
 use super::failure::StepFailure;
 use super::inputs::Iteration;
+use super::render::Values;
 use super::report::{IterationEnd, StepId, StepReport, StepSink};
 use super::request::run_request;
 use super::scenario::ScenarioRunner;
@@ -25,7 +27,8 @@ use super::step::Timer;
 /// blocks included, are a positive multiple of this.
 const STEPS_PER_YIELD: u64 = 16;
 
-/// One open step list: the scenario's `steps`, or a `repeat`'s.
+/// One open step list: the scenario's `steps`, a `repeat`'s, or the branch
+/// an `if` chose.
 struct Frame<'p> {
     /// The list's steps.
     steps: &'p [Step],
@@ -37,12 +40,13 @@ struct Frame<'p> {
     id: usize,
     /// How many rounds are left after this one.
     rounds: u32,
-    /// The `repeat`'s own deadline. `None` for the scenario's `steps`, and
-    /// for a `repeat` whose deadline would overflow the clock.
+    /// The `repeat`'s own deadline. `None` for the scenario's `steps`, for
+    /// a branch, and for a `repeat` whose deadline would overflow the clock.
     own: Option<Instant>,
     /// The limit the list's steps keep to: the earlier of `own` and the
-    /// limit of the list below, or the walk's outer limit for the scenario's
-    /// `steps`. `None` for no limit.
+    /// limit of the list below, the limit of the list below for a branch, or
+    /// the walk's outer limit for the scenario's `steps`. `None` for no
+    /// limit.
     limit: Option<Instant>,
 }
 
@@ -66,6 +70,18 @@ impl Frame<'_> {
 /// - A `wait` sleeps its duration through `timer`, `0s` included.
 /// - A `repeat` runs its `steps` `count` times. Every round reuses the same
 ///   numbers.
+/// - An `if` judges its `when` once, as it starts, against `iteration`'s
+///   values as they are then. Under a limit, that comes after the one
+///   reading as it is due, so a passed limit ends the iteration first.
+///   Judging reads no clock and sends nothing. When `when` holds, its
+///   `then` steps run, and otherwise its `else` steps. The chosen branch
+///   runs as a list of its own, with one round, no deadline of its own and
+///   the limit of the list around the `if`, which stays the running step of
+///   that list until the branch closes. An empty branch moves on to the step
+///   after the `if`, with no reading as it ends. An `if` isn't reported.
+/// - An `if` whose `when` can't be judged ends the iteration at once as
+///   `Failed`, naming the `if`, with `unset_variable`: no branch step runs
+///   and no variable changes.
 /// - A list that ends starts its next round, or else closes. When the
 ///   scenario's own list closes, the iteration is `Completed`.
 ///
@@ -98,9 +114,11 @@ impl Frame<'_> {
 ///   When the limit cuts it short, it ends the iteration once it wakes.
 /// - A limit ends the iteration as `Failed` with `deadline`, naming the
 ///   outermost `repeat` whose own deadline has passed by the reading that
-///   ended it. When none has, which only `outer` can cause, it names the
-///   step of the scenario's `steps` that was running, even one that just
-///   ended past the limit, or was due to start.
+///   ended it. An `if` has no deadline of its own, so it is never the
+///   `repeat` named. When none has passed, which only `outer` can cause, it
+///   names the step of the scenario's `steps` that was running, even one
+///   that just ended past the limit, or was due to start, which may be an
+///   `if`.
 pub(super) async fn walk<E: HttpExecutor, T: Timer, S: StepSink>(
     runner: &ScenarioRunner,
     executor: &E,
@@ -132,7 +150,7 @@ pub(super) async fn walk<E: HttpExecutor, T: Timer, S: StepSink>(
                 frame.id = frame.first;
             } else {
                 // A list closes. The step running in the list below it was
-                // its `repeat`, so the step after that one is due.
+                // its `repeat` or `if`, so the step after that one is due.
                 frames.pop();
                 if let Some(below) = frames.last_mut() {
                     below.advance(table);
@@ -212,7 +230,40 @@ pub(super) async fn walk<E: HttpExecutor, T: Timer, S: StepSink>(
                 });
                 continue;
             }
-            Step::If(_) => unreachable!("building a runner refuses every `if` step"),
+            Step::If(block) => {
+                let values = Values {
+                    vu: iteration.vu,
+                    user: &iteration.user.variables,
+                    scopes: iteration.scopes,
+                };
+                let Ok(holds) = decide(&block.when, &values) else {
+                    return IterationEnd::Failed {
+                        step: StepId::new(id),
+                        failure: StepFailure::UnsetVariable,
+                    };
+                };
+                let (steps, first) = if holds {
+                    (&block.then, id + 1)
+                } else {
+                    (&block.otherwise, table.else_first(id))
+                };
+                if steps.is_empty() {
+                    None
+                } else {
+                    // The `if` stays the running step of this list until
+                    // its branch closes.
+                    frames.push(Frame {
+                        steps,
+                        first,
+                        next: 0,
+                        id: first,
+                        rounds: 0,
+                        own: None,
+                        limit,
+                    });
+                    continue;
+                }
+            }
         };
         // A step that ended past its list's limit ends the walk through the
         // limit. One that ended exactly at it doesn't.
