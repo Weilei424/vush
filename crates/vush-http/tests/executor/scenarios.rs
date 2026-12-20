@@ -9,9 +9,10 @@ use std::time::Duration;
 
 use rustls::RootCertStore;
 use vush_core::plan::{
-    Body, ClosedStop, ClosedVusLoad, Comparison, Expect, ExtractSource, Extraction, HttpSettings,
-    HttpVersion, JsonAssertion, JsonTemplate, LoadModel, PlanDraft, RepeatStep, RequestStep,
-    RequestTarget, ResourceLimits, Scalar, Scenario, StatePolicy, Step, Template, WorkloadPlan,
+    Body, ClosedStop, ClosedVusLoad, Comparison, Condition, Expect, ExtractSource, Extraction,
+    HttpSettings, HttpVersion, IfStep, JsonAssertion, JsonTemplate, LoadModel, PlanDraft,
+    RepeatStep, RequestStep, RequestTarget, ResourceLimits, Scalar, Scenario, StatePolicy, Step,
+    Template, VarRef, WorkloadPlan,
 };
 use vush_core::protocol::http::HttpExecutor;
 use vush_core::protocol::{
@@ -971,5 +972,130 @@ async fn an_empty_host_sends_nothing() {
             },
             "{row}"
         );
+    }
+}
+
+fn var_equals(var: &str, text: &str) -> Condition {
+    Condition::Compare {
+        var: var.parse::<VarRef>().unwrap(),
+        op: Comparison::Equals(Scalar::String(template(text))),
+    }
+}
+
+fn var_exists(var: &str) -> Condition {
+    Condition::Compare {
+        var: var.parse::<VarRef>().unwrap(),
+        op: Comparison::Exists(true),
+    }
+}
+
+fn if_step(when: Condition, then: Vec<Step>, otherwise: Vec<Step>) -> Step {
+    Step::If(IfStep {
+        when,
+        then,
+        otherwise,
+    })
+}
+
+/// A value a response extracted picks the branch the server sees.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_extracted_value_picks_the_branch_on_the_wire() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let log = seen.clone();
+    let addr = spawn_h1(move |request| {
+        let path = request.uri().path().to_owned();
+        let role = match request.uri().query() {
+            Some("as=admin") => "admin",
+            _ => "guest",
+        };
+        log.lock().unwrap().push(path);
+        async move { reply(200, &[], format!("{{\"role\":\"{role}\"}}")) }
+    })
+    .await;
+    let executor = executor(HttpVersion::Http1);
+    for (who, branch) in [("admin", "/admin"), ("guest", "/user")] {
+        let mut login = request("GET", format!("http://{addr}/login?as={who}"));
+        login.extract = vec![extract_json("role", "$.role")];
+        let runner = runner(vec![
+            Step::Request(Box::new(login)),
+            if_step(
+                var_equals("role", "admin"),
+                vec![get_step(format!("http://{addr}/admin"))],
+                vec![get_step(format!("http://{addr}/user"))],
+            ),
+        ]);
+        seen.lock().unwrap().clear();
+        let mut user = UserState::new(executor.new_session());
+        let mut reports = Vec::new();
+        let end = run_as(
+            &runner,
+            &executor,
+            &mut user,
+            1,
+            0,
+            &Variables::new(),
+            &mut reports,
+        )
+        .await;
+        assert_eq!(end, IterationEnd::Completed);
+        assert_eq!(*seen.lock().unwrap(), ["/login", branch]);
+    }
+}
+
+/// A failed login clears `token`: guarded by `exists`, the `if` takes its
+/// else branch, and unguarded it ends the iteration as `unset_variable`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cleared_token_is_guarded_on_the_wire() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let log = seen.clone();
+    let addr = spawn_h1(move |request| {
+        let path = request.uri().path().to_owned();
+        let status = if path == "/login" { 500 } else { 200 };
+        log.lock().unwrap().push(path);
+        async move { reply(status, &[], "no") }
+    })
+    .await;
+    let executor = executor(HttpVersion::Http1);
+    let guards = [
+        Condition::All(vec![var_exists("token"), var_equals("token", "old")]),
+        var_equals("token", "old"),
+    ];
+    for (i, when) in guards.into_iter().enumerate() {
+        let mut login = request("GET", format!("http://{addr}/login"));
+        login.required = false;
+        login.extract = vec![extract_json("token", "$.token")];
+        let runner = runner(vec![
+            Step::Request(Box::new(login)),
+            if_step(
+                when,
+                vec![get_step(format!("http://{addr}/with"))],
+                vec![get_step(format!("http://{addr}/without"))],
+            ),
+        ]);
+        seen.lock().unwrap().clear();
+        let mut user = UserState::new(executor.new_session());
+        user.variables
+            .set("token", JsonValue::String("old".to_owned()));
+        let mut reports = Vec::new();
+        let end = run_as(
+            &runner,
+            &executor,
+            &mut user,
+            1,
+            0,
+            &Variables::new(),
+            &mut reports,
+        )
+        .await;
+        if i == 0 {
+            assert_eq!(end, IterationEnd::Completed);
+            assert_eq!(*seen.lock().unwrap(), ["/login", "/without"]);
+        } else {
+            let IterationEnd::Failed { step, failure } = end else {
+                panic!("expected Failed, got {end:?}");
+            };
+            assert_eq!((step.index(), failure), (1, StepFailure::UnsetVariable));
+            assert_eq!(*seen.lock().unwrap(), ["/login"]);
+        }
     }
 }
