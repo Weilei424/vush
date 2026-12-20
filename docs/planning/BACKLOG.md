@@ -628,6 +628,9 @@
   - [x] Fixes from the final review (2026-12-19, on `69b789a`):
     - Proof tests the spec requires: `gte`, `lt` and `lte` on every row of the table; each comparison but `exists` on a missing variable, and a `${…}` with no value in `not_equals` and `contains`, ending the iteration as `unset_variable`; a request in a branch cut at its `repeat`'s limit, required or optional, failing as `deadline`; the outer `repeat` named when its deadline and one in its branch have both passed; and the walk's outer limit naming the `if` whose branch runs. Each passed on arrival.
     - Wording: the schema's `if` section links the Comparisons table, says the step after the `if` is due when its branch ends, and that `when` reads the variables, not only the user's. The architecture notes say the runner refuses no kind of step, since `NoScenario` remains.
+  - [x] Fixes from Codex's review (2026-12-20, on `f4aa75f`):
+    - An `if` whose chosen branch is empty reads the clock as it ends, under a limit, so time spent judging `when` past a loop's limit ends the iteration, even as the loop's last step. One exactly at the limit doesn't.
+    - A comparison in `when` looks up its variable first, so a missing one fills nothing unless the comparison is `exists`.
   - [ ] CI green on all four runners after the user pushes (plan Task 4).
 - [ ] P3.5 Implement global/per-scenario declarative setup/teardown and define their failure policies.
   - From P3.4: a hook's step list may hold an `if`, run with P3.4's rules. The `global.` and `scenario.` values hooks write are what a `when` reads there; until then they are missing, so only `exists` can test them. Under `hook_timeout`, the walk's outer limit can end a hook run naming the running step of the hook's list, which may be an `if`. Revisit config-schema's "never the `if`" sentence, in its `if` section, when P3.5 decides which step a hook run names (below).
