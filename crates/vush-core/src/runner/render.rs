@@ -33,7 +33,7 @@ pub(super) struct Unset;
 
 impl<'a> Values<'a> {
     /// The value `var` reads. `vu.id` and `vu.iteration` always have one.
-    fn get(&self, var: &VarRef) -> Result<Cow<'a, JsonValue>, Unset> {
+    pub(super) fn get(&self, var: &VarRef) -> Result<Cow<'a, JsonValue>, Unset> {
         let (store, name) = match var {
             VarRef::Vu(name) => (self.user, name),
             VarRef::Scenario(name) => (self.scopes.scenario, name),
