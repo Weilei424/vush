@@ -88,15 +88,18 @@ pub(super) fn decide(when: &Condition, values: &Values<'_>) -> Result<bool, Unse
 }
 
 /// Judges `var` with `op`. Only `exists` judges a variable with no value;
-/// any other comparison of one can't be judged.
+/// any other comparison of one can't be judged. The variable is looked up
+/// first, so a comparison of a missing one fills nothing unless it is
+/// `exists`.
 fn compare(var: &VarRef, op: &Comparison, values: &Values<'_>) -> Result<bool, Unset> {
+    let seen = values.get(var);
+    if seen.is_err() && !matches!(op, Comparison::Exists(_)) {
+        return Err(Unset);
+    }
     let expected = Expected::fill(op, values)?;
-    match values.get(var) {
+    match seen {
         Ok(value) => Ok(holds(Seen::Value(&value), &expected)),
-        Err(Unset) if matches!(expected, Expected::Exists(_)) => {
-            Ok(holds(Seen::Missing, &expected))
-        }
-        Err(Unset) => Err(Unset),
+        Err(Unset) => Ok(holds(Seen::Missing, &expected)),
     }
 }
 
@@ -382,6 +385,18 @@ mod tests {
         assert_eq!(with_z(s("abc"), has("${z}")), U);
         assert_eq!(with_z(s("abc"), equals("a${z}")), U);
         assert_eq!(with_z(JsonValue::Null, equals("${z}")), T);
+    }
+
+    /// The result is the same in either order, so this only pins it. A
+    /// missing variable is unset before the value is filled, which keeps
+    /// 1,024 copies of a 64 KiB string from being built.
+    #[test]
+    fn a_missing_variable_is_unset_before_its_value_is_filled() {
+        let big = [("big", s(&"a".repeat(64 * 1024)))];
+        let many = "${big}".repeat(1024);
+        assert_eq!(judge(&big, &when("token", has(&many))), U);
+        assert_eq!(judge(&big, &when("token", equals(&many))), U);
+        assert_eq!(judge(&big, &when("token", Comparison::Exists(false))), T);
     }
 
     #[test]
