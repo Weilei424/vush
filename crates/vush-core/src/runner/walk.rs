@@ -103,10 +103,10 @@ impl Frame<'_> {
 ///   can't make the step it reports end past its limit, but it counts
 ///   against the step due next.
 /// - A request, `wait` or empty-branch `if` step that ends after its list's
-///   limit ends the iteration, a request step once it is reported, unless a `required`
-///   failure of its own ended it first. One that ends exactly at the limit
-///   doesn't, so a list whose last step ends there still finishes normally,
-///   and the step due next is checked in turn.
+///   limit ends the iteration, a request step once it is reported, unless a
+///   `required` failure of its own ended it first. One that ends exactly at
+///   the limit doesn't, so a list whose last step ends there still finishes
+///   normally, and the step due next is checked in turn.
 /// - A request step's attempts and retry delays keep to the limit. A failure
 ///   the limit cut short is `deadline`, and ends the iteration whether the
 ///   step is `required` or not. A step that passed stays passed.
