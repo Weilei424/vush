@@ -614,7 +614,7 @@
     - The schema and the runner's docs said every retry is judged against the filled values. They now say the values are filled once, before the first attempt, and the step is judged once, on its last attempt's response, as the code already did.
   - [x] Fix from Codex's second review of P3.3 (2026-12-19, on `f0dc751`): the architecture notes said response JSON is read so that memory doesn't grow with the body. A check copies each string or number it reads, bounded only by `max_response_size`, once for each path that reads it, so those copies can add up to more than the body. The notes now say so, and that P3.6 tracks bounding them.
   - [x] CI green on all four runners after the user pushes (plan Task 6). Run 50530685373 on `f85b959`, 2026-12-19, covering every fix through Codex's second review.
-- [ ] P3.4 Add structured `if/else` and conditions (design approved 2026-12-19). Think time (`wait`) and bounded loops (`repeat`) moved to P3.1 on 2026-12-12.
+- [x] P3.4 Add structured `if/else` and conditions (design approved 2026-12-19, finished 2026-12-20). Think time (`wait`) and bounded loops (`repeat`) moved to P3.1 on 2026-12-12.
   - Spec: `docs/superpowers/specs/2026-12-19-phase-3-4-if-steps-design.md` · Plan: `docs/superpowers/plans/2026-12-19-phase-3-4-if-steps.md` (local only).
   - Decided 2026-12-19:
     - **Missing variables.** Only `exists` asks whether a variable is there. Any other comparison on a variable with no value ends the iteration as `unset_variable`, naming the `if`, as P3.1 recorded. A variable a failed step cleared is missing, and a stored `null` exists.
@@ -631,7 +631,7 @@
   - [x] Fixes from Codex's review (2026-12-20, on `f4aa75f`):
     - An `if` whose chosen branch is empty reads the clock as it ends, under a limit, so time spent judging `when` past a loop's limit ends the iteration, even as the loop's last step. One exactly at the limit doesn't.
     - A comparison in `when` looks up its variable first, so a missing one fills nothing unless the comparison is `exists`.
-  - [ ] CI green on all four runners after the user pushes (plan Task 4).
+  - [x] CI green on all four runners after the user pushes (plan Task 4). Run 50672431608 on `0209d85`, 2026-12-20, covering every fix through Codex's first review.
 - [ ] P3.5 Implement global/per-scenario declarative setup/teardown and define their failure policies.
   - From P3.4: a hook's step list may hold an `if`, run with P3.4's rules. The `global.` and `scenario.` values hooks write are what a `when` reads there; until then they are missing, so only `exists` can test them. Under `hook_timeout`, the walk's outer limit can end a hook run naming the running step of the hook's list, which may be an `if`. Revisit config-schema's "never the `if`" sentence, in its `if` section, when P3.5 decides which step a hook run names (below).
   - From P3.2: hooks extract with the same code, and write `global.` or `scenario.` values in place of the user's variables.
