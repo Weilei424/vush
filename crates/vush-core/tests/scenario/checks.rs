@@ -839,7 +839,11 @@ fn no_check_shows_a_secret() {
         then: vec![get("/a")],
         otherwise: vec![],
     });
-    let error = ScenarioRunner::new(plan(None, vec![scenario(vec![step])]), 0).unwrap_err();
-    let shown = format!("{error} {error:?}");
+    // `vu.id` is 1, which isn't the text, so the `if` moves on.
+    let branching = ScenarioRunner::new(plan(None, vec![scenario(vec![step])]), 0).unwrap();
+    let (fake, end, reports) = run_user(&branching, vec![], &mut UserState::new(()));
+    assert!(fake.paths().is_empty());
+    assert_eq!(end, IterationEnd::Completed);
+    let shown = format!("{reports:?} {end:?} {branching:?}");
     assert!(!shown.contains("CANARY"), "{shown}");
 }
