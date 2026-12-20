@@ -4,8 +4,10 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use vush_config::{Format, load};
+use vush_core::runner::ScenarioRunner;
 
 fn examples_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples")
@@ -82,5 +84,18 @@ fn each_example_builds_the_same_plan_from_yaml_and_json() {
         let yaml_plan = load_example(&yaml[0]);
         let json_plan = load_example(&json[0]);
         assert_eq!(yaml_plan, json_plan, "{stem}");
+    }
+}
+
+#[test]
+fn every_example_scenario_builds_a_runner() {
+    for name in example_files() {
+        let plan = Arc::new(load_example(&name));
+        for index in 0..plan.scenarios().len() {
+            assert!(
+                ScenarioRunner::new(plan.clone(), index).is_ok(),
+                "{name}: scenario {index} builds no runner"
+            );
+        }
     }
 }
