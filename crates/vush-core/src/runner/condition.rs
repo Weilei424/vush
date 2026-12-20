@@ -291,6 +291,39 @@ mod tests {
         }
     }
 
+    /// `gt`, `gte`, `lt` and `lte` on every row of the spec's table for a
+    /// variable `x`: each compares a number by value, either side of its
+    /// bound, and is false for every other type. On a missing `x` none can
+    /// be judged.
+    #[test]
+    fn every_order_comparison_judges_a_number() {
+        let rows = [
+            (None, [U, U, U, U, U, U, U, U]),
+            (Some(JsonValue::Null), [F, F, F, F, F, F, F, F]),
+            (Some(JsonValue::Bool(true)), [F, F, F, F, F, F, F, F]),
+            (Some(int(5)), [T, F, T, F, T, F, T, F]),
+            (Some(float(5.0)), [T, F, T, F, T, F, T, F]),
+            (Some(s("5")), [F, F, F, F, F, F, F, F]),
+            (Some(list(vec![int(5)])), [F, F, F, F, F, F, F, F]),
+            (Some(object(vec![("a", int(5))])), [F, F, F, F, F, F, F, F]),
+        ];
+        for (row, (x, want)) in rows.into_iter().enumerate() {
+            let pairs: Vec<_> = x.into_iter().map(|x| ("x", x)).collect();
+            let ops = [
+                Comparison::Gt(Int(4)),
+                Comparison::Gt(Int(5)),
+                Comparison::Gte(Int(5)),
+                Comparison::Gte(Int(6)),
+                Comparison::Lt(Int(6)),
+                Comparison::Lt(Int(5)),
+                Comparison::Lte(Int(5)),
+                Comparison::Lte(Int(4)),
+            ];
+            let got = ops.map(|op| judge(&pairs, &when("x", op)));
+            assert_eq!(got, want, "row {row}");
+        }
+    }
+
     #[test]
     fn a_stored_null_exists_and_equals_only_null() {
         let pairs = [("x", JsonValue::Null)];
