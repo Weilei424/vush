@@ -623,7 +623,7 @@
     - **Branches run as frames** in P3.1's walk, with one round, no deadline of their own and the limit around the `if`. `when` is judged once, as the `if` starts, after the clock reading every due step takes, so a passed limit wins over `unset_variable`.
     - **Reports and paths.** An `if` isn't reported. Steps are numbered `if`, `then`, `else`, and paths read `…if.then[0]` and `…if.else[0]`. `RunnerError::Unsupported` and `Unsupported` are removed.
   - [x] Run `if` steps: branches in the step table and the walk, the condition judge, and no refusal (plan Task 1).
-  - [ ] Every example builds a runner, and branches on the real executor (plan Task 2).
+  - [x] Every example builds a runner, and branches on the real executor (plan Task 2).
   - [ ] Documents (plan Task 3).
   - [ ] CI green on all four runners after the user pushes (plan Task 4).
 - [ ] P3.5 Implement global/per-scenario declarative setup/teardown and define their failure policies.
