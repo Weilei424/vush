@@ -1,5 +1,5 @@
-//! The walk: one iteration of a scenario's steps, in order, with a stack of
-//! its own.
+//! The walk: one run of a step list, an iteration's `steps` or a hook's
+//! list, in order, with a stack of its own.
 //!
 //! The walk keeps one frame per open step list in a list of its own, sized
 //! when the runner was built, instead of calling itself. So nesting costs no
@@ -8,26 +8,124 @@
 
 use std::pin::Pin;
 use std::task::{Context, Poll};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use crate::plan::{MAX_DURATION, Step};
+use crate::plan::{MAX_DURATION, Step, Template};
 use crate::protocol::http::HttpExecutor;
 
 use super::build::StepTable;
 use super::condition::decide;
 use super::failure::StepFailure;
-use super::inputs::Iteration;
+use super::inputs::{NONE, Scopes, Variables, Vu};
 use super::render::Values;
 use super::report::{IterationEnd, StepId, StepReport, StepSink};
 use super::request::run_request;
-use super::scenario::ScenarioRunner;
 use super::step::Timer;
 
 /// The walk yields before starting a step when the steps it started so far,
 /// blocks included, are a positive multiple of this.
 const STEPS_PER_YIELD: u64 = 16;
 
-/// One open step list: the scenario's `steps`, a `repeat`'s, or the branch
+/// The settings a list's steps read.
+#[derive(Clone, Copy)]
+pub(super) struct Settings<'p> {
+    /// The plan's `base_url`, which a request's `path` joins.
+    pub base_url: Option<&'p Template>,
+    /// How many redirects each attempt follows. This and the two below are
+    /// the file's for a file hook, and the scenario's merged ones for its
+    /// iterations and hooks.
+    pub redirects: u32,
+    /// The most bytes a value `extract` keeps may have.
+    pub max_variable_size: u64,
+    /// The limit of a whole hook run. An iteration doesn't read it.
+    pub hook_timeout: Duration,
+}
+
+/// What a walk runs: one top-level list of a runner's table.
+pub(super) struct List<'p> {
+    /// The table that numbers the list.
+    pub table: &'p StepTable,
+    /// The list's steps.
+    pub steps: &'p [Step],
+    /// The number of `steps[0]`: `table.start(root)`.
+    pub first: usize,
+    /// What the list's steps read besides their values.
+    pub settings: Settings<'p>,
+}
+
+/// Whose run it is, and so which scope its store is.
+#[derive(Clone, Copy)]
+pub(super) enum Own {
+    /// A user's iteration, with its numbers: the store is the user's own
+    /// variables.
+    User(Vu),
+    /// A file-level hook: the store is the `global.` values.
+    Global,
+    /// A scenario's hook: the store is its `scenario.` values.
+    Scenario,
+}
+
+/// What a walk reads and writes besides the plan.
+pub(super) struct State<'a, S> {
+    /// The session every request of the run is sent on.
+    pub session: &'a mut S,
+    /// Whose run it is.
+    pub own: Own,
+    /// The store `extract` writes: the user's variables, or the `global.`
+    /// or `scenario.` values.
+    pub store: &'a mut Variables,
+    /// The read-only stores. The one `own` names is read from `store`
+    /// instead.
+    pub scopes: Scopes<'a>,
+}
+
+impl<S> State<'_, S> {
+    /// The values the run's references read. An iteration reads `store` as
+    /// the user's own names, and `scopes` for the rest. A hook reads its own
+    /// scope from `store`, and has no value for a user's own names,
+    /// `vu.id` or `vu.iteration`. A file hook has none for `scenario.` names
+    /// either.
+    pub(super) fn values(&self) -> Values<'_> {
+        values(self.own, self.store, self.scopes)
+    }
+
+    /// The session and the values, borrowed apart, so a request step can
+    /// send on the session while its checks still borrow the values.
+    pub(super) fn split(&mut self) -> (&mut S, Values<'_>) {
+        (self.session, values(self.own, self.store, self.scopes))
+    }
+}
+
+/// The values a run of `own` reads, with `store` as its own scope.
+fn values<'v>(own: Own, store: &'v Variables, scopes: Scopes<'v>) -> Values<'v> {
+    match own {
+        Own::User(vu) => Values {
+            vu: Some(vu),
+            user: store,
+            scopes,
+        },
+        Own::Global => Values {
+            vu: None,
+            user: &NONE,
+            scopes: Scopes {
+                env: scopes.env,
+                global: store,
+                scenario: &NONE,
+            },
+        },
+        Own::Scenario => Values {
+            vu: None,
+            user: &NONE,
+            scopes: Scopes {
+                env: scopes.env,
+                global: scopes.global,
+                scenario: store,
+            },
+        },
+    }
+}
+
+/// One open step list: the list the walk runs, a `repeat`'s, or the branch
 /// an `if` chose.
 struct Frame<'p> {
     /// The list's steps.
@@ -40,12 +138,12 @@ struct Frame<'p> {
     id: usize,
     /// How many rounds are left after this one.
     rounds: u32,
-    /// The `repeat`'s own deadline. `None` for the scenario's `steps`, for
+    /// The `repeat`'s own deadline. `None` for the list the walk runs, for
     /// a branch, and for a `repeat` whose deadline would overflow the clock.
     own: Option<Instant>,
     /// The limit the list's steps keep to: the earlier of `own` and the
     /// limit of the list below, the limit of the list below for a branch, or
-    /// the walk's outer limit for the scenario's `steps`. `None` for no
+    /// the walk's outer limit for the list the walk runs. `None` for no
     /// limit.
     limit: Option<Instant>,
 }
@@ -58,41 +156,43 @@ impl Frame<'_> {
     }
 }
 
-/// Runs `iteration` of `runner`'s scenario on `executor` and `timer`, and
-/// reports each request step to `sink` as it is judged.
+/// Runs `list`, an iteration's `steps` or a hook's list, on `executor` and
+/// `timer`, with `state`'s session and values, and reports each request
+/// step to `sink` as it is judged.
 ///
 /// - Each step starts once the one before it has ended, after a yield when
 ///   the steps started so far are a positive multiple of 16.
-/// - A request step is built from `iteration`'s values, sent and judged,
-///   then reported. One that reads a name with no value fails without being
-///   sent. A failure of a `required` one ends the iteration there, wherever
-///   it is.
+/// - A request step is built from `state`'s values, sent on its session and
+///   judged, then reported. It writes or clears names in `state.store`. One
+///   that reads a name with no value fails without being sent. A failure of
+///   a `required` one ends the run there, wherever it is.
 /// - A `wait` sleeps its duration through `timer`, `0s` included.
 /// - A `repeat` runs its `steps` `count` times. Every round reuses the same
 ///   numbers.
-/// - An `if` judges its `when` once, as it starts, against `iteration`'s
-///   values as they are then. Under a limit, that comes after the one
-///   reading as it is due, so a passed limit ends the iteration first.
-///   Judging reads no clock and sends nothing. When `when` holds, its
-///   `then` steps run, and otherwise its `else` steps. The chosen branch
-///   runs as a list of its own, with one round, no deadline of its own and
-///   the limit of the list around the `if`, which stays the running step of
-///   that list until the branch closes. An empty branch moves on to the step
-///   after the `if`, which under a limit takes one reading as it ends. An
-///   `if` isn't reported.
-/// - An `if` whose `when` can't be judged ends the iteration at once as
-///   `Failed`, naming the `if`, with `unset_variable`: no branch step runs
-///   and no variable changes.
-/// - A list that ends starts its next round, or else closes. When the
-///   scenario's own list closes, the iteration is `Completed`.
+/// - An `if` judges its `when` once, as it starts, against `state`'s values
+///   as they are then. Under a limit, that comes after the one reading as
+///   it is due, so a passed limit ends the run first. Judging reads no
+///   clock and sends nothing. When `when` holds, its `then` steps run, and
+///   otherwise its `else` steps. The chosen branch runs as a list of its
+///   own, with one round, no deadline of its own and the limit of the list
+///   around the `if`, which stays the running step of that list until the
+///   branch closes. An empty branch moves on to the step after the `if`,
+///   which under a limit takes one reading as it ends. An `if` isn't
+///   reported.
+/// - An `if` whose `when` can't be judged ends the run at once as `Failed`,
+///   naming the `if`, with `unset_variable`: no branch step runs and no
+///   variable changes.
+/// - A list that ends starts its next round, or else closes. When the list
+///   the walk runs closes, the run is `Completed`.
 ///
 /// Limits are instants on `timer`'s clock:
 ///
 /// - A `repeat`'s own deadline is its `deadline`, lowered to
 ///   [`MAX_DURATION`], after the time it starts, or none if that would
 ///   overflow. Its steps keep to its limit: the earlier of its own deadline
-///   and the limit around it. The scenario's `steps` keep to `outer`, which
-///   is `None` for no limit.
+///   and the limit around it. The list the walk runs keeps to `outer`: `None`
+///   for an iteration, which has no limit, and the end of `hook_timeout` for
+///   a hook run.
 /// - Under a limit, the walk reads the clock once as a step is due. The step
 ///   doesn't start when that reading is at or past the limit.
 /// - Under a limit, the walk also reads the clock once as a request, `wait`
@@ -103,39 +203,38 @@ impl Frame<'_> {
 ///   can't make the step it reports end past its limit, but it counts
 ///   against the step due next.
 /// - A request, `wait` or empty-branch `if` step that ends after its list's
-///   limit ends the iteration, a request step once it is reported, unless a
+///   limit ends the run, a request step once it is reported, unless a
 ///   `required` failure of its own ended it first. One that ends exactly at
 ///   the limit doesn't, so a list whose last step ends there still finishes
 ///   normally, and the step due next is checked in turn.
 /// - A request step's attempts and retry delays keep to the limit. A failure
-///   the limit cut short is `deadline`, and ends the iteration whether the
-///   step is `required` or not. A step that passed stays passed.
+///   the limit cut short is `deadline`, and ends the run whether the step is
+///   `required` or not. A step that passed stays passed.
 /// - A `wait` under a limit ends `duration` after the reading as it is due,
 ///   or at the limit if that is earlier, and is armed at that instant with
 ///   [`Timer::sleep_until`], so it ends by the limit even when armed late.
-///   When the limit cuts it short, it ends the iteration once it wakes.
-/// - A limit ends the iteration as `Failed` with `deadline`, naming the
-///   outermost `repeat` whose own deadline has passed by the reading that
-///   ended it. An `if` has no deadline of its own, so it is never the
-///   `repeat` named. When none has passed, which only `outer` can cause, it
-///   names the step of the scenario's `steps` that was running, even one
-///   that just ended past the limit, or was due to start, which may be an
-///   `if`.
+///   When the limit cuts it short, it ends the run once it wakes.
+/// - A limit ends the run as `Failed` with `deadline`, naming the outermost
+///   `repeat` whose own deadline has passed by the reading that ended it.
+///   An `if` has no deadline of its own, so it is never the `repeat` named.
+///   When none has passed, which only `outer` can cause, it names the step
+///   of the list the walk runs that was running, even one that just ended
+///   past the limit, or was due to start, which may be an `if`.
 pub(super) async fn walk<E: HttpExecutor, T: Timer, S: StepSink>(
-    runner: &ScenarioRunner,
+    list: &List<'_>,
     executor: &E,
     timer: &T,
-    iteration: &mut Iteration<'_, E::Session>,
+    state: &mut State<'_, E::Session>,
     sink: &mut S,
     outer: Option<Instant>,
 ) -> IterationEnd {
-    let table = runner.table();
+    let table = list.table;
     let mut frames = Vec::with_capacity(table.depth());
     frames.push(Frame {
-        steps: &runner.scenario().steps,
-        first: 0,
+        steps: list.steps,
+        first: list.first,
         next: 0,
-        id: 0,
+        id: list.first,
         rounds: 0,
         own: None,
         limit: outer,
@@ -178,7 +277,7 @@ pub(super) async fn walk<E: HttpExecutor, T: Timer, S: StepSink>(
         let ended = match step {
             Step::Request(request) => {
                 let (record, failure) =
-                    run_request(runner, executor, timer, iteration, request, limit).await;
+                    run_request(&list.settings, executor, timer, state, request, limit).await;
                 // Read before the report, so the time the sink takes
                 // doesn't count.
                 let now = timer.now();
@@ -233,12 +332,7 @@ pub(super) async fn walk<E: HttpExecutor, T: Timer, S: StepSink>(
                 continue;
             }
             Step::If(block) => {
-                let values = Values {
-                    vu: iteration.vu,
-                    user: &iteration.user.variables,
-                    scopes: iteration.scopes,
-                };
-                let Ok(holds) = decide(&block.when, &values) else {
+                let Ok(holds) = decide(&block.when, &state.values()) else {
                     return IterationEnd::Failed {
                         step: StepId::new(id),
                         failure: StepFailure::UnsetVariable,
@@ -284,7 +378,7 @@ pub(super) async fn walk<E: HttpExecutor, T: Timer, S: StepSink>(
 /// How a limit ends the walk at `now`: `Failed` with `deadline`, naming the
 /// outermost `repeat` whose own deadline has passed. A `repeat` is the
 /// running step of the list below its own. When none has passed, it names
-/// the running or due step of the bottom list, the scenario's `steps`, which
+/// the running or due step of the bottom list, the list the walk runs, which
 /// `frames` always holds. A step that ended past its limit hasn't moved its
 /// list on, so it is still that list's running step.
 fn limit_ended(frames: &[Frame<'_>], now: Instant) -> IterationEnd {
@@ -297,7 +391,7 @@ fn limit_ended(frames: &[Frame<'_>], now: Instant) -> IterationEnd {
         .unwrap_or_else(|| {
             frames
                 .first()
-                .expect("the scenario's own frame is never popped before the walk returns")
+                .expect("the walk's own list is never popped before the walk returns")
                 .id
         });
     IterationEnd::Failed {
@@ -329,6 +423,7 @@ impl Future for Yield {
 
 #[cfg(test)]
 mod tests {
+    use std::borrow::Cow;
     use std::num::{NonZeroU32, NonZeroU64};
     use std::pin::pin;
     use std::sync::atomic::{AtomicU32, Ordering};
@@ -338,12 +433,14 @@ mod tests {
 
     use super::*;
     use crate::plan::{
-        ClosedStop, ClosedVusLoad, Comparison, Condition, HttpSettings, IfStep, LoadModel,
-        PlanDraft, RepeatStep, ResourceLimits, Scenario, StatePolicy, WorkloadPlan,
+        ClosedStop, ClosedVusLoad, Comparison, Condition, HttpSettings, IfStep, JsonNumber,
+        LoadModel, PlanDraft, RepeatStep, ResourceLimits, Scenario, StatePolicy, VarRef,
+        WorkloadPlan,
     };
-    use crate::protocol::Failure;
     use crate::protocol::http::{HttpHop, HttpRequest, HttpResponse};
-    use crate::runner::{Scopes, UserState, Variables, Vu};
+    use crate::protocol::{Failure, JsonValue};
+    use crate::runner::render::Unset;
+    use crate::runner::{ScenarioRunner, Scopes, UserState, Variables, Vu};
 
     /// Polls a future once. These plans start too few steps to yield, and
     /// the timer never waits, so one poll finishes it.
@@ -433,6 +530,36 @@ mod tests {
         ScenarioRunner::new(Arc::new(WorkloadPlan::new(draft).unwrap()), 0).unwrap()
     }
 
+    /// Walks `steps` on `timer` with the outer limit `outer`, as user 1's
+    /// first iteration, with a new user and empty scopes.
+    fn walk_first(steps: Vec<Step>, timer: &impl Timer, outer: Option<Instant>) -> IterationEnd {
+        let runner = runner(steps);
+        let empty = Variables::new();
+        let mut user = UserState::new(());
+        let mut state = State {
+            session: &mut user.session,
+            own: Own::User(Vu {
+                id: NonZeroU32::MIN,
+                iteration: 0,
+            }),
+            store: &mut user.variables,
+            scopes: Scopes {
+                env: &empty,
+                global: &empty,
+                scenario: &empty,
+            },
+        };
+        let mut sink = |_: StepReport| panic!("a plan of waits reports nothing");
+        block_on(walk(
+            &runner.list(0),
+            &Unused,
+            timer,
+            &mut state,
+            &mut sink,
+            outer,
+        ))
+    }
+
     /// Walks `steps` with an outer limit `ahead` of the clock's start, and
     /// gives how the walk ended and each sleep.
     fn walk_within(steps: Vec<Step>, ahead: Duration) -> (IterationEnd, Vec<Duration>) {
@@ -451,28 +578,7 @@ mod tests {
             cost,
         };
         let outer = Some(timer.start + ahead);
-        let empty = Variables::new();
-        let mut iteration = Iteration {
-            vu: Vu {
-                id: NonZeroU32::MIN,
-                iteration: 0,
-            },
-            user: &mut UserState::new(()),
-            scopes: Scopes {
-                env: &empty,
-                global: &empty,
-                scenario: &empty,
-            },
-        };
-        let mut sink = |_: StepReport| panic!("a plan of waits reports nothing");
-        let end = block_on(walk(
-            &runner(steps),
-            &Unused,
-            &timer,
-            &mut iteration,
-            &mut sink,
-            outer,
-        ));
+        let end = walk_first(steps, &timer, outer);
         (end, timer.sleeps.into_inner().unwrap())
     }
 
@@ -509,28 +615,7 @@ mod tests {
             readings: AtomicU32::new(0),
         };
         let outer = ahead.map(|ahead| timer.start + ahead);
-        let empty = Variables::new();
-        let mut iteration = Iteration {
-            vu: Vu {
-                id: NonZeroU32::MIN,
-                iteration: 0,
-            },
-            user: &mut UserState::new(()),
-            scopes: Scopes {
-                env: &empty,
-                global: &empty,
-                scenario: &empty,
-            },
-        };
-        let mut sink = |_: StepReport| panic!("a plan of waits reports nothing");
-        let end = block_on(walk(
-            &runner(steps),
-            &Unused,
-            &timer,
-            &mut iteration,
-            &mut sink,
-            outer,
-        ));
+        let end = walk_first(steps, &timer, outer);
         (end, timer.readings.into_inner())
     }
 
@@ -636,6 +721,88 @@ mod tests {
             walk_within(vec![Step::Wait(s(1)), branch], s(3)),
             (deadline_at(1), vec![s(1), s(1), s(1)])
         );
+    }
+
+    /// A store that holds `name` as the string `value`.
+    fn holding(name: &str, value: &str) -> Variables {
+        let mut store = Variables::new();
+        store.set(name, JsonValue::String(value.to_owned()));
+        store
+    }
+
+    /// A hook's values read its own store for its own scope, and give no
+    /// value for the user's names, `vu.id`, `vu.iteration`, or a scope the
+    /// hook can't read.
+    #[test]
+    fn a_hooks_values_read_its_own_store() {
+        let string = |text: &str| Ok(JsonValue::String(text.to_owned()));
+        let unset = [VarRef::Vu("x".into()), VarRef::VuId, VarRef::VuIteration];
+        let env = holding("E", "e");
+        let ignored = holding("x", "ignored");
+
+        let mut store = holding("x", "g");
+        let state = State {
+            session: &mut (),
+            own: Own::Global,
+            store: &mut store,
+            scopes: Scopes {
+                env: &env,
+                global: &ignored,
+                scenario: &ignored,
+            },
+        };
+        let values = state.values();
+        let read = |var: VarRef| values.get(&var).map(Cow::into_owned);
+        assert_eq!(read(VarRef::Global("x".into())), string("g"));
+        assert_eq!(read(VarRef::Env("E".into())), string("e"));
+        for var in unset.iter().cloned().chain([VarRef::Scenario("x".into())]) {
+            assert_eq!(read(var), Err(Unset));
+        }
+
+        let mut store = holding("x", "s");
+        let global = holding("g", "g");
+        let state = State {
+            session: &mut (),
+            own: Own::Scenario,
+            store: &mut store,
+            scopes: Scopes {
+                env: &env,
+                global: &global,
+                scenario: &ignored,
+            },
+        };
+        let values = state.values();
+        let read = |var: VarRef| values.get(&var).map(Cow::into_owned);
+        assert_eq!(read(VarRef::Scenario("x".into())), string("s"));
+        assert_eq!(read(VarRef::Global("g".into())), string("g"));
+        assert_eq!(read(VarRef::Env("E".into())), string("e"));
+        for var in unset.iter().cloned() {
+            assert_eq!(read(var), Err(Unset));
+        }
+
+        let mut store = holding("x", "u");
+        let state = State {
+            session: &mut (),
+            own: Own::User(Vu {
+                id: NonZeroU32::MIN,
+                iteration: 0,
+            }),
+            store: &mut store,
+            scopes: Scopes {
+                env: &env,
+                global: &global,
+                scenario: &ignored,
+            },
+        };
+        let values = state.values();
+        let read = |var: VarRef| values.get(&var).map(Cow::into_owned);
+        assert_eq!(read(VarRef::Vu("x".into())), string("u"));
+        assert_eq!(
+            read(VarRef::VuId),
+            Ok(JsonValue::Number(JsonNumber::Int(1)))
+        );
+        assert_eq!(read(VarRef::Global("g".into())), string("g"));
+        assert_eq!(read(VarRef::Scenario("x".into())), string("ignored"));
     }
 
     /// Under `outer` alone, a step of the scenario's `steps` that ends past
