@@ -291,7 +291,9 @@ impl ScenarioRunner {
     /// `scenario` should be the store the `setup` wrote, so the `teardown`
     /// reads what the `setup` left, even when it failed or was cancelled
     /// partway, and what its own earlier steps wrote. Its steps are
-    /// numbered after the `setup`'s.
+    /// numbered after the `setup`'s. Read `teardown` for `setup` in
+    /// `run_setup`'s rules; the `teardown` writes into, and reads, the same
+    /// store its `setup` filled.
     pub async fn run_teardown<E: HttpExecutor, T: Timer, S: StepSink>(
         &self,
         executor: &E,
