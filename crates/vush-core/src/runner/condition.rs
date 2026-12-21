@@ -1,4 +1,5 @@
-//! Judging an `if` step's `when` against an iteration's values.
+//! Judging an `if` step's `when` against the values of an iteration or
+//! a hook run.
 
 use std::slice;
 
