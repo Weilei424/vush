@@ -645,6 +645,9 @@
   - [x] Run hooks: the walk takes the list and its settings, and `run_setup` and `run_teardown` on both runners, each run with its own session and a `hook_timeout` limit (plan Task 2).
   - [x] The schema example's hooks, and hooks on the real executor (plan Task 3).
   - [x] Documents: the schema's Hooks section, the `if` section's naming rule, and the decided policy in the architecture notes (plan Task 4).
+  - [x] Fixes from the final review (2026-12-21, on `3b8bc29`):
+    - A proof the spec requires: when a `repeat`'s own deadline and `hook_timeout` run out at the same instant, the ending names the `repeat`. It passed on arrival.
+    - Wording: the schema's `hook_timeout` row says which step the ending names, a name a failed hook step cleared counts as missing, and the Hooks section says how a teardown can guard against values its failed setup never wrote.
   - [ ] CI green on all four runners after the user pushes (plan Task 5).
 - [ ] P3.6 Enforce body, variable, loop and hook bounds; test auth-flow and failing-flow cases. Enforcing `max_variable_size` moved to P3.2 on 2026-12-16.
   - Decide how `max_variables` relates to the names a scenario extracts. P1.3 doesn't compare them.
