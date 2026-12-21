@@ -65,7 +65,7 @@ pub enum IterationEnd {
 pub enum HookEnd {
     /// The hook's steps ran to the end. Optional steps may have failed.
     Completed,
-    /// A failed required step, or a limit, ended the hook early.
+    /// A step's failure, or a limit, ended the hook early.
     Failed {
         /// The step that ended it.
         step: StepId,
@@ -78,9 +78,9 @@ pub enum HookEnd {
 ///
 /// The runner calls it synchronously, once for each request step that
 /// started, as soon as the step is judged and before the next step starts,
-/// in a hook run as in an iteration.
-/// A sink must not wait or block: it aggregates in memory, or hands reports
-/// on without waiting. It returns nothing, so it can't change the run.
+/// in a hook run as in an iteration. A sink must not wait or block: it
+/// aggregates in memory, or hands reports on without waiting. It returns
+/// nothing, so it can't change the run.
 pub trait StepSink {
     /// Takes the report of one request step, as soon as the step is judged.
     fn report(&mut self, report: StepReport);
