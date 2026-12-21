@@ -651,6 +651,9 @@
   - [x] Fixes from Codex's review (2026-12-21, on `9e1e6e4`):
     - A hook's limit stays finite near the clock's end. When `hook_timeout` is too long to add to the clock, the limit is found by halving it until it fits, as for a request's timeout, where the run used to get no limit. This replaces the spec's "no limit on overflow", which broke the rule that every hook has a finite timeout. A `repeat`'s own deadline is unchanged, since its `count` bounds it. A test on a clock 5 s before its latest instant shows a 10 s hook cut a 20 s `wait` at 5 s. It failed before the fix.
     - Wording: in the schema and in `run_setup`'s docs, a request step that `hook_timeout` cuts short fails as `deadline` only when it would fail. One that passed stays passed. A test pins an accepted `503` whose retry delay reaches the limit exactly. As the last step, the hook completes. With a step after it, that step is due with no time left and is named.
+  - [x] Fixes from Codex's second review (2026-12-21, on `66694e3`):
+    - The yield proof runs the spec's 1,000 `repeat` rounds, where it ran 100. It counts 62 yields, one after every 16th started step.
+    - Wording: in the schema and in `run_setup`'s docs, a step that ends past `hook_timeout` ends the run as `deadline`, unless it is a required step that failed on its own. That step ends the run with its own failure, as under a `repeat`'s `deadline`. A test pins it with an `invalid_request` that comes back past the limit. Required, the run ends as `no_response`. Optional, it ends as `deadline`.
   - [ ] CI green on all four runners after the user pushes (plan Task 5).
 - [ ] P3.6 Enforce body, variable, loop and hook bounds; test auth-flow and failing-flow cases. Enforcing `max_variable_size` moved to P3.2 on 2026-12-16.
   - Decide how `max_variables` relates to the names a scenario extracts. P1.3 doesn't compare them.
