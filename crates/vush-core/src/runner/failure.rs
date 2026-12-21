@@ -20,7 +20,7 @@ pub enum StepFailure {
     /// In a `when`, only `exists` can judge a `var` with no value: any other
     /// comparison of one fails this way, and so does a comparison whose
     /// `equals`, `not_equals` or `contains` value can't be filled. The step
-    /// an iteration's ending names is then the `if`.
+    /// an iteration's or a hook run's ending names is then the `if`.
     UnsetVariable,
     /// The step's last attempt ended without a complete response.
     NoResponse,
