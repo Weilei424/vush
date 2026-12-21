@@ -10,9 +10,9 @@ use super::failure::StepFailure;
 use super::read::{Found, NotJson, Want, read};
 
 /// The value each of `extractions` takes from `response`, in their order, or
-/// why the first one that failed did. `limit` is the scenario's
-/// `max_variable_size`: the most bytes a value may have, as the response
-/// sent it.
+/// why the first one that failed did. `limit` is the run's
+/// `max_variable_size`, the scenario's or, in a file hook, the file's: the
+/// most bytes a value may have, as the response sent it.
 ///
 /// `read` holds what each `json_path` found, in their order, when the step's
 /// checks already read the body for them with [`Want::Keep`] of `limit`.
