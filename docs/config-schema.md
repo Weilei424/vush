@@ -253,7 +253,7 @@ Each hook run has its own session, so its own cookie jar. A hook never sees a us
 - A step due with no time left doesn't start.
 - A request step the limit cuts short that would fail fails as `deadline`, required or not. One that passed stays passed.
 - A `wait` is cut short at the limit.
-- A step that ends after the limit ends the run, and one that ends exactly at it doesn't.
+- A step that ends after the limit ends the run as `deadline`, unless it is a required step that failed on its own, which ends the run with its own failure. One that ends exactly at the limit doesn't end the run.
 
 A run that hits the limit ends as `deadline`. It names the outermost `repeat` whose own `deadline` has passed. If none has, it names the step of the hook's own list that was running or due, which may be a request, a `wait`, a `repeat` or an `if`.
 
