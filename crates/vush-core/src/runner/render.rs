@@ -1,5 +1,5 @@
-//! Filling a request's templates, and its checks', in from an iteration's
-//! values.
+//! Filling a request's templates, and its checks', in from the values of an
+//! iteration or a hook run.
 //!
 //! A string's text is the string itself, and any other value's is compact
 //! JSON, except `null`, which has none. A value is data, so nothing in it is
@@ -18,9 +18,14 @@ use crate::protocol::{JsonValue, MAX_JSON_DEPTH};
 
 use super::inputs::{Scopes, Variables, Vu};
 
-/// Where the references of one request step read their values.
+/// Where the references of one request step, or one `when`, read their
+/// values.
 pub(super) struct Values<'a> {
-    pub vu: Vu,
+    /// The user's numbers in an iteration, or `None` in a hook run, where
+    /// `vu.id` and `vu.iteration` have no value.
+    pub vu: Option<Vu>,
+    /// The user's own variables, which an iteration reads, or an empty
+    /// store in a hook run.
     pub user: &'a Variables,
     pub scopes: Scopes<'a>,
 }
@@ -32,15 +37,22 @@ pub(super) struct Values<'a> {
 pub(super) struct Unset;
 
 impl<'a> Values<'a> {
-    /// The value `var` reads. `vu.id` and `vu.iteration` always have one.
+    /// The value `var` reads. `vu.id` and `vu.iteration` have one whenever
+    /// `vu` is set, and none in a hook run.
     pub(super) fn get(&self, var: &VarRef) -> Result<Cow<'a, JsonValue>, Unset> {
         let (store, name) = match var {
             VarRef::Vu(name) => (self.user, name),
             VarRef::Scenario(name) => (self.scopes.scenario, name),
             VarRef::Global(name) => (self.scopes.global, name),
             VarRef::Env(name) => (self.scopes.env, name),
-            VarRef::VuId => return Ok(Cow::Owned(integer(self.vu.id.get().into()))),
-            VarRef::VuIteration => return Ok(Cow::Owned(integer(self.vu.iteration))),
+            VarRef::VuId => {
+                let vu = self.vu.ok_or(Unset)?;
+                return Ok(Cow::Owned(integer(vu.id.get().into())));
+            }
+            VarRef::VuIteration => {
+                let vu = self.vu.ok_or(Unset)?;
+                return Ok(Cow::Owned(integer(vu.iteration)));
+            }
         };
         store.get(name).map(Cow::Borrowed).ok_or(Unset)
     }
@@ -279,10 +291,10 @@ mod tests {
     fn with_user<T>(user: &Variables, check: impl FnOnce(&Values<'_>) -> T) -> T {
         let empty = Variables::new();
         check(&Values {
-            vu: Vu {
+            vu: Some(Vu {
                 id: NonZeroU32::MIN,
                 iteration: 0,
-            },
+            }),
             user,
             scopes: Scopes {
                 env: &empty,
@@ -654,10 +666,10 @@ mod tests {
             (largest + 1, UInt(largest + 1)),
         ] {
             let values = Values {
-                vu: Vu {
+                vu: Some(Vu {
                     id: NonZeroU32::MAX,
                     iteration,
-                },
+                }),
                 user: &empty,
                 scopes: Scopes {
                     env: &empty,
