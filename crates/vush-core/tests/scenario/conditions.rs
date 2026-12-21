@@ -228,11 +228,13 @@ fn steps_in_branches_are_numbered_and_found() {
         assert_eq!(path(index).as_deref(), Some(want), "{index}");
     }
     assert_eq!(numbered.step(number(7)), Some(&get("/e")));
-    assert_eq!(numbered.step(number(13)), None);
-    assert_eq!(path(13), None);
+    // The fixture's one `setup` step is numbered after the 13 `steps`.
+    assert_eq!(path(13).as_deref(), Some("scenarios[0].setup[0]"));
+    assert_eq!(numbered.step(number(14)), None);
+    assert_eq!(path(14), None);
     assert_eq!(
         format!("{numbered:?}"),
-        "ScenarioRunner { scenario: 0, steps: 13 }"
+        "ScenarioRunner { scenario: 0, steps: 14 }"
     );
 }
 
