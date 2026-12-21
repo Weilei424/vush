@@ -59,12 +59,20 @@ pub struct Scopes<'a> {
     /// read once when the run starts. The phase that adds `vush run` fills
     /// it. Core never reads the environment.
     pub env: &'a Variables,
-    /// The `global.` values the file-level `setup` extracted. P3.5 fills it.
+    /// The `global.` values. The file-level `setup` fills this store, with
+    /// [`FileRunner::run_setup`](super::FileRunner::run_setup), and users
+    /// read it as it was when that run ended.
     pub global: &'a Variables,
-    /// The `scenario.` values this scenario's `setup` extracted. P3.5 fills
-    /// it.
+    /// The `scenario.` values. This scenario's `setup` fills this store,
+    /// with [`ScenarioRunner::run_setup`](super::ScenarioRunner::run_setup),
+    /// and users read it as it was when that run ended.
     pub scenario: &'a Variables,
 }
+
+/// A store with no names, for a scope a run can't read.
+pub(super) static NONE: Variables = Variables {
+    map: BTreeMap::new(),
+};
 
 /// Names, each with a typed value. References read a value by its name,
 /// [`Variables::set`] writes one, and [`Variables::remove`] clears one.
