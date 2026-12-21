@@ -4,15 +4,23 @@ use std::fmt;
 use std::sync::Arc;
 
 use super::build::{RunnerError, StepTable, Within, build, scenario_path};
-use super::inputs::Iteration;
-use super::report::{IterationEnd, StepId, StepSink};
+use super::hook::run_hook;
+use super::inputs::{Iteration, NONE, Scopes, Variables};
+use super::report::{HookEnd, IterationEnd, StepId, StepSink};
 use super::step::Timer;
-use super::walk::walk;
+use super::walk::{List, Own, Settings, State, walk};
 use crate::plan::{PathSegment, PlanPath, Scenario, Step, WorkloadPlan};
 use crate::protocol::http::HttpExecutor;
 
-/// One scenario of a plan, with its steps numbered, ready to run. It is
-/// read-only, so many users can share it.
+/// The index of the scenario's `steps` among its top-level lists.
+const STEPS: usize = 0;
+/// The index of the scenario's `setup` among its top-level lists.
+const SETUP: usize = 1;
+/// The index of the scenario's `teardown` among its top-level lists.
+const TEARDOWN: usize = 2;
+
+/// One scenario of a plan, with its steps and hooks numbered, ready to run.
+/// It is read-only, so many users can share it.
 pub struct ScenarioRunner {
     plan: Arc<WorkloadPlan>,
     index: usize,
@@ -22,8 +30,9 @@ pub struct ScenarioRunner {
 impl ScenarioRunner {
     /// Builds a runner for scenario `scenario` of `plan`, numbering its
     /// steps: first its `steps`, then its `setup`, then its `teardown`, each
-    /// at any depth, from 0 in pre-order. Every step a plan holds can run, `if` included, so the only
-    /// error is a plan with no scenario at that index.
+    /// at any depth, from 0 in pre-order. Every step a plan holds can run,
+    /// `if` included, so the only error is a plan with no scenario at that
+    /// index.
     pub fn new(plan: Arc<WorkloadPlan>, scenario: usize) -> Result<Self, RunnerError> {
         let found = plan
             .scenarios()
@@ -74,10 +83,12 @@ impl ScenarioRunner {
         let mut segments = Vec::new();
         self.table
             .find(&self.roots(), id.index(), |within, position| {
+                // `find` enters the top-level list first, so its segments
+                // start the path.
                 let keys: &[&str] = match within {
                     Within::Root(root) => {
                         let key = ["steps", "setup", "teardown"][root];
-                        segments = scenario_path(self.index, key);
+                        segments.extend(scenario_path(self.index, key));
                         &[]
                     }
                     Within::Repeat => &["repeat", "steps"],
@@ -176,15 +187,154 @@ impl ScenarioRunner {
         &self,
         executor: &E,
         timer: &T,
-        mut iteration: Iteration<'_, E::Session>,
+        iteration: Iteration<'_, E::Session>,
         sink: &mut S,
     ) -> IterationEnd {
-        walk(self, executor, timer, &mut iteration, sink, None).await
+        let Iteration { vu, user, scopes } = iteration;
+        let mut state = State {
+            session: &mut user.session,
+            own: Own::User(vu),
+            store: &mut user.variables,
+            scopes,
+        };
+        walk(&self.list(STEPS), executor, timer, &mut state, sink, None).await
     }
 
-    /// The step table, for the walk.
-    pub(super) fn table(&self) -> &StepTable {
-        &self.table
+    /// Runs the scenario's `setup` once, and gives how it ended. Its steps
+    /// run by every rule [`run_iteration`](Self::run_iteration) gives an
+    /// iteration's `steps`: requests, `wait`, `repeat`, `if`, `required`,
+    /// retries, checks, `extract`, and a yield every 16 started steps.
+    ///
+    /// - **The caller's part.** `executor` must be the scenario's executor,
+    ///   which for a plan is `vush_http::Executors::scenario(index)`, and
+    ///   `timer` the clock that executor reads: every deadline the runner
+    ///   gives `send` is an instant on `timer`'s clock. The run makes its
+    ///   own session, so it can't be handed a user's, and never shares its
+    ///   cookies with them or with the `teardown`. Its requests join the
+    ///   plan's `base_url` and follow the scenario's merged `http.redirects`.
+    ///   The other `http` settings, such as `timeout`, `cookies` and `pool`,
+    ///   belong to the executor, which is why it must be the scenario's.
+    /// - **Values.** `${scenario.x}` reads `scenario`, the store passed in,
+    ///   `${global.x}` reads `global`, read only, and `${env.X}` reads `env`.
+    ///   A step reads `scenario` as it is when the step starts, so it sees
+    ///   what earlier steps wrote or cleared. A step that passes writes every
+    ///   name it extracts into `scenario`, and one that fails, for any
+    ///   reason, clears them there. A value larger than the scenario's
+    ///   merged `limits.max_variable_size` fails its step as `extract`. A
+    ///   step that never started changes nothing. A user's own `${x}`,
+    ///   `${vu.id}` and `${vu.iteration}` have no value here.
+    ///   `WorkloadPlan::new` refuses them, so this is only a fallback: a
+    ///   request that reads one fails as `unset_variable`, and a `when`
+    ///   judges one as a missing variable.
+    /// - **Limits.** The run reads `timer` once, as it starts, and the
+    ///   scenario's merged `limits.hook_timeout` after that reading, lowered
+    ///   to [`MAX_DURATION`](crate::plan::MAX_DURATION), is a hard limit on
+    ///   the whole run, with every rule a `repeat`'s `deadline` has. A step
+    ///   due with no time left, a request step it cuts short, required or
+    ///   not, a `wait` it shortens, and a step that ends past it all end the
+    ///   run as `Failed` with `deadline`. A step that ends exactly at it
+    ///   doesn't. The ending names the outermost `repeat` whose own deadline
+    ///   has passed by the reading that ended the run. When none has, it
+    ///   names the step of the `setup` itself that was running or due, which
+    ///   may be a request, a `wait`, a `repeat` or an `if`: an `if` stays the
+    ///   running step while its branch runs.
+    /// - **Endings.** The run is `Completed` when the `setup` ran to the end,
+    ///   even if optional steps failed. It is `Failed` at its first failed
+    ///   required step, at an `if` whose `when` can't be judged
+    ///   (`unset_variable`, naming the `if`), and at its limit (`deadline`).
+    ///   An empty `setup` completes at once: it makes no session, reads no
+    ///   clock, reports nothing and leaves `scenario` untouched.
+    /// - **Reports.** `sink` is called synchronously, once for each request
+    ///   step that started, as soon as the step is judged and before the
+    ///   next step starts. `wait`, `repeat` and `if` aren't reported. A sink
+    ///   must not wait or block. The reports carry this runner's numbers,
+    ///   where the `setup` is numbered after the `steps` and before the
+    ///   `teardown`.
+    /// - **Cancelling.** Dropping the future cancels the run: the step in
+    ///   progress is dropped without a report and changes no value, the
+    ///   session is dropped, the executor stays usable, the reports already
+    ///   made stay with the sink, and every value already written stays in
+    ///   `scenario`.
+    /// - **Threads.** The future is `Send` when the executor's and the
+    ///   timer's futures are, and the sink is `Send`.
+    pub async fn run_setup<E: HttpExecutor, T: Timer, S: StepSink>(
+        &self,
+        executor: &E,
+        timer: &T,
+        env: &Variables,
+        global: &Variables,
+        scenario: &mut Variables,
+        sink: &mut S,
+    ) -> HookEnd {
+        let scopes = Scopes {
+            env,
+            global,
+            scenario: &NONE,
+        };
+        let list = self.list(SETUP);
+        run_hook(
+            &list,
+            executor,
+            timer,
+            Own::Scenario,
+            scenario,
+            scopes,
+            sink,
+        )
+        .await
+    }
+
+    /// Runs the scenario's `teardown` once, and gives how it ended, by every
+    /// rule [`run_setup`](Self::run_setup) gives the `setup`, with a session
+    /// of its own.
+    ///
+    /// `scenario` should be the store the `setup` wrote, so the `teardown`
+    /// reads what the `setup` left, even when it failed or was cancelled
+    /// partway, and what its own earlier steps wrote. Its steps are
+    /// numbered after the `setup`'s.
+    pub async fn run_teardown<E: HttpExecutor, T: Timer, S: StepSink>(
+        &self,
+        executor: &E,
+        timer: &T,
+        env: &Variables,
+        global: &Variables,
+        scenario: &mut Variables,
+        sink: &mut S,
+    ) -> HookEnd {
+        let scopes = Scopes {
+            env,
+            global,
+            scenario: &NONE,
+        };
+        let list = self.list(TEARDOWN);
+        run_hook(
+            &list,
+            executor,
+            timer,
+            Own::Scenario,
+            scenario,
+            scopes,
+            sink,
+        )
+        .await
+    }
+
+    /// What the walk runs for top-level list `root`, `STEPS`, `SETUP` or
+    /// `TEARDOWN`, with the plan's `base_url` and the scenario's merged
+    /// settings.
+    pub(super) fn list(&self, root: usize) -> List<'_> {
+        let scenario = self.scenario();
+        List {
+            table: &self.table,
+            steps: self.roots()[root],
+            first: self.table.start(root),
+            settings: Settings {
+                base_url: self.plan.base_url(),
+                redirects: scenario.http.redirects,
+                max_variable_size: scenario.limits.max_variable_size.0,
+                hook_timeout: scenario.limits.hook_timeout,
+            },
+        }
     }
 }
 
@@ -324,8 +474,8 @@ mod tests {
             Some("scenarios[0].teardown[0]")
         );
         assert_eq!(runner.step(StepId::new(3)), Some(&get("/x")));
-        assert_eq!(runner.table().start(1), 3);
-        assert_eq!(runner.table().start(2), 3);
+        assert_eq!(runner.table.start(1), 3);
+        assert_eq!(runner.table.start(2), 3);
     }
 
     #[test]
@@ -338,7 +488,7 @@ mod tests {
                     steps = vec![repeat(1, steps)];
                 }
                 let deep = runner(vec![get("/a")], steps, vec![]);
-                let last = StepId::new(deep.table().len() - 1);
+                let last = StepId::new(deep.table.len() - 1);
                 deep.path(last).map(|path| path.segments().len())
             })
             .expect("the thread starts")
