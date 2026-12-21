@@ -1,5 +1,5 @@
-//! What an iteration hands back: a report for each request step, as the step
-//! is judged, and how the iteration ended.
+//! What an iteration or a hook run hands back: a report for each request
+//! step, as the step is judged, and how the run ended.
 //!
 //! Reports and endings hold step numbers, records and labels only, never
 //! request or response text.
@@ -10,12 +10,13 @@ use super::failure::StepFailure;
 
 /// A step's number in its runner.
 ///
-/// Building a runner numbers every step of the scenario's `steps`, at any
-/// depth, from 0 in pre-order: a block, then the steps inside it, then the
-/// step after the block. An `if`'s `then` steps come before its `else`
-/// steps. Every round of a `repeat` uses the same numbers.
-/// Numbers belong to one runner: they aren't stable across plans or
-/// versions.
+/// Building a runner numbers every step of its lists, at any depth, from 0
+/// in pre-order: a block, then the steps inside it, then the step after the
+/// block. An `if`'s `then` steps come before its `else` steps. A scenario's
+/// `steps` come first, then its `setup`, then its `teardown`, and the file's
+/// `setup` comes before its `teardown`. Every round of a `repeat` uses the
+/// same numbers. Numbers belong to one runner: they aren't stable across
+/// plans or versions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct StepId(usize);
 
@@ -31,7 +32,8 @@ impl StepId {
     }
 }
 
-/// The report of one request step.
+/// The report of one request step, of an iteration or of a hook run. It
+/// doesn't say which: the caller knows by the run it called.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StepReport {
     /// The step's number.
@@ -72,10 +74,11 @@ pub enum HookEnd {
     },
 }
 
-/// Where an iteration's reports go.
+/// Where the reports of an iteration or a hook run go.
 ///
 /// The runner calls it synchronously, once for each request step that
-/// started, as soon as the step is judged and before the next step starts.
+/// started, as soon as the step is judged and before the next step starts,
+/// in a hook run as in an iteration.
 /// A sink must not wait or block: it aggregates in memory, or hands reports
 /// on without waiting. It returns nothing, so it can't change the run.
 pub trait StepSink {
