@@ -446,6 +446,82 @@ fn hook_timeout_cuts_a_request_required_or_optional() {
     cut_at_the_hook_limit(optional(get("/a")));
 }
 
+/// The latest instant `now` can be moved to: add the largest step that
+/// fits, then halve it.
+fn latest_instant(now: Instant) -> Instant {
+    let mut at = now;
+    let mut step = Duration::MAX;
+    while !step.is_zero() {
+        match at.checked_add(step) {
+            Some(next) => at = next,
+            None => step /= 2,
+        }
+    }
+    at
+}
+
+/// Proof 6: when `hook_timeout` is too long to add to the clock, the limit
+/// is still finite. Here the clock is 5 s from its end, so the 10 s limit
+/// is halved to 5 s, and a 20 s `wait` is cut there.
+#[test]
+fn a_hook_limit_near_the_clocks_end_stays_finite() {
+    let secs = Duration::from_secs;
+    let mut hooks = Hooks::new();
+    hooks.setup = vec![wait(secs(20))];
+    let (file, _) = hooks.runners();
+    let fake = Fake::new(vec![]);
+    let timer = fake.timer();
+    let now = fake.clock.now();
+    fake.clock.advance(latest_instant(now) - secs(5) - now);
+    let (end, _) = file_setup(
+        &file,
+        &fake,
+        &timer,
+        &Variables::new(),
+        &mut Variables::new(),
+    );
+    assert_eq!(hook_ending(end), Some((0, StepFailure::Deadline)));
+    assert_eq!(timer.sleeps(), [secs(5)]);
+}
+
+/// Proof 6: a step whose last response its checks accept stays passed when
+/// `hook_timeout` cuts its retries short. A step due after it, with no time
+/// left, ends the run as `deadline`.
+#[test]
+fn a_passed_step_stays_passed_when_hook_timeout_cuts_its_retries() {
+    let secs = Duration::from_secs;
+    let step = || {
+        with(retrying(get("/a"), secs(5)), |r| {
+            r.expect.status = StatusMatch::OneOf(vec![503]);
+        })
+    };
+    for after in [false, true] {
+        let mut hooks = Hooks::new();
+        hooks.setup = vec![step()];
+        if after {
+            hooks.setup.push(get("/after"));
+        }
+        let (file, _) = hooks.runners();
+        let fake = Fake::new(vec![ok(503, secs(9))]);
+        let timer = fake.timer();
+        let (end, reports) = file_setup(
+            &file,
+            &fake,
+            &timer,
+            &Variables::new(),
+            &mut Variables::new(),
+        );
+        assert_eq!(failures(&reports), [None], "{after}");
+        assert_eq!(timer.sleeps(), [secs(1)], "{after}");
+        if after {
+            assert_eq!(fake.paths(), ["/a"]);
+            assert_eq!(hook_ending(end), Some((1, StepFailure::Deadline)));
+        } else {
+            assert_eq!(end, HookEnd::Completed);
+        }
+    }
+}
+
 /// Proof 6: when only `hook_timeout` has run out, the ending names the
 /// step of the hook's own list. When a `repeat`'s own deadline has passed,
 /// it names the outermost such `repeat`.
