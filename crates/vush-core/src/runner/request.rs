@@ -10,14 +10,14 @@ use crate::protocol::{JsonValue, Outcome, StepRecord};
 use super::check::{Checks, judge};
 use super::compare::Expected;
 use super::failure::StepFailure;
-use super::inputs::{Iteration, Variables};
+use super::inputs::Variables;
 use super::render::{self, Unset, Values};
-use super::scenario::ScenarioRunner;
 use super::step::{StepPolicy, StepResult, Timer, run_step};
+use super::walk::{Settings, State};
 
-/// Runs request step `step` of `runner`'s scenario: builds its request from
-/// `iteration`'s values, sends it with [`run_step`] on `executor`, `timer`
-/// and the user's session, and judges its last attempt. It gives the step's
+/// Runs request step `step` with `settings`: builds its request from
+/// `state`'s values, sends it with [`run_step`] on `executor`, `timer` and
+/// `state`'s session, and judges its last attempt. It gives the step's
 /// record and why it failed, if it did. The response is dropped before it
 /// returns.
 ///
@@ -35,40 +35,36 @@ use super::step::{StepPolicy, StepResult, Timer, run_step};
 /// past 128 levels or holds a number that isn't finite.
 ///
 /// A step whose status passed is then judged by its body checks, and takes
-/// its `extract` values from the last attempt's response once they pass.
+/// its `extract` values from the last attempt's response once they pass,
+/// each no larger than `settings.max_variable_size`.
 ///
 /// `deadline` is the limit the whole step keeps to, or `None` for no limit.
 /// A failure of a step the limit cut short is `deadline`, whatever the
 /// judging found. A step that passed stays passed.
 ///
-/// A step that passes writes every variable it extracts, and one that fails,
-/// for any reason, clears them all. Both happen after the step's last wait,
-/// so a future dropped before it ends changes no variable.
+/// A step that passes writes every name it extracts into `state.store`, and
+/// one that fails, for any reason, clears them all there. Both happen after
+/// the step's last wait, so a future dropped before it ends changes no
+/// value.
 pub(super) async fn run_request<E: HttpExecutor, T: Timer>(
-    runner: &ScenarioRunner,
+    settings: &Settings<'_>,
     executor: &E,
     timer: &T,
-    iteration: &mut Iteration<'_, E::Session>,
+    state: &mut State<'_, E::Session>,
     step: &RequestStep,
     deadline: Option<Instant>,
 ) -> (Option<StepRecord>, Option<StepFailure>) {
-    let values = Values {
-        vu: iteration.vu,
-        user: &iteration.user.variables,
-        scopes: iteration.scopes,
-    };
-    let Ok((request, checks)) = build(step, runner.plan().base_url(), &values) else {
+    let (session, values) = state.split();
+    let Ok((request, checks)) = build(step, settings.base_url, &values) else {
         let failed = Err(StepFailure::UnsetVariable);
-        let variables = &mut iteration.user.variables;
-        return (None, write_or_clear(variables, &step.extract, failed));
+        return (None, write_or_clear(state.store, &step.extract, failed));
     };
     let policy = StepPolicy {
         timeout: step.timeout,
-        redirects: runner.scenario().http.redirects,
+        redirects: settings.redirects,
         retry: step.retry.clone(),
         deadline,
     };
-    let session = &mut iteration.user.session;
     let StepResult {
         record,
         response,
@@ -78,8 +74,7 @@ pub(super) async fn run_request<E: HttpExecutor, T: Timer>(
         (Some(failure), _) => Err(failure),
         (None, _) if checks.is_empty() && step.extract.is_empty() => Ok(Vec::new()),
         (None, Some(response)) => {
-            let limit = runner.scenario().limits.max_variable_size.0;
-            judge(response, &checks, &step.extract, limit)
+            judge(response, &checks, &step.extract, settings.max_variable_size)
         }
         // A passed status with no response kept means the step dropped the
         // response for a retry and then found no time left, which only a
@@ -94,7 +89,7 @@ pub(super) async fn run_request<E: HttpExecutor, T: Timer>(
             failure
         }
     });
-    let failure = write_or_clear(&mut iteration.user.variables, &step.extract, taken);
+    let failure = write_or_clear(state.store, &step.extract, taken);
     (Some(record), failure)
 }
 
