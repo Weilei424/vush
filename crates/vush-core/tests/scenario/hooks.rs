@@ -523,8 +523,9 @@ fn a_passed_step_stays_passed_when_hook_timeout_cuts_its_retries() {
 }
 
 /// Runs a file `setup` of `first`, then `/after`, where `first` fails as an
-/// invalid request that comes back at 12 s, past the hook's 10 s limit, and
-/// returns what the run ended as and the reports' failures.
+/// invalid request that comes back at 12 s, past the hook's 10 s limit. It
+/// checks that only `/a` was sent and that its report failed as
+/// `no_response`, and returns how the run ended.
 fn invalid_request_past_the_limit(first: Step) -> Option<(usize, StepFailure)> {
     let secs = Duration::from_secs;
     let mut hooks = Hooks::new();
