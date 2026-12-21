@@ -239,8 +239,9 @@ A scenario's hooks read `global.` values but never write them, and write only th
 - **File `setup` fails:** no scenario starts, so no scenario `setup` or `teardown` runs. The file `teardown` runs, and the run fails.
 - **A scenario's `setup` fails:** its users never start. Its `teardown` runs, the other scenarios go on, and the run fails.
 - **When a teardown runs:** once its setup has started, whatever else failed. An empty `setup` counts as started once the file, or the scenario, is reached. The teardown sees what its setup wrote before the setup ended.
-- **A teardown fails:** the run fails. Every other teardown still runs.
+- **A teardown fails:** the run fails. No request metric changes, and every other teardown still runs.
 - **An optional step** that fails doesn't fail its hook, as in an iteration.
+- **A stop signal:** how one cuts a hook short is decided in Phase 5/8. A run that is cancelled keeps what it already wrote.
 - **Per-user hooks** (`vu_setup`, `vu_teardown`) follow in Phase 4. Their failure policy isn't decided yet.
 
 ### A hook run
