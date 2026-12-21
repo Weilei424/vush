@@ -1,4 +1,4 @@
-//! The scenario runner and its request driver.
+//! The scenario runner, the hook runs, and their request driver.
 
 mod attempt;
 mod build;
@@ -8,6 +8,7 @@ mod condition;
 mod extract;
 mod failure;
 mod file;
+mod hook;
 mod inputs;
 mod read;
 mod render;
