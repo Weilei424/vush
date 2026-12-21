@@ -32,8 +32,8 @@ impl Checks<'_> {
 /// Judges `response`, whose status passed, by `checks`: `body_contains`
 /// first, then each JSON check in order. Then it takes the values of
 /// `extractions` from it. It gives those values, in order, or the first
-/// failure: nothing after a failed check runs. `limit` is the scenario's
-/// `max_variable_size`.
+/// failure: nothing after a failed check runs. `limit` is the run's
+/// `max_variable_size`: the scenario's, or the file's in a file hook.
 ///
 /// A step with a JSON check reads its body once, when the first JSON
 /// check's turn comes, for its checks and its extractions together. One
