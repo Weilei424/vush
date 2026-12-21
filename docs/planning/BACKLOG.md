@@ -640,10 +640,11 @@
     - **Each run** makes its own session, keeps to `hook_timeout` from its start as a hard limit, and returns `HookEnd` (`Completed` or `Failed { step, failure }`), a type of its own so a hook run can't be counted as an iteration. An empty hook completes at once, with no session, clock reading or report. A `hook_timeout` ending names the outermost `repeat` whose own deadline has passed, and otherwise the running step of the hook's list, which may be an `if`.
     - **Values.** File hooks read and write `global.`, and a scenario's hooks read `global.` and read and write `scenario.`, in stores the caller keeps. A file hook uses the file-level `redirects`, `max_variable_size` and `hook_timeout`, and a scenario's hook its merged ones. Users read the values as they were when their setup ended.
     - **Order and failures.** The file `setup` runs first; then each scenario's `setup`, its users and its `teardown`; the file `teardown` last. A failed file `setup` starts no scenario. A failed scenario `setup` starts none of its users, and the other scenarios go on. Either fails the run, as a failed teardown does, which changes no metric and stops no other teardown. An optional step's failure doesn't fail its hook. Phase 4 enforces this (P4.6). The per-user policy stays provisional until Phase 4.
-  - [ ] Number hook steps: `HookEnd`, `FileRunner`, and a scenario's `setup` and `teardown` numbered after its `steps`, with their paths (plan Task 1).
-  - [ ] Run hooks: the walk takes the list and its settings, and `run_setup` and `run_teardown` on both runners, each run with its own session and a `hook_timeout` limit (plan Task 2).
-  - [ ] The schema example's hooks, and hooks on the real executor (plan Task 3).
-  - [ ] Documents: the schema's Hooks section, the `if` section's naming rule, and the decided policy in the architecture notes (plan Task 4).
+  - [x] Number hook steps: `HookEnd`, `FileRunner`, and a scenario's `setup` and `teardown` numbered after its `steps`, with their paths (plan Task 1).
+    - The existing test `steps_in_branches_are_numbered_and_found` now counts its fixture's `setup` step, numbered 13 after the 13 `steps`.
+  - [x] Run hooks: the walk takes the list and its settings, and `run_setup` and `run_teardown` on both runners, each run with its own session and a `hook_timeout` limit (plan Task 2).
+  - [x] The schema example's hooks, and hooks on the real executor (plan Task 3).
+  - [x] Documents: the schema's Hooks section, the `if` section's naming rule, and the decided policy in the architecture notes (plan Task 4).
   - [ ] CI green on all four runners after the user pushes (plan Task 5).
 - [ ] P3.6 Enforce body, variable, loop and hook bounds; test auth-flow and failing-flow cases. Enforcing `max_variable_size` moved to P3.2 on 2026-12-16.
   - Decide how `max_variables` relates to the names a scenario extracts. P1.3 doesn't compare them.
