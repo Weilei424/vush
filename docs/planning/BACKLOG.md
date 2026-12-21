@@ -648,6 +648,9 @@
   - [x] Fixes from the final review (2026-12-21, on `3b8bc29`):
     - A proof the spec requires: when a `repeat`'s own deadline and `hook_timeout` run out at the same instant, the ending names the `repeat`. It passed on arrival.
     - Wording: the schema's `hook_timeout` row says which step the ending names, a name a failed hook step cleared counts as missing, and the Hooks section says how a teardown can guard against values its failed setup never wrote.
+  - [x] Fixes from Codex's review (2026-12-21, on `9e1e6e4`):
+    - A hook's limit stays finite near the clock's end. When `hook_timeout` is too long to add to the clock, the limit is found by halving it until it fits, as for a request's timeout, where the run used to get no limit. This replaces the spec's "no limit on overflow", which broke the rule that every hook has a finite timeout. A `repeat`'s own deadline is unchanged, since its `count` bounds it. A test on a clock 5 s before its latest instant shows a 10 s hook cut a 20 s `wait` at 5 s. It failed before the fix.
+    - Wording: in the schema and in `run_setup`'s docs, a request step that `hook_timeout` cuts short fails as `deadline` only when it would fail. One that passed stays passed. A test pins an accepted `503` whose retry delay reaches the limit exactly. As the last step, the hook completes. With a step after it, that step is due with no time left and is named.
   - [ ] CI green on all four runners after the user pushes (plan Task 5).
 - [ ] P3.6 Enforce body, variable, loop and hook bounds; test auth-flow and failing-flow cases. Enforcing `max_variable_size` moved to P3.2 on 2026-12-16.
   - Decide how `max_variables` relates to the names a scenario extracts. P1.3 doesn't compare them.
