@@ -8,8 +8,10 @@
 
 use std::collections::BTreeSet;
 use std::num::NonZeroU32;
-use std::sync::Arc;
-use std::time::Duration;
+use std::pin::pin;
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll, Waker};
+use std::time::{Duration, Instant};
 
 mod common;
 
@@ -23,7 +25,9 @@ use vush_core::plan::{
     Stage, StatePolicy, StatusMatch, Step, Template, Threshold, ThresholdCheck, TlsSettings,
     VarRef, WorkloadPlan, parse_duration,
 };
-use vush_core::runner::ScenarioRunner;
+use vush_core::protocol::http::{HttpExecutor, HttpHop, HttpRequest, HttpResponse, WireVersion};
+use vush_core::protocol::{BodySizes, Failure, HopTiming, JsonValue};
+use vush_core::runner::{FileRunner, HookEnd, ScenarioRunner, StepReport, Timer, Variables};
 
 fn dur(text: &str) -> Duration {
     parse_duration(text).unwrap()
@@ -662,4 +666,215 @@ fn the_schema_examples_scenarios_build_runners() {
             "scenario {index} builds no runner"
         );
     }
+}
+
+/// An executor that answers every request with a `200` whose body is
+/// `{"token":"t-admin","currency":"EUR"}`, and records each request.
+struct Answering {
+    sent: Mutex<Vec<HttpRequest>>,
+}
+
+impl HttpExecutor for Answering {
+    type Session = ();
+
+    fn new_session(&self) -> Self::Session {}
+
+    async fn send(
+        &self,
+        _session: &mut Self::Session,
+        request: &HttpRequest,
+        _deadline: Instant,
+    ) -> HttpHop {
+        self.sent.lock().unwrap().push(request.clone());
+        HttpHop {
+            timing: HopTiming {
+                to_headers: None,
+                total: Duration::ZERO,
+                setup: None,
+            },
+            connection: None,
+            sizes: BodySizes::default(),
+            outcome: Ok(HttpResponse {
+                status: 200,
+                version: WireVersion::Http11,
+                headers: Vec::new(),
+                body: br#"{"token":"t-admin","currency":"EUR"}"#.to_vec(),
+                truncated: false,
+                encoded: false,
+            }),
+        }
+    }
+
+    fn follow(
+        &self,
+        _request: &HttpRequest,
+        _response: &HttpResponse,
+    ) -> Result<Option<HttpRequest>, Failure> {
+        Ok(None)
+    }
+}
+
+/// A timer whose sleeps move a simulated clock instead of waiting.
+struct Simulated {
+    now: Mutex<Instant>,
+}
+
+impl Timer for Simulated {
+    async fn sleep(&self, duration: Duration) {
+        *self.now.lock().unwrap() += duration;
+    }
+
+    async fn sleep_until(&self, deadline: Instant) {
+        let mut now = self.now.lock().unwrap();
+        if deadline > *now {
+            *now = deadline;
+        }
+    }
+
+    fn now(&self) -> Instant {
+        *self.now.lock().unwrap()
+    }
+}
+
+/// The hooks the schema example declares run, in the order a run uses them,
+/// and what each extracts reaches the next.
+#[test]
+fn the_schema_examples_hooks_run() {
+    block_on(hooks_run());
+}
+
+/// Polls `future` until it ends. The fakes never wait, so only the runner's
+/// yields return `Pending`.
+fn block_on<F: Future>(future: F) -> F::Output {
+    let mut future = pin!(future);
+    let mut context = Context::from_waker(Waker::noop());
+    for _ in 0..100_000 {
+        if let Poll::Ready(output) = future.as_mut().poll(&mut context) {
+            return output;
+        }
+    }
+    panic!("100,000 polls in a row were pending");
+}
+
+async fn hooks_run() {
+    let plan = Arc::new(parse(example_block("yaml"), Format::Yaml).unwrap());
+    let c = plan
+        .scenarios()
+        .iter()
+        .position(|s| s.name == "checkout")
+        .expect("the example has a checkout scenario");
+    let b = plan
+        .scenarios()
+        .iter()
+        .position(|s| s.name == "browse")
+        .expect("the example has a browse scenario");
+    let file = FileRunner::new(plan.clone());
+    let checkout = ScenarioRunner::new(plan.clone(), c).unwrap();
+    let browse = ScenarioRunner::new(plan.clone(), b).unwrap();
+
+    let executor = Answering {
+        sent: Mutex::new(Vec::new()),
+    };
+    let timer = Simulated {
+        now: Mutex::new(Instant::now()),
+    };
+    let mut env = Variables::new();
+    env.set("BASE_URL", JsonValue::String("http://127.0.0.1:9".into()));
+    env.set("ADMIN_PASSWORD", JsonValue::String("pw".into()));
+    let mut global = Variables::new();
+    let mut scenario = Variables::new();
+    let mut paths: Vec<String> = Vec::new();
+
+    let end = file
+        .run_setup(
+            &executor,
+            &timer,
+            &env,
+            &mut global,
+            &mut |r: StepReport| {
+                paths.push(file.path(r.step).unwrap().to_string());
+            },
+        )
+        .await;
+    assert_eq!(end, HookEnd::Completed);
+    let end = checkout
+        .run_setup(
+            &executor,
+            &timer,
+            &env,
+            &global,
+            &mut scenario,
+            &mut |r: StepReport| paths.push(checkout.path(r.step).unwrap().to_string()),
+        )
+        .await;
+    assert_eq!(end, HookEnd::Completed);
+    let end = checkout
+        .run_teardown(
+            &executor,
+            &timer,
+            &env,
+            &global,
+            &mut scenario,
+            &mut |r: StepReport| paths.push(checkout.path(r.step).unwrap().to_string()),
+        )
+        .await;
+    assert_eq!(end, HookEnd::Completed);
+    let before = executor.sent.lock().unwrap().len();
+    let end = file
+        .run_teardown(
+            &executor,
+            &timer,
+            &env,
+            &mut global,
+            &mut |r: StepReport| {
+                paths.push(file.path(r.step).unwrap().to_string());
+            },
+        )
+        .await;
+    assert_eq!(end, HookEnd::Completed);
+
+    assert_eq!(
+        global.get("admin_token"),
+        Some(&JsonValue::String("t-admin".into()))
+    );
+    assert_eq!(
+        scenario.get("currency"),
+        Some(&JsonValue::String("EUR".into()))
+    );
+    assert_eq!(
+        paths,
+        [
+            "setup[0]".to_owned(),
+            format!("scenarios[{c}].setup[0]"),
+            format!("scenarios[{c}].teardown[0]"),
+            "teardown[0]".to_owned(),
+        ]
+    );
+    let sent_before = {
+        let sent = executor.sent.lock().unwrap();
+        assert_eq!(sent.len(), before + 1);
+        assert!(
+            sent[before]
+                .headers
+                .contains(&("Authorization".to_owned(), "Bearer t-admin".to_owned())),
+            "the file teardown's headers: {:?}",
+            sent[before].headers
+        );
+        sent.len()
+    };
+
+    // `browse` declares no hooks, so its setup sends nothing.
+    let mut none = Variables::new();
+    let end = browse
+        .run_setup(
+            &executor,
+            &timer,
+            &env,
+            &global,
+            &mut none,
+            &mut |_: StepReport| {},
+        )
+        .await;
+    assert_eq!(end, HookEnd::Completed);
+    assert_eq!(executor.sent.lock().unwrap().len(), sent_before);
 }
