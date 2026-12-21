@@ -191,7 +191,7 @@ A body Vush doesn't decode, for any of these reasons, is still in the coding its
 | `max_variables` | integer | `256` | Per user. A scenario's value overrides the file's | 3 |
 | `max_variable_size` | size | `64KiB` | Per variable value, counted as its bytes in the response, without a string's quotes. A larger value fails the step. It also bounds the copy of a list or object compared in full with a variable in `equals` or `not_equals` (see [Comparisons](#comparisons)). A scenario's value overrides the file's | 3 |
 | `max_cookies` | integer, 0 to 3000 | `64` | Per user and per hook run. A scenario's value overrides the file's. `0` keeps none. A full jar drops expired cookies first, then the one least recently sent or set | 2 |
-| `hook_timeout` | duration | `60s` | For one whole hook run. A hard limit, as a `repeat`'s `deadline` is on a loop: a run that hits it ends as `deadline`. See [Hooks](#hooks). Longer than zero. A scenario's value overrides the file's | 3 |
+| `hook_timeout` | duration | `60s` | For one whole hook run. A hard limit, as a `repeat`'s `deadline` is on a loop: a run that hits it ends as `deadline`, naming the outermost `repeat` whose deadline has passed, else the hook's running step. See [Hooks](#hooks). Longer than zero. A scenario's value overrides the file's | 3 |
 
 These defaults are provisional. They can change as measurements come in.
 
@@ -238,7 +238,7 @@ A scenario's hooks read `global.` values but never write them, and write only th
 
 - **File `setup` fails:** no scenario starts, so no scenario `setup` or `teardown` runs. The file `teardown` runs, and the run fails.
 - **A scenario's `setup` fails:** its users never start. Its `teardown` runs, the other scenarios go on, and the run fails.
-- **When a teardown runs:** once its setup has started, whatever else failed. An empty `setup` counts as started once the file, or the scenario, is reached. The teardown sees what its setup wrote before the setup ended.
+- **When a teardown runs:** once its setup has started, whatever else failed. An empty `setup` counts as started once the file, or the scenario, is reached. The teardown sees what its setup wrote before the setup ended. If the setup failed partway, a teardown step that reads a value the setup never wrote fails as `unset_variable`. When that step is required, the teardown ends there and its later steps don't run. So guard such a step with an `if` on `{ var: global.token, exists: true }`, put independent cleanup first, or make the steps `required: false`.
 - **A teardown fails:** the run fails. No request metric changes, and every other teardown still runs.
 - **An optional step** that fails doesn't fail its hook, as in an iteration.
 - **A stop signal:** how one cuts a hook short is decided in Phase 5/8. A run that is cancelled keeps what it already wrote.
@@ -263,8 +263,8 @@ An empty hook does nothing: it makes no session, sends nothing and leaves its va
 
 | The hook | `${global.x}` reads | `${scenario.x}` reads | `extract` writes | `${env.X}` reads |
 |---|---|---|---|---|
-| File `setup`, `teardown` | `global` | no value | `global` | `env` |
-| A scenario's `setup`, `teardown` | `global`, read only | `scenario` | `scenario` | `env` |
+| File `setup`, `teardown` | the `global.` values | no value | the `global.` values | the environment |
+| A scenario's `setup`, `teardown` | the `global.` values, read only | the `scenario.` values | the `scenario.` values | the environment |
 
 - A step reads the values as they are when it starts, so it sees what earlier steps of the same run wrote or cleared.
 - A step that passes writes every name it `extract`s. A step that fails, for any reason, clears every name it `extract`s. A value larger than `max_variable_size` fails its step as `extract`.
@@ -534,7 +534,7 @@ A condition is exactly one of:
 
 **Running an `if`.** An `if` is a step. It starts once the step before it has ended. Under a `repeat`, it is due like any step: at or past the loop's limit it doesn't start, and the limit ends the iteration. `when` is judged once, as the `if` starts, against the variables as they are then, so a step earlier in the same iteration that wrote or cleared a variable is seen. Judging reads no clock and sends nothing. When `when` holds, the `then` steps run, and otherwise the `else` steps run. A missing or empty `else` moves on to the step after the `if`. Under a `repeat`, such an `if` ends once `when` is judged, and like any step, one that ends after the loop's limit ends the iteration, as under [`repeat`](#repeat). When the branch ends, the step after the `if` is due. An `if` isn't reported, as `wait` and `repeat` aren't, and the request steps in a branch are reported as they end.
 
-A step in a branch keeps every rule it has elsewhere: `required`, retries, checks, `extract`, `wait`, and nested `repeat` and `if`. A required step that fails in a branch ends the iteration. A variable a branch writes or clears stays written or cleared after it. A branch keeps to the limit of the `repeat` around the `if`, and an `if` has no limit of its own. The steps in a branch follow the rules under [`repeat`](#repeat) for that limit, and a `deadline` ending names the outermost `repeat` whose deadline has passed, and a `repeat`'s limit never names the `if`. In a hook, when only `hook_timeout` has run out, the ending names the hook's step that was running, which may be the `if`. See [Hooks](#hooks).
+A step in a branch keeps every rule it has elsewhere: `required`, retries, checks, `extract`, `wait`, and nested `repeat` and `if`. A required step that fails in a branch ends the iteration. A variable a branch writes or clears stays written or cleared after it. A branch keeps to the limit of the `repeat` around the `if`, and an `if` has no limit of its own. The steps in a branch follow the rules under [`repeat`](#repeat) for that limit, and a `deadline` ending names the outermost `repeat` whose deadline has passed. A `repeat`'s limit never names the `if`. In a hook, when only `hook_timeout` has run out, the ending names the hook's step that was running, which may be the `if`. See [Hooks](#hooks).
 
 **Judging a condition.** Conditions are judged left to right:
 
@@ -555,7 +555,7 @@ A step in a branch keeps every rule it has elsewhere: `required`, retries, check
 | A string | true | false | compared | false | searched |
 | A list or an object | true | false | not equal to a scalar; compared in full with a whole `"${y}"` list or object | false | false |
 
-- **Missing** means the name has no value: a user variable no step has written yet, or one that a failed step cleared; a `global.` or `scenario.` name no hook wrote; an `env.` name the run didn't supply. `vu.id` and `vu.iteration` are never missing. Only `exists` asks whether a variable is there.
+- **Missing** means the name has no value: a user variable no step has written yet, or one that a failed step cleared; a `global.` or `scenario.` name no hook wrote, or one that a failed hook step cleared; an `env.` name the run didn't supply. `vu.id` and `vu.iteration` are never missing. Only `exists` asks whether a variable is there.
 - **A stored `null` exists.** It equals only `null`.
 - **A comparison that can't be judged** is one on a missing variable that isn't `exists`, or one whose value holds a `${...}` that can't be filled. It ends the iteration at once as `Failed`, naming the `if` step, with `unset_variable`, wherever it sits: `not`, `all` and `any` don't turn it into true or false. No step runs, no variable changes and nothing is reported. An `if` has no `required` key, so this always ends the iteration.
 - **A list or object variable** compares in full against a whole `"${y}"` list or object, as `expect.json` does. It is read where it is stored, so nothing is copied or read again.
