@@ -108,7 +108,7 @@ JSON paths are used in `extract` (`json_path`) and in `expect.json` (`path`).
 | `thresholds` | [list](#thresholds) | no | empty | 6 |
 | `scenarios` | non-empty list of [scenarios](#scenarios) | yes | | 3–5 |
 
-File-level `setup` runs once, before any scenario. File-level `teardown` runs once, after every scenario.
+File-level `setup` runs once, before any scenario. File-level `teardown` runs once, after every scenario. See [Hooks](#hooks).
 
 ## `http`
 
@@ -191,7 +191,7 @@ A body Vush doesn't decode, for any of these reasons, is still in the coding its
 | `max_variables` | integer | `256` | Per user. A scenario's value overrides the file's | 3 |
 | `max_variable_size` | size | `64KiB` | Per variable value, counted as its bytes in the response, without a string's quotes. A larger value fails the step. It also bounds the copy of a list or object compared in full with a variable in `equals` or `not_equals` (see [Comparisons](#comparisons)). A scenario's value overrides the file's | 3 |
 | `max_cookies` | integer, 0 to 3000 | `64` | Per user and per hook run. A scenario's value overrides the file's. `0` keeps none. A full jar drops expired cookies first, then the one least recently sent or set | 2 |
-| `hook_timeout` | duration | `60s` | For one whole hook run. A hard limit, as a `repeat`'s `deadline` is on a loop. Longer than zero. A scenario's value overrides the file's | 3 |
+| `hook_timeout` | duration | `60s` | For one whole hook run. A hard limit, as a `repeat`'s `deadline` is on a loop: a run that hits it ends as `deadline`. See [Hooks](#hooks). Longer than zero. A scenario's value overrides the file's | 3 |
 
 These defaults are provisional. They can change as measurements come in.
 
@@ -220,7 +220,62 @@ Each scenario has its own load and its own steps. Scenarios run side by side.
 
 `state` decides what a user keeps between iterations. `persist` keeps its variables and cookies. `reset_each_iteration` returns them to how they were right after `vu_setup`.
 
-Hooks are step lists that use the same step kinds as `steps`.
+Hooks are step lists that use the same step kinds as `steps`. See [Hooks](#hooks).
+
+## Hooks
+
+A hook is a `setup` or `teardown` step list, at file level or on a scenario. It runs once, with the same step kinds and rules as `steps`: `required`, retries, checks, `extract`, `wait`, `repeat` and `if`. `vu_setup` and `vu_teardown` are per user and aren't covered here.
+
+### When hooks run
+
+1. The file-level `setup` runs first.
+2. Each scenario then runs its `setup`, its users, and, after its last user ends, its `teardown`. Scenarios run side by side, and so may their hooks.
+3. The file-level `teardown` runs after every scenario's `teardown`.
+
+A scenario's hooks read `global.` values but never write them, and write only their own scenario's `scenario.` values.
+
+### Failures
+
+- **File `setup` fails:** no scenario starts, so no scenario `setup` or `teardown` runs. The file `teardown` runs, and the run fails.
+- **A scenario's `setup` fails:** its users never start. Its `teardown` runs, the other scenarios go on, and the run fails.
+- **When a teardown runs:** once its setup has started, whatever else failed. An empty `setup` counts as started once the file, or the scenario, is reached. The teardown sees what its setup wrote before the setup ended.
+- **A teardown fails:** the run fails. Every other teardown still runs.
+- **An optional step** that fails doesn't fail its hook, as in an iteration.
+- **Per-user hooks** (`vu_setup`, `vu_teardown`) follow in Phase 4. Their failure policy isn't decided yet.
+
+### A hook run
+
+Each hook run has its own session, so its own cookie jar. A hook never sees a user's cookies, a user never sees a hook's, and a teardown never sees its setup's. Under `pool: vu`, each hook run also has its own connection pool.
+
+`hook_timeout` is a hard limit on the whole run, counted from the run's start. It follows the rules under [`repeat`](#repeat) for a `deadline`:
+
+- A step due with no time left doesn't start.
+- A request step the limit cuts short fails as `deadline`, required or not.
+- A `wait` is cut short at the limit.
+- A step that ends after the limit ends the run, and one that ends exactly at it doesn't.
+
+A run that hits the limit ends as `deadline`. It names the outermost `repeat` whose own `deadline` has passed. If none has, it names the step of the hook's own list that was running or due, which may be a request, a `wait`, a `repeat` or an `if`.
+
+An empty hook does nothing: it makes no session, sends nothing and leaves its values as they are.
+
+### Values in a hook
+
+| The hook | `${global.x}` reads | `${scenario.x}` reads | `extract` writes | `${env.X}` reads |
+|---|---|---|---|---|
+| File `setup`, `teardown` | `global` | no value | `global` | `env` |
+| A scenario's `setup`, `teardown` | `global`, read only | `scenario` | `scenario` | `env` |
+
+- A step reads the values as they are when it starts, so it sees what earlier steps of the same run wrote or cleared.
+- A step that passes writes every name it `extract`s. A step that fails, for any reason, clears every name it `extract`s. A value larger than `max_variable_size` fails its step as `extract`.
+- A teardown sees what its setup wrote, even when the setup failed or stopped partway. The values of a step that finished stay.
+- A user's own `${x}`, `${vu.id}`, `${vu.iteration}` and, in a file hook, `${scenario.x}` have no value in a hook. Validation refuses such references.
+- Users read `global.` values as they were when the file `setup` ended, and `scenario.` values as they were when their scenario's `setup` ended.
+
+### How a hook run ends
+
+A run is completed when its list ran to the end, even if optional steps failed. It fails at the first required step that fails, at an `if` whose `when` can't be judged (`unset_variable`, naming the `if`), and at the limit (`deadline`).
+
+The request steps of a hook are reported like any step, as they end. `wait`, `repeat` and `if` aren't reported.
 
 ## `load`
 
@@ -478,7 +533,7 @@ A condition is exactly one of:
 
 **Running an `if`.** An `if` is a step. It starts once the step before it has ended. Under a `repeat`, it is due like any step: at or past the loop's limit it doesn't start, and the limit ends the iteration. `when` is judged once, as the `if` starts, against the variables as they are then, so a step earlier in the same iteration that wrote or cleared a variable is seen. Judging reads no clock and sends nothing. When `when` holds, the `then` steps run, and otherwise the `else` steps run. A missing or empty `else` moves on to the step after the `if`. Under a `repeat`, such an `if` ends once `when` is judged, and like any step, one that ends after the loop's limit ends the iteration, as under [`repeat`](#repeat). When the branch ends, the step after the `if` is due. An `if` isn't reported, as `wait` and `repeat` aren't, and the request steps in a branch are reported as they end.
 
-A step in a branch keeps every rule it has elsewhere: `required`, retries, checks, `extract`, `wait`, and nested `repeat` and `if`. A required step that fails in a branch ends the iteration. A variable a branch writes or clears stays written or cleared after it. A branch keeps to the limit of the `repeat` around the `if`, and an `if` has no limit of its own. The steps in a branch follow the rules under [`repeat`](#repeat) for that limit, and a `deadline` ending names the outermost `repeat` whose deadline has passed, never the `if`.
+A step in a branch keeps every rule it has elsewhere: `required`, retries, checks, `extract`, `wait`, and nested `repeat` and `if`. A required step that fails in a branch ends the iteration. A variable a branch writes or clears stays written or cleared after it. A branch keeps to the limit of the `repeat` around the `if`, and an `if` has no limit of its own. The steps in a branch follow the rules under [`repeat`](#repeat) for that limit, and a `deadline` ending names the outermost `repeat` whose deadline has passed, and a `repeat`'s limit never names the `if`. In a hook, when only `hook_timeout` has run out, the ending names the hook's step that was running, which may be the `if`. See [Hooks](#hooks).
 
 **Judging a condition.** Conditions are judged left to right:
 
