@@ -235,11 +235,12 @@ impl ScenarioRunner {
     ///   time left, a request step it cuts short that would fail, required
     ///   or not, a `wait` it shortens, and a step that ends past it all end
     ///   the run as `Failed` with `deadline`. A step that passed stays
-    ///   passed. A step that ends exactly at it doesn't end the run. The ending names the outermost `repeat` whose own deadline
-    ///   has passed by the reading that ended the run. When none has, it
-    ///   names the step of the `setup` itself that was running or due, which
-    ///   may be a request, a `wait`, a `repeat` or an `if`: an `if` stays the
-    ///   running step while its branch runs.
+    ///   passed. A step that ends exactly at it doesn't end the run. The ending
+    ///   names the outermost `repeat` whose own deadline has passed by the
+    ///   reading that ended the run. When none has, it names the step of the
+    ///   `setup` itself that was running or due, which may be a request, a
+    ///   `wait`, a `repeat` or an `if`: an `if` stays the running step while
+    ///   its branch runs.
     /// - **Endings.** The run is `Completed` when the `setup` ran to the end,
     ///   even if optional steps failed. It is `Failed` at its first failed
     ///   required step, at an `if` whose `when` can't be judged
