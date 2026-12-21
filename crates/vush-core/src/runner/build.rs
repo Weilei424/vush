@@ -1,9 +1,8 @@
-//! Building a runner: numbering a scenario's steps so the walk can find
-//! them.
+//! Building a runner: numbering its step lists so the walk can find them.
 
 use std::fmt;
 
-use crate::plan::{PathSegment, Scenario, Step};
+use crate::plan::{PathSegment, Step};
 
 /// Why a runner could not be built. It holds no value from the plan.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -22,10 +21,14 @@ impl fmt::Display for RunnerError {
 
 impl std::error::Error for RunnerError {}
 
-/// The numbered steps of one scenario. Steps are numbered from 0 in
-/// pre-order, the order the file has them: a `repeat`, then its steps; an
-/// `if`, then its `then` steps, then its `else` steps.
+/// The numbered steps of one runner's top-level lists. Steps are numbered
+/// from 0 in pre-order, the order the file has them: a `repeat`, then its
+/// steps; an `if`, then its `then` steps, then its `else` steps. The lists
+/// follow one another, the second starting after the first's last step.
 pub(super) struct StepTable {
+    /// Entry `r` is the number of the first step of list `r`, or the number
+    /// after the list before it when it is empty.
+    starts: Vec<usize>,
     /// Entry `i` is how many steps sit inside step `i`, at any depth.
     sizes: Vec<usize>,
     /// Entry `i` is the number of the first `else` step of step `i`, or the
@@ -40,8 +43,9 @@ pub(super) struct StepTable {
 /// The list [`StepTable::find`] enters on its way down to a step.
 #[derive(Clone, Copy)]
 pub(super) enum Within {
-    /// The scenario's `steps`.
-    Steps,
+    /// The top-level list at this index of the lists the table was built
+    /// from.
+    Root(usize),
     /// A `repeat`'s steps.
     Repeat,
     /// An `if`'s `then` steps.
@@ -67,30 +71,40 @@ impl StepTable {
         self.else_starts[id]
     }
 
+    /// The number of the first step of top-level list `root`, which is the
+    /// number after the list before it, even when a list is empty.
+    pub(super) fn start(&self, root: usize) -> usize {
+        self.starts[root]
+    }
+
     /// How many step lists can be open at once: 1, plus the deepest nesting
-    /// of `repeat` steps and `if` branches.
+    /// of `repeat` steps and `if` branches, in any top-level list.
     pub(super) fn depth(&self) -> usize {
         self.depth
     }
 
-    /// Finds step `id` in `steps`, the scenario's own list, by descending
-    /// through the sizes, into a `repeat`'s steps or the branch of an `if`
-    /// that holds the number. It calls `at` with each list it enters and the
-    /// step's position there, outermost first. A number past the last gives
-    /// `None`.
+    /// Finds step `id` in `roots`, the lists the table was built from, by
+    /// picking the list that holds the number and descending through the
+    /// sizes, into a `repeat`'s steps or the branch of an `if` that holds the
+    /// number. It calls `at` with each list it enters and the step's
+    /// position there, outermost first; the first is `Within::Root` with the
+    /// list's index. A number past the last gives `None`.
     pub(super) fn find<'s>(
         &self,
-        steps: &'s [Step],
+        roots: &[&'s [Step]],
         id: usize,
         mut at: impl FnMut(Within, usize),
     ) -> Option<&'s Step> {
         if id >= self.sizes.len() {
             return None;
         }
-        let mut steps = steps;
-        let mut within = Within::Steps;
+        // The last list that starts at or before `id`: an empty list shares
+        // its start with the one after it, which holds the step.
+        let root = self.starts.partition_point(|&start| start <= id) - 1;
+        let mut steps = *roots.get(root)?;
+        let mut within = Within::Root(root);
         // The number of `steps[0]`.
-        let mut first = 0;
+        let mut first = self.start(root);
         loop {
             let mut number = first;
             let mut position = 0;
@@ -119,29 +133,33 @@ impl StepTable {
     }
 }
 
-/// The path of a scenario's `steps`, for the scenario at `index`.
-pub(super) fn steps_path(index: usize) -> Vec<PathSegment> {
+/// The path of a scenario's `steps`, `setup` or `teardown` (`key`), for the
+/// scenario at `index`.
+pub(super) fn scenario_path(index: usize, key: &str) -> Vec<PathSegment> {
     vec![
         PathSegment::Key("scenarios".to_owned()),
         PathSegment::Index(index),
-        PathSegment::Key("steps".to_owned()),
+        PathSegment::Key(key.to_owned()),
     ]
 }
 
-/// Numbers the steps of `scenario`. Every step a plan holds can run, so it
-/// can't fail.
-pub(super) fn build(scenario: &Scenario) -> StepTable {
+/// Numbers each list of `roots` in turn, the second starting after the
+/// first's last step. Every step a plan holds can run, so it can't fail.
+pub(super) fn build(roots: &[&[Step]]) -> StepTable {
     let mut table = StepTable {
+        starts: Vec::with_capacity(roots.len()),
         sizes: Vec::new(),
         else_starts: Vec::new(),
         depth: 1,
     };
-    number(&scenario.steps, &mut table, 1);
+    for steps in roots {
+        table.starts.push(table.sizes.len());
+        number(steps, &mut table, 1);
+    }
     table
 }
 
-/// Numbers a step list that sits `level` lists deep: 1 for the scenario's
-/// `steps`.
+/// Numbers a step list that sits `level` lists deep: 1 for a top-level list.
 fn number(steps: &[Step], table: &mut StepTable, level: usize) {
     table.depth = table.depth.max(level);
     for step in steps {
