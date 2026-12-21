@@ -522,6 +522,45 @@ fn a_passed_step_stays_passed_when_hook_timeout_cuts_its_retries() {
     }
 }
 
+/// Runs a file `setup` of `first`, then `/after`, where `first` fails as an
+/// invalid request that comes back at 12 s, past the hook's 10 s limit, and
+/// returns what the run ended as and the reports' failures.
+fn invalid_request_past_the_limit(first: Step) -> Option<(usize, StepFailure)> {
+    let secs = Duration::from_secs;
+    let mut hooks = Hooks::new();
+    hooks.setup = vec![first, get("/after")];
+    let (file, _) = hooks.runners();
+    let fake = Fake::new(vec![
+        fail(FailureKind::InvalidRequest, FailureStage::Prepare, secs(12)),
+        ok(200, Duration::ZERO),
+    ]);
+    let (end, reports) = file_setup(
+        &file,
+        &fake,
+        &fake.timer(),
+        &Variables::new(),
+        &mut Variables::new(),
+    );
+    assert_eq!(fake.paths(), ["/a"]);
+    assert_eq!(failures(&reports), [Some(StepFailure::NoResponse)]);
+    hook_ending(end)
+}
+
+/// Proof 6: a required step's own failure that comes back past
+/// `hook_timeout` ends the run with its own category, and an optional
+/// step's ends it as `deadline`.
+#[test]
+fn a_required_steps_own_failure_past_hook_timeout_keeps_its_category() {
+    assert_eq!(
+        invalid_request_past_the_limit(get("/a")),
+        Some((0, StepFailure::NoResponse))
+    );
+    assert_eq!(
+        invalid_request_past_the_limit(optional(get("/a"))),
+        Some((0, StepFailure::Deadline))
+    );
+}
+
 /// Proof 6: when only `hook_timeout` has run out, the ending names the
 /// step of the hook's own list. When a `repeat`'s own deadline has passed,
 /// it names the outermost such `repeat`.
@@ -855,7 +894,7 @@ fn a_hook_nested_1000_deep_runs_on_a_small_stack() {
 fn a_long_hook_loop_yields_every_16_steps() {
     let mut hooks = Hooks::new();
     hooks.setup = vec![repeat(
-        100,
+        1000,
         Duration::from_secs(60),
         vec![wait(Duration::ZERO)],
     )];
@@ -875,11 +914,12 @@ fn a_long_hook_loop_yields_every_16_steps() {
             break end;
         }
         notes.push(timer.sleeps().len());
-        assert!(notes.len() <= 100, "the walk yields without end");
+        assert!(notes.len() <= 1000, "the walk yields without end");
     };
-    assert_eq!(notes, [15, 31, 47, 63, 79, 95]);
-    assert_eq!(wakes.0.load(Ordering::SeqCst), 6);
-    assert_eq!(timer.sleeps().len(), 100);
+    let expected: Vec<usize> = (0..62).map(|k| 16 * k + 15).collect();
+    assert_eq!(notes, expected);
+    assert_eq!(wakes.0.load(Ordering::SeqCst), 62);
+    assert_eq!(timer.sleeps().len(), 1000);
     assert_eq!(end, HookEnd::Completed);
 }
 
