@@ -58,6 +58,20 @@ pub enum IterationEnd {
     },
 }
 
+/// How one hook run ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HookEnd {
+    /// The hook's steps ran to the end. Optional steps may have failed.
+    Completed,
+    /// A failed required step, or a limit, ended the hook early.
+    Failed {
+        /// The step that ended it.
+        step: StepId,
+        /// Why.
+        failure: StepFailure,
+    },
+}
+
 /// Where an iteration's reports go.
 ///
 /// The runner calls it synchronously, once for each request step that
