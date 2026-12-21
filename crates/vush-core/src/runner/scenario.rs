@@ -229,11 +229,13 @@ impl ScenarioRunner {
     /// - **Limits.** The run reads `timer` once, as it starts, and the
     ///   scenario's merged `limits.hook_timeout` after that reading, lowered
     ///   to [`MAX_DURATION`](crate::plan::MAX_DURATION), is a hard limit on
-    ///   the whole run, with every rule a `repeat`'s `deadline` has. A step
-    ///   due with no time left, a request step it cuts short, required or
-    ///   not, a `wait` it shortens, and a step that ends past it all end the
-    ///   run as `Failed` with `deadline`. A step that ends exactly at it
-    ///   doesn't. The ending names the outermost `repeat` whose own deadline
+    ///   the whole run, with every rule a `repeat`'s `deadline` has. When
+    ///   that is still too long to add to the clock, the limit is found by
+    ///   halving it until it fits, so it stays finite. A step due with no
+    ///   time left, a request step it cuts short that would fail, required
+    ///   or not, a `wait` it shortens, and a step that ends past it all end
+    ///   the run as `Failed` with `deadline`. A step that passed stays
+    ///   passed. A step that ends exactly at it doesn't end the run. The ending names the outermost `repeat` whose own deadline
     ///   has passed by the reading that ended the run. When none has, it
     ///   names the step of the `setup` itself that was running or due, which
     ///   may be a request, a `wait`, a `repeat` or an `if`: an `if` stays the
