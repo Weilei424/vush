@@ -9,6 +9,7 @@ mod contract;
 mod cookies;
 mod diagnostics;
 mod failures;
+mod hooks;
 mod http1;
 mod pools;
 mod redirects;
