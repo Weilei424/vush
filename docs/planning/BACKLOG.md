@@ -632,7 +632,7 @@
     - An `if` whose chosen branch is empty reads the clock as it ends, under a limit, so time spent judging `when` past a loop's limit ends the iteration, even as the loop's last step. One exactly at the limit doesn't.
     - A comparison in `when` looks up its variable first, so a missing one fills nothing unless the comparison is `exists`.
   - [x] CI green on all four runners after the user pushes (plan Task 4). Run 50672431608 on `0209d85`, 2026-12-20, covering every fix through Codex's first review.
-- [ ] P3.5 Implement global/per-scenario declarative setup/teardown and define their failure policies (design approved 2026-12-20).
+- [x] P3.5 Implement global/per-scenario declarative setup/teardown and define their failure policies (design approved 2026-12-20, finished 2026-12-21).
   - Spec: `docs/superpowers/specs/2026-12-20-phase-3-5-hooks-design.md` · Plan: `docs/superpowers/plans/2026-12-20-phase-3-5-hooks.md` (local only).
   - Decided 2026-12-20:
     - **A teardown runs once its setup started**, as `finally` does, at file level and per scenario, whatever else failed. It sees what its setup wrote before it ended, even a setup that failed or was cancelled.
@@ -654,7 +654,7 @@
   - [x] Fixes from Codex's second review (2026-12-21, on `66694e3`):
     - The yield proof runs the spec's 1,000 `repeat` rounds, where it ran 100. It counts 62 yields, one after every 16th started step.
     - Wording: in the schema and in `run_setup`'s docs, a step that ends past `hook_timeout` ends the run as `deadline`, unless it is a required step that failed on its own. That step ends the run with its own failure, as under a `repeat`'s `deadline`. A test pins it with an `invalid_request` that comes back past the limit. Required, the run ends as `no_response`. Optional, it ends as `deadline`.
-  - [ ] CI green on all four runners after the user pushes (plan Task 5).
+  - [x] CI green on all four runners after the user pushes (plan Task 5). Run 50918153540 on `eb177d7`, 2026-12-21, covering every fix through Codex's second review.
 - [ ] P3.6 Enforce body, variable, loop and hook bounds; test auth-flow and failing-flow cases. Enforcing `max_variable_size` moved to P3.2 on 2026-12-16.
   - Decide how `max_variables` relates to the names a scenario extracts. P1.3 doesn't compare them.
   - From P3.5: hook runs are bounded as iterations are, so any new bound on variables or built requests covers them too.
