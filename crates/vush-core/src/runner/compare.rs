@@ -631,10 +631,10 @@ mod tests {
         let stored = user.get("x").expect("`x` is set");
         let empty = Variables::new();
         let values = Values {
-            vu: Vu {
+            vu: Some(Vu {
                 id: NonZeroU32::MIN,
                 iteration: 0,
-            },
+            }),
             user: &user,
             scopes: Scopes {
                 env: &empty,
