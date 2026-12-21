@@ -632,15 +632,22 @@
     - An `if` whose chosen branch is empty reads the clock as it ends, under a limit, so time spent judging `when` past a loop's limit ends the iteration, even as the loop's last step. One exactly at the limit doesn't.
     - A comparison in `when` looks up its variable first, so a missing one fills nothing unless the comparison is `exists`.
   - [x] CI green on all four runners after the user pushes (plan Task 4). Run 50672431608 on `0209d85`, 2026-12-20, covering every fix through Codex's first review.
-- [ ] P3.5 Implement global/per-scenario declarative setup/teardown and define their failure policies.
-  - From P3.4: a hook's step list may hold an `if`, run with P3.4's rules. The `global.` and `scenario.` values hooks write are what a `when` reads there; until then they are missing, so only `exists` can test them. Under `hook_timeout`, the walk's outer limit can end a hook run naming the running step of the hook's list, which may be an `if`. Revisit config-schema's "never the `if`" sentence, in its `if` section, when P3.5 decides which step a hook run names (below).
-  - From P3.2: hooks extract with the same code, and write `global.` or `scenario.` values in place of the user's variables.
-  - From P3.1:
-    - Run hooks on P3.1's walk, each run with a session of its own and `hook_timeout` as its outer limit. Number hook steps after `steps`, so P3.1's numbers don't move. Fill `scopes.global` and `scopes.scenario`.
-    - Decide whether a hook run returns `IterationEnd` or a type of the same shape, and which step a run names when `hook_timeout` and a `repeat` inside it both ran out.
-  - From P3.3: hook steps run the same checks (`body_contains`, `expect.json`).
+- [ ] P3.5 Implement global/per-scenario declarative setup/teardown and define their failure policies (design approved 2026-12-20).
+  - Spec: `docs/superpowers/specs/2026-12-20-phase-3-5-hooks-design.md` · Plan: `docs/superpowers/plans/2026-12-20-phase-3-5-hooks.md` (local only).
+  - Decided 2026-12-20:
+    - **A teardown runs once its setup started**, as `finally` does, at file level and per scenario, whatever else failed. It sees what its setup wrote before it ended, even a setup that failed or was cancelled.
+    - **One walk.** Hooks are more step lists in the same runners: `ScenarioRunner` gains `run_setup` and `run_teardown`, and a new `FileRunner` runs the file-level hooks. A scenario's hook steps are numbered after its `steps`, `setup` then `teardown`, so P3.1's numbers don't move. Paths read `scenarios[0].setup[1]` and `teardown[0]`. Hook steps keep every rule of P3.1 to P3.4, `if` included.
+    - **Each run** makes its own session, keeps to `hook_timeout` from its start as a hard limit, and returns `HookEnd` (`Completed` or `Failed { step, failure }`), a type of its own so a hook run can't be counted as an iteration. An empty hook completes at once, with no session, clock reading or report. A `hook_timeout` ending names the outermost `repeat` whose own deadline has passed, and otherwise the running step of the hook's list, which may be an `if`.
+    - **Values.** File hooks read and write `global.`, and a scenario's hooks read `global.` and read and write `scenario.`, in stores the caller keeps. A file hook uses the file-level `redirects`, `max_variable_size` and `hook_timeout`, and a scenario's hook its merged ones. Users read the values as they were when their setup ended.
+    - **Order and failures.** The file `setup` runs first; then each scenario's `setup`, its users and its `teardown`; the file `teardown` last. A failed file `setup` starts no scenario. A failed scenario `setup` starts none of its users, and the other scenarios go on. Either fails the run, as a failed teardown does, which changes no metric and stops no other teardown. An optional step's failure doesn't fail its hook. Phase 4 enforces this (P4.6). The per-user policy stays provisional until Phase 4.
+  - [ ] Number hook steps: `HookEnd`, `FileRunner`, and a scenario's `setup` and `teardown` numbered after its `steps`, with their paths (plan Task 1).
+  - [ ] Run hooks: the walk takes the list and its settings, and `run_setup` and `run_teardown` on both runners, each run with its own session and a `hook_timeout` limit (plan Task 2).
+  - [ ] The schema example's hooks, and hooks on the real executor (plan Task 3).
+  - [ ] Documents: the schema's Hooks section, the `if` section's naming rule, and the decided policy in the architecture notes (plan Task 4).
+  - [ ] CI green on all four runners after the user pushes (plan Task 5).
 - [ ] P3.6 Enforce body, variable, loop and hook bounds; test auth-flow and failing-flow cases. Enforcing `max_variable_size` moved to P3.2 on 2026-12-16.
   - Decide how `max_variables` relates to the names a scenario extracts. P1.3 doesn't compare them.
+  - From P3.5: hook runs are bounded as iterations are, so any new bound on variables or built requests covers them too.
   - From P3.3: a step's JSON checks and extractions are built from one read and held together, so several checks on the same large string each hold a copy until the step is judged (each bounded by `max_response_size`), and extraction values are built before the checks are judged. Decide whether that needs a bound of its own or lazy building.
   - From P3.2:
     - A scenario's `extract` keys already fix how many names a user can hold. Decide whether a built request needs a size limit, since one template can use a large value many times, and `body_contains`'s search table takes 8 bytes per byte of its text (`Vec<usize>`), so a large filled text costs up to 8× its size while the step is judged. A check's text, in `contains` or `body_contains`, filled from a large variable is copied once for each use too, and every copy lives until the step is judged.
@@ -659,7 +666,10 @@
   - From P2.7: the pool's sweep task outlives its pool by up to 90 s, because it sleeps first and sees the pool gone only at its next tick. Under `pool: vu`, each session's pool starts its own sweep task, where hyper-util's idle task exited when its pool was dropped. Decide whether the sweep should stop with its pool when per-VU pools arrive.
 - [ ] P4.4 Implement per-VU setup/teardown and cleanup on retirement/scale-down.
   - From P3.4: `vu_setup` and `vu_teardown` may hold `if`, judged against the user's variables at that moment.
+  - From P3.5: number `vu_setup` and `vu_teardown` after a scenario's `teardown`, and run them on the same walk with the user's session and variables.
 - [ ] P4.5 Verify isolation under concurrency, memory bounds and closed-loop semantics.
+- [ ] P4.6 Run the file-level and scenario hooks around the users, in P3.5's order and with its failure policy.
+  - From P3.5: lend the store the file `setup` filled to every scenario's hooks and users, and each scenario's store to its users, read only. Run a teardown once its setup started. Give each hook its scope's executor: `Executors::file()` for a `FileRunner`, `Executors::scenario(index)` for a scenario's hooks.
 
 ## Phase 5 Execution Checklist — Open/load control and overload
 
@@ -670,6 +680,7 @@
 - [ ] P5.4 Implement bounded queue/active budget, drop-newest overload, configurable expiry and detailed reason counters.
 - [ ] P5.5 Implement sampled bounded drop-event sink with separate event-loss counter; **no automatic replay**.
 - [ ] P5.6 Stop arrivals on deadline, drain accepted non-expired queue, finish/timeout in-flight work, run teardown.
+  - From P3.5: decide how a stop signal cuts a hook run short. A cancelled run keeps the values it already wrote, so its teardown can still use them.
   - From Phase 2 (Codex's thirty-sixth review): a host lookup on the system's resolver can't be cancelled, and dropping a runtime waits for the lookups still running on its blocking pool, past every connect's limit. Bound that wait when a run shuts its runtime down, for example with `Runtime::shutdown_timeout`, and document that a lookup still running then is left to finish on its own thread.
 - [ ] P5.7 Verify queue conservation, fairness, slow-target behavior, deadlines and abnormal shutdown.
 
@@ -678,6 +689,7 @@
 - [ ] P6.1 Document metric names/units/windows; bounded histograms and label cardinality.
   - From P3.3: each step's failure category is a metric dimension, and the attempt records give the network cause behind `no_response`.
   - From P3.4: an iteration that an `if` ended has no step report. Count it from the iteration's ending, `unset_variable` naming the `if`.
+  - From P3.5: hook request steps are reported to the same sink, with hook step numbers, and the caller knows which run sent them. Decide whether they count toward request metrics and thresholds.
 - [ ] P6.2 Aggregate request/iteration time, scheduler/queue delay, achieved rates, errors, drop reasons and in-flight counts.
   - From P2.2: `setup` goes to the first hop that asks for the connection's setup times. Under a shared pool, that may not be the hop that waited for the connection.
   - From P2.4: decide whether to count the cookies a full jar evicts and the `Set-Cookie` values it ignores. Today nothing counts them.
@@ -686,6 +698,7 @@
 - [ ] P6.3 Add optional sampled detailed events with redaction and finite capacity.
 - [ ] P6.4 Add assertions, performance thresholds, dropped-work thresholds and pass/fail policy.
 - [ ] P6.5 Add human-readable summary, versioned JSON output and deterministic exit-code mapping.
+  - From P3.5: a failed file or scenario `setup` or `teardown` fails the run. Decide how that shows in the run status, the summary and the exit code, and how each hook's `HookEnd` is reported.
 - [ ] P6.6 Verify aggregated conservation, percentiles, secret redaction and active-vs-drain throughput accounting.
 
 ## Phase 7 Execution Checklist — Benchmarking and tuning
@@ -727,7 +740,7 @@
 - [x] Phase 1: exact source-location validation behavior. Schema names and provisional default limits decided 2026-11-02 (P1.1). Decided 2026-11-03 (P1.2): every error carries a key path and a line and column in both formats, and never quotes a value from the file.
 - [x] Phase 2: where the protocol-neutral executor trait lives. Decided 2026-11-11 (P2.1): `HttpExecutor` in `vush_core::protocol::http`, implemented by `vush-http`, so crate dependencies stay acyclic and `vush-core` has none. The plan compiler's home is decided: `crates/vush-config` (2026-11-02, P1.1), so `crates/vush` doesn't need a library target for it.
 - [x] Phase 2: maintained HTTP/TLS dependencies and retry/pooling implementation. The YAML library is decided: `saphyr-parser` (2026-11-03, P1.2). Retries run in core's attempt loop (decided in P2.1). Decided 2026-11-12 (P2.2 design), revised 2026-11-27 (P2.7): hyper's connection API for HTTP/1.1 and h2 for HTTP/2, with Vush's own pool and connector, rustls with `ring`, and the system's trusted roots. Pooling and retries decided 2026-11-15 (P2.3).
-- [ ] Phases 3–4: hook failure/cleanup precedence, state reset semantics, VU worker ownership. Also whether `vu.id` and `vu.iteration` start at 0 or 1, what exceeding `max_response_size` or `deadline` does, and how `exists` treats JSON `null`. Decided 2026-12-19 (P3.4): `all` and `any` stop at the first decisive condition, judging left to right. Decided 2026-12-19 (P3.2, P3.3 and P3.4): `exists` counts JSON `null` as a value, so a stored `null` exists, and so does a JSON `null` at a path. Decided 2026-12-12 (P3.1): `vu.id` starts at 1 and `vu.iteration` at 0, and a `repeat`'s `deadline` is a hard limit: running out fails the step in progress as `deadline` and ends the iteration.
+- [ ] Phases 3–4: hook failure/cleanup precedence, state reset semantics, VU worker ownership. Also whether `vu.id` and `vu.iteration` start at 0 or 1, what exceeding `max_response_size` or `deadline` does, and how `exists` treats JSON `null`. Decided 2026-12-20 (P3.5), for global and scenario hooks: a teardown runs once its setup started, whatever else failed; a failed file `setup` starts no scenario, and a failed scenario `setup` starts none of its users; any failed hook fails the run. Per-user hooks stay with Phase 4. Decided 2026-12-19 (P3.4): `all` and `any` stop at the first decisive condition, judging left to right. Decided 2026-12-19 (P3.2, P3.3 and P3.4): `exists` counts JSON `null` as a value, so a stored `null` exists, and so does a JSON `null` at a path. Decided 2026-12-12 (P3.1): `vu.id` starts at 1 and `vu.iteration` at 0, and a `repeat`'s `deadline` is a hard limit: running out fails the step in progress as `deadline` and ends the iteration.
 - [ ] Whichever phase adds `vush run`: a `--dry-run` that makes every check a run makes before traffic, such as `${env.NAME}` being set and `tls.ca_file` being readable. It never prints the plan's `Debug` output, which holds literal header and body text. Moved from Phase 1 on 2026-11-08.
 - [ ] Phase 5: hard cap vs target request-rate, burst/fairness policy, retry attempt rate, scheduling tick precision, emergency signals.
 - [ ] Phase 6: percentile algorithm, metrics schema and exit-code precedence, default threshold behavior.
