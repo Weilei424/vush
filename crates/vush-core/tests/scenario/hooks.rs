@@ -452,7 +452,7 @@ fn hook_timeout_cuts_a_request_required_or_optional() {
 #[test]
 fn a_hook_timeout_ending_names_the_list_step_unless_a_repeat_ran_out() {
     let secs = Duration::from_secs;
-    for (inner, named, slept) in [(60, 0, 10), (5, 1, 5)] {
+    for (inner, named, slept) in [(60, 0, 10), (5, 1, 5), (10, 1, 10)] {
         let nested = repeat(
             1,
             secs(60),
