@@ -195,10 +195,10 @@ mod tests {
         decide(
             when,
             &Values {
-                vu: Vu {
+                vu: Some(Vu {
                     id: NonZeroU32::MIN,
                     iteration: 0,
-                },
+                }),
                 user,
                 scopes: Scopes {
                     env,
