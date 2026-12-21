@@ -3,7 +3,7 @@
 use std::fmt;
 use std::sync::Arc;
 
-use super::build::{RunnerError, StepTable, Within, build, steps_path};
+use super::build::{RunnerError, StepTable, Within, build, scenario_path};
 use super::inputs::Iteration;
 use super::report::{IterationEnd, StepId, StepSink};
 use super::step::Timer;
@@ -21,14 +21,15 @@ pub struct ScenarioRunner {
 
 impl ScenarioRunner {
     /// Builds a runner for scenario `scenario` of `plan`, numbering its
-    /// steps. Every step a plan holds can run, `if` included, so the only
+    /// steps: first its `steps`, then its `setup`, then its `teardown`, each
+    /// at any depth, from 0 in pre-order. Every step a plan holds can run, `if` included, so the only
     /// error is a plan with no scenario at that index.
     pub fn new(plan: Arc<WorkloadPlan>, scenario: usize) -> Result<Self, RunnerError> {
         let found = plan
             .scenarios()
             .get(scenario)
             .ok_or(RunnerError::NoScenario)?;
-        let table = build(found);
+        let table = build(&[&found.steps, &found.setup, &found.teardown]);
         Ok(Self {
             plan,
             index: scenario,
@@ -52,22 +53,33 @@ impl ScenarioRunner {
     /// The step numbered `id`, for a request's `name` and for diagnostics.
     /// A number past the last gives `None`.
     pub fn step(&self, id: StepId) -> Option<&Step> {
-        self.table
-            .find(&self.scenario().steps, id.index(), |_, _| {})
+        self.table.find(&self.roots(), id.index(), |_, _| {})
+    }
+
+    /// The scenario's `steps`, `setup` and `teardown`, in numbering order.
+    fn roots(&self) -> [&[Step]; 3] {
+        let scenario = self.scenario();
+        [&scenario.steps, &scenario.setup, &scenario.teardown]
     }
 
     /// The place of the step numbered `id` in its list, without the step's
     /// kind, spelled as `vush validate` spells it: a `repeat`'s steps as
     /// `scenarios[0].steps[1].repeat.steps[0]`, and an `if`'s branches as
     /// `scenarios[0].steps[2].if.then[0]` and
-    /// `scenarios[0].steps[2].if.else[1]`. A number past the last gives
-    /// `None`.
+    /// `scenarios[0].steps[2].if.else[1]`. A hook's steps are spelled the
+    /// same way under `setup` and `teardown`: `scenarios[0].setup[1]` and
+    /// `scenarios[0].teardown[0].repeat.steps[0]`. A number past the last
+    /// gives `None`.
     pub fn path(&self, id: StepId) -> Option<PlanPath> {
-        let mut segments = steps_path(self.index);
+        let mut segments = Vec::new();
         self.table
-            .find(&self.scenario().steps, id.index(), |within, position| {
+            .find(&self.roots(), id.index(), |within, position| {
                 let keys: &[&str] = match within {
-                    Within::Steps => &[],
+                    Within::Root(root) => {
+                        let key = ["steps", "setup", "teardown"][root];
+                        segments = scenario_path(self.index, key);
+                        &[]
+                    }
                     Within::Repeat => &["repeat", "steps"],
                     Within::Then => &["if", "then"],
                     Within::Else => &["if", "else"],
@@ -184,5 +196,154 @@ impl fmt::Debug for ScenarioRunner {
             .field("scenario", &self.index)
             .field("steps", &self.table.len())
             .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::num::{NonZeroU32, NonZeroU64};
+    use std::time::Duration;
+
+    use super::*;
+    use crate::plan::{
+        ClosedStop, ClosedVusLoad, Comparison, Condition, Expect, HttpSettings, IfStep, LoadModel,
+        PlanDraft, RepeatStep, RequestStep, RequestTarget, ResourceLimits, StatePolicy,
+    };
+
+    fn get(path: &str) -> Step {
+        Step::Request(Box::new(RequestStep {
+            name: None,
+            method: "GET".parse().unwrap(),
+            target: RequestTarget::Url(format!("http://127.0.0.1{path}").parse().unwrap()),
+            query: vec![],
+            headers: vec![],
+            body: None,
+            timeout: Duration::from_secs(30),
+            required: true,
+            retry: None,
+            expect: Expect::default(),
+            extract: vec![],
+        }))
+    }
+
+    fn repeat(count: u32, steps: Vec<Step>) -> Step {
+        Step::Repeat(RepeatStep {
+            count: NonZeroU32::new(count).unwrap(),
+            deadline: Duration::from_secs(10),
+            steps,
+        })
+    }
+
+    fn branch(then: Vec<Step>, otherwise: Vec<Step>) -> Step {
+        Step::If(IfStep {
+            when: Condition::Compare {
+                var: "env.FLAG".parse().unwrap(),
+                op: Comparison::Exists(true),
+            },
+            then,
+            otherwise,
+        })
+    }
+
+    fn runner(steps: Vec<Step>, setup: Vec<Step>, teardown: Vec<Step>) -> ScenarioRunner {
+        let scenario = Scenario {
+            name: "s0".to_owned(),
+            load: LoadModel::ClosedVus(ClosedVusLoad::Fixed {
+                vus: NonZeroU32::MIN,
+                stop: ClosedStop::IterationsPerVu(NonZeroU64::MIN),
+            }),
+            http: HttpSettings::default(),
+            limits: ResourceLimits::default(),
+            max_request_rate: None,
+            state: StatePolicy::Persist,
+            setup,
+            teardown,
+            vu_setup: vec![],
+            vu_teardown: vec![],
+            steps,
+        };
+        let draft = PlanDraft {
+            name: "p".to_owned(),
+            base_url: None,
+            http: HttpSettings::default(),
+            limits: ResourceLimits::default(),
+            max_request_rate: None,
+            setup: vec![],
+            teardown: vec![],
+            thresholds: vec![],
+            scenarios: vec![scenario],
+        };
+        ScenarioRunner::new(Arc::new(WorkloadPlan::new(draft).unwrap()), 0).unwrap()
+    }
+
+    fn spelled(runner: &ScenarioRunner, id: usize) -> Option<String> {
+        runner.path(StepId::new(id)).map(|path| path.to_string())
+    }
+
+    #[test]
+    fn hook_steps_are_numbered_after_steps() {
+        let runner = runner(
+            vec![get("/a"), repeat(2, vec![get("/b")])],
+            vec![get("/s"), branch(vec![get("/t")], vec![get("/e")])],
+            vec![repeat(1, vec![get("/x"), get("/y")])],
+        );
+        let expected = [
+            "scenarios[0].steps[0]",
+            "scenarios[0].steps[1]",
+            "scenarios[0].steps[1].repeat.steps[0]",
+            "scenarios[0].setup[0]",
+            "scenarios[0].setup[1]",
+            "scenarios[0].setup[1].if.then[0]",
+            "scenarios[0].setup[1].if.else[0]",
+            "scenarios[0].teardown[0]",
+            "scenarios[0].teardown[0].repeat.steps[0]",
+            "scenarios[0].teardown[0].repeat.steps[1]",
+        ];
+        for (id, path) in expected.iter().enumerate() {
+            assert_eq!(spelled(&runner, id).as_deref(), Some(*path));
+        }
+        assert_eq!(runner.path(StepId::new(10)), None);
+        assert_eq!(runner.step(StepId::new(3)), Some(&get("/s")));
+        assert_eq!(runner.step(StepId::new(9)), Some(&get("/y")));
+        assert_eq!(runner.step(StepId::new(10)), None);
+        assert_eq!(
+            format!("{runner:?}"),
+            "ScenarioRunner { scenario: 0, steps: 10 }"
+        );
+    }
+
+    #[test]
+    fn an_empty_setup_leaves_the_teardown_right_after_the_steps() {
+        let runner = runner(
+            vec![get("/a"), repeat(2, vec![get("/b")])],
+            vec![],
+            vec![get("/x")],
+        );
+        assert_eq!(
+            spelled(&runner, 3).as_deref(),
+            Some("scenarios[0].teardown[0]")
+        );
+        assert_eq!(runner.step(StepId::new(3)), Some(&get("/x")));
+        assert_eq!(runner.table().start(1), 3);
+        assert_eq!(runner.table().start(2), 3);
+    }
+
+    #[test]
+    fn a_scenario_setup_nested_1000_deep_builds_on_a_small_stack() {
+        let segments = std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(|| {
+                let mut steps = vec![get("/deep")];
+                for _ in 0..1000 {
+                    steps = vec![repeat(1, steps)];
+                }
+                let deep = runner(vec![get("/a")], steps, vec![]);
+                let last = StepId::new(deep.table().len() - 1);
+                deep.path(last).map(|path| path.segments().len())
+            })
+            .expect("the thread starts")
+            .join()
+            .expect("no stack overflow");
+        assert_eq!(segments, Some(3004));
     }
 }
