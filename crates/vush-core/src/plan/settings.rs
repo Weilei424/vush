@@ -45,6 +45,9 @@ pub const MAX_REDIRECTS: u32 = 20;
 pub const MAX_COOKIES: u32 = 3000;
 /// The largest `max_response_size`, 64 MiB.
 pub const MAX_RESPONSE_SIZE: ByteSize = ByteSize(64 << 20);
+/// The most one request step, its request and checks together, or one
+/// `if`, fills in from its templates.
+pub const MAX_FILLED_SIZE: ByteSize = ByteSize(64 << 20);
 
 /// HTTP settings, after file-level and scenario-level values are merged.
 #[derive(Debug, Clone, PartialEq, Eq)]
