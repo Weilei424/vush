@@ -14,7 +14,7 @@ use std::num::NonZeroUsize;
 use super::super::error::{PlanError, PlanErrorKind, ReadPlace, VarScope};
 use super::super::step::{ExtractSource, Extraction, Step};
 use super::super::template::{RESERVED, Template, TemplatePart, VarRef, is_name};
-use super::super::workload::PlanDraft;
+use super::super::workload::{PlanDraft, Scenario};
 use super::{At, push, values};
 
 /// Where a reference is read. The `usize` is the scenario's index.
@@ -147,6 +147,70 @@ fn add_written<'d>(steps: &'d [Step], names: &mut HashSet<&'d str>) {
             Step::Repeat(step) => add_written(&step.steps, names),
         }
     }
+}
+
+/// Checks that one user of `scenario`, whose own place is `at`, holds no more
+/// names than its `max_variables`: the distinct names that its `vu_setup`,
+/// `steps` and `vu_teardown` extract. Only the first name past the limit, in
+/// plan order, is reported. A name that isn't valid or is reserved isn't
+/// counted, as it has its own error.
+pub(super) fn user_names(scenario: &Scenario, at: &At<'_>, errors: &mut Vec<PlanError>) {
+    let max = usize::try_from(scenario.limits.max_variables).unwrap_or(usize::MAX);
+    let mut names = HashSet::new();
+    let lists = [
+        ("vu_setup", &scenario.vu_setup),
+        ("steps", &scenario.steps),
+        ("vu_teardown", &scenario.vu_teardown),
+    ];
+    for (key, list) in lists {
+        if !count_names(list, &at.key(key), max, &mut names, errors) {
+            return;
+        }
+    }
+}
+
+/// Adds the names that `steps`, the list at `at`, extract to `names`, at any
+/// depth. At the first one that takes the count past `max`, records the
+/// problem and returns `false`.
+fn count_names<'d>(
+    steps: &'d [Step],
+    at: &At<'_>,
+    max: usize,
+    names: &mut HashSet<&'d str>,
+    errors: &mut Vec<PlanError>,
+) -> bool {
+    for (index, step) in steps.iter().enumerate() {
+        let step_at = at.index(index);
+        let within = match step {
+            Step::Request(request) => {
+                let request_at = step_at.key("request");
+                let extract = request_at.key("extract");
+                request.extract.iter().all(|extraction| {
+                    let name = extraction.var.as_str();
+                    let counted = is_name(name) && !RESERVED.contains(&name);
+                    let within = !counted || !names.insert(name) || names.len() <= max;
+                    if !within {
+                        push(errors, &extract.key(name), PlanErrorKind::TooManyVariables);
+                    }
+                    within
+                })
+            }
+            Step::Wait(_) => true,
+            Step::If(step) => {
+                let if_at = step_at.key("if");
+                count_names(&step.then, &if_at.key("then"), max, names, errors)
+                    && count_names(&step.otherwise, &if_at.key("else"), max, names, errors)
+            }
+            Step::Repeat(step) => {
+                let inner = step_at.key("repeat");
+                count_names(&step.steps, &inner.key("steps"), max, names, errors)
+            }
+        };
+        if !within {
+            return false;
+        }
+    }
+    true
 }
 
 /// Checks each `${...}` reference in a template at `place`. The template's
