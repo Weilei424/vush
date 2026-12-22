@@ -1,0 +1,18 @@
+# one more extracted name than max_variables allows
+schema_version: 1
+name: broken
+scenarios:
+  - name: ping
+    load: { model: closed_vus, vus: 1, iterations: 1 }
+    limits: { max_variables: 1 }
+    steps:
+      - request:
+          method: GET
+          url: "http://localhost:8080/"
+          extract:
+            a: { header: X-A }
+      - request:
+          method: GET
+          url: "http://localhost:8080/"
+          extract:
+            b: { header: X-B }
