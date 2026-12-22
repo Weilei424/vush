@@ -11,9 +11,14 @@
 //! stays: a value of `.` or `..` that fills a whole segment still moves the
 //! path, because URL rules read it as a dot segment even when encoded.
 //!
-//! Everything filled in is taken from a [`Budget`] of [`MAX_FILLED_SIZE`]
-//! bytes, before it is copied or appended, so a piece that would go over is
-//! refused before it is built, and no text grows past the budget.
+//! What a template copies or builds is taken from a [`Budget`] of
+//! [`MAX_FILLED_SIZE`] bytes first, so a piece that would go over is refused
+//! before it is built, and no text grows past the budget. The one exception is
+//! a whole `${vu.id}` or `${vu.iteration}`, a number of at most 20 bytes: a
+//! `json` body takes it once it is built, and a comparison takes nothing.
+//!
+//! The budget counts JSON as written. A value copied whole into a `json` body
+//! is held as a tree, which can take up to about 16 times its written size.
 
 use std::borrow::Cow;
 
@@ -44,9 +49,12 @@ pub(super) struct Unset;
 /// What a step or an `if` may still fill in, in bytes.
 ///
 /// A request step has one for its request and its checks together, and an
-/// `if` one for its `when`. Each piece is taken from it before the piece is
-/// copied or appended, and a piece that would go over is refused, so what
-/// is filled never passes [`MAX_FILLED_SIZE`].
+/// `if` one for its `when`. Each piece a template copies or appends is taken
+/// from it first, and a piece that would go over is refused. So what is
+/// filled, with JSON counted as written, never passes [`MAX_FILLED_SIZE`]. A
+/// value copied whole into a `json` body is held as a tree, which can take up
+/// to about 16 times its written size. A whole `${vu.id}` or
+/// `${vu.iteration}`, at most 20 bytes, is built before any take.
 pub(super) struct Budget {
     left: u64,
 }
@@ -236,6 +244,8 @@ fn json_within(
                     return Err(Unset);
                 }
                 take_written(&value, budget)?;
+                #[cfg(test)]
+                note_cloned(&value);
                 value.into_owned()
             }
             _ => {
@@ -263,6 +273,41 @@ fn json_within(
             JsonValue::Object(out)
         }
     })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The longest text [`fill`] has built on this thread.
+    static LONGEST: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The bytes, as written, of the values whole `json` references have
+    /// copied on this thread.
+    static CLONED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Records that [`fill`]'s text is `len` bytes long.
+#[cfg(test)]
+fn note_filled(len: usize) {
+    LONGEST.with(|longest| longest.set(longest.get().max(len)));
+}
+
+/// Records that a whole `json` reference copies `value`.
+#[cfg(test)]
+fn note_cloned(value: &JsonValue) {
+    let size = value.written_len().expect("a copied value can be written");
+    CLONED.with(|cloned| cloned.set(cloned.get() + size));
+}
+
+/// The longest text [`fill`] has built on this thread since the last call.
+#[cfg(test)]
+fn take_longest() -> usize {
+    LONGEST.with(|longest| longest.replace(0))
+}
+
+/// The bytes whole `json` references have copied on this thread since the
+/// last call.
+#[cfg(test)]
+fn take_cloned() -> u64 {
+    CLONED.with(|cloned| cloned.replace(0))
 }
 
 /// `value`, a literal of a `json` body, once its written length is taken
@@ -351,6 +396,8 @@ fn fill(
             TemplatePart::Text(literal) => {
                 budget.take(weigh.of(literal))?;
                 out.push_str(literal);
+                #[cfg(test)]
+                note_filled(out.len());
             }
             TemplatePart::Var(var) => {
                 let value = values.get(var)?;
@@ -362,6 +409,8 @@ fn fill(
                         .take(weigh.of_encoded(&text))
                         .map(|()| push_encoded(&text, &mut out))
                 };
+                #[cfg(test)]
+                note_filled(out.len());
                 drop(text);
                 budget.give(held);
                 appended?;
@@ -940,6 +989,39 @@ mod tests {
             let got = text(&tpl("${x}${x}"), values, Weigh::Bytes, &mut budget);
             assert_eq!(got, Err(Unset));
             assert_eq!(budget.left(), 4);
+        });
+    }
+
+    /// The budget's own count can't tell a take before the append from one
+    /// after it, so this looks at how long the text ever got.
+    #[test]
+    fn no_text_grows_past_the_budget() {
+        with_values(&[("x", s("abcdef"))], |values| {
+            take_longest();
+            let mut budget = Budget::of(10);
+            let got = text(&tpl("${x}${x}"), values, Weigh::Bytes, &mut budget);
+            assert_eq!(got, Err(Unset));
+            let longest = take_longest();
+            assert!((6..=10).contains(&longest), "{longest}");
+        });
+    }
+
+    /// A whole reference that doesn't fit is refused before its value is
+    /// copied. One that fits shows the copy is counted.
+    #[test]
+    fn a_whole_reference_that_doesnt_fit_is_never_copied() {
+        let value = list(vec![s("abcd")]);
+        let written = r#"["abcd"]"#.len() as u64;
+        let whole = JsonTemplate::String(tpl("${x}"));
+        with_values(&[("x", value.clone())], |values| {
+            take_cloned();
+            let got = json(&whole, values, &mut Budget::of(written - 1));
+            assert_eq!(got, Err(Unset));
+            assert_eq!(take_cloned(), 0);
+
+            let got = json(&whole, values, &mut Budget::of(written));
+            assert_eq!(got, Ok(value));
+            assert_eq!(take_cloned(), written);
         });
     }
 
