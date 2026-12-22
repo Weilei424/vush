@@ -38,9 +38,9 @@ impl StepId {
 pub struct StepReport {
     /// The step's number.
     pub step: StepId,
-    /// The step's attempts. `None` when it made none, because a value its
-    /// request reads is missing or too large, and it failed as
-    /// `unset_variable`.
+    /// The step's attempts. `None` when it made none, because a `${...}` of its
+    /// request or checks can't be filled, or they would fill in more than
+    /// `MAX_FILLED_SIZE` together. It then failed as `unset_variable`.
     pub record: Option<StepRecord>,
     /// Why the step failed. `None` when it passed.
     pub failure: Option<StepFailure>,
