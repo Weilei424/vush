@@ -223,6 +223,8 @@ pub enum PlanErrorKind {
     ExpectWithoutBody,
     /// A URL doesn't start with `http://` or `https://`.
     UnsupportedScheme,
+    /// A URL has no host after `://`.
+    UrlNoHost,
     /// A URL holds a user name or password.
     CredentialsInUrl,
     /// A `base_url` holds a query or a fragment.
@@ -236,6 +238,9 @@ pub enum PlanErrorKind {
     /// An `extract` name, or a name a reference holds, isn't
     /// `[A-Za-z_][A-Za-z0-9_]*`.
     InvalidVariableName,
+    /// A scenario's `vu_setup`, `steps` and `vu_teardown` extract more
+    /// distinct names than its `max_variables`.
+    TooManyVariables,
     /// An `extract` name, or a reference's bare name, is `env`, `global`,
     /// `scenario` or `vu`.
     ReservedVariableName,
@@ -351,6 +356,7 @@ impl fmt::Display for PlanErrorKind {
                 f.write_str("a request without a body can't expect 100-continue")
             }
             Self::UnsupportedScheme => f.write_str("the URL must start with http:// or https://"),
+            Self::UrlNoHost => f.write_str("a URL needs a host after `://`"),
             Self::CredentialsInUrl => f.write_str(
                 "a URL can't hold a user name or password; send credentials in a header instead",
             ),
@@ -360,6 +366,9 @@ impl fmt::Display for PlanErrorKind {
             Self::UnsupportedMethod => f.write_str("CONNECT isn't supported"),
             Self::UnknownScenario => f.write_str("no scenario has this name"),
             Self::NonFiniteNumber => f.write_str("a number must be finite, not NaN or infinity"),
+            Self::TooManyVariables => f.write_str(
+                "a user of this scenario would hold more names than `max_variables` allows",
+            ),
             Self::InvalidVariableName => {
                 f.write_str("a variable name must match `[A-Za-z_][A-Za-z0-9_]*`")
             }
