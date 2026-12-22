@@ -285,6 +285,7 @@ fn check_scenario<'a>(
         push(errors, &steps, PlanErrorKind::NoSteps);
     }
     check_steps(&scenario.steps, &steps, scope, errors);
+    vars::user_names(scenario, at, errors);
 }
 
 /// Checks a condition, whose own place is `at`.
@@ -583,7 +584,8 @@ mod tests {
     use super::super::load::{ClosedVusLoad, LoadModel, QueuePolicy, RateSchedule};
     use super::super::settings::{HttpSettings, ResourceLimits};
     use super::super::step::{
-        Comparison, Condition, Expect, IfStep, RepeatStep, StatusMatch, Step,
+        Comparison, Condition, Expect, ExtractSource, Extraction, IfStep, RepeatStep, StatusMatch,
+        Step,
     };
     use super::super::step::{MAX_HEADER_NAME_BYTES, RequestStep, RequestTarget, RetryPolicy};
     use super::super::template::VarRef;
@@ -2454,18 +2456,7 @@ mod tests {
             assert_eq!(errors(&with_url(ok)), [], "{ok:?}");
             assert_eq!(errors(&with_base_url(ok)), [], "{ok:?}");
         }
-        for bad in [
-            r"http://u@api.test\x",
-            "http://u@api.test/x",
-            "http:///u:p@h/x",
-            r"http://\u:p@h/x",
-            r"http://\/u@h",
-            // Codex's fourth review of P3.2: the parser drops every tab, LF
-            // and CR before it skips the slashes.
-            "http://\t/u:p@h/x",
-            "http://\n\\u@h",
-            "http://\r\n//u@h",
-        ] {
+        for bad in [r"http://u@api.test\x", "http://u@api.test/x"] {
             assert_eq!(
                 errors(&with_url(bad)),
                 [at(&format!("{REQ}.url"), PlanErrorKind::CredentialsInUrl)],
@@ -2477,6 +2468,171 @@ mod tests {
                 "{bad:?}"
             );
         }
+        // Nothing but slashes and backslashes comes before these user names,
+        // so the URLs have no host either.
+        for bad in [
+            "http:///u:p@h/x",
+            r"http://\u:p@h/x",
+            r"http://\/u@h",
+            // Codex's fourth review of P3.2: the parser drops every tab, LF
+            // and CR before it skips the slashes.
+            "http://\t/u:p@h/x",
+            "http://\n\\u@h",
+            "http://\r\n//u@h",
+        ] {
+            let url = format!("{REQ}.url");
+            assert_eq!(
+                errors(&with_url(bad)),
+                [
+                    at(&url, PlanErrorKind::UrlNoHost),
+                    at(&url, PlanErrorKind::CredentialsInUrl),
+                ],
+                "{bad:?}"
+            );
+            assert_eq!(
+                errors(&with_base_url(bad)),
+                [
+                    at("base_url", PlanErrorKind::UrlNoHost),
+                    at("base_url", PlanErrorKind::CredentialsInUrl),
+                ],
+                "{bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_url_needs_a_host() {
+        for bad in [
+            "http:///x",
+            "http://",
+            "https://?q",
+            "http://#f",
+            "http:///${env.H}",
+            r"http://\${env.H}",
+            "http://\t/x",
+        ] {
+            assert_eq!(
+                errors(&with_url(bad)),
+                [at(&format!("{REQ}.url"), PlanErrorKind::UrlNoHost)],
+                "{bad:?}"
+            );
+            let mut want = vec![at("base_url", PlanErrorKind::UrlNoHost)];
+            if bad.contains(['?', '#']) {
+                want.push(at("base_url", PlanErrorKind::QueryInBaseUrl));
+            }
+            assert_eq!(errors(&with_base_url(bad)), want, "{bad:?}");
+        }
+        for ok in ["http://${env.H}/x", "http://\t${env.H}/x", "http://h"] {
+            assert_eq!(errors(&with_url(ok)), [], "{ok:?}");
+            assert_eq!(errors(&with_base_url(ok)), [], "{ok:?}");
+        }
+    }
+
+    #[test]
+    fn a_url_with_no_host_and_credentials_gets_both_errors() {
+        let url = format!("{REQ}.url");
+        assert_eq!(
+            errors(&with_url("http:///u:p@h/x")),
+            [
+                at(&url, PlanErrorKind::UrlNoHost),
+                at(&url, PlanErrorKind::CredentialsInUrl),
+            ]
+        );
+    }
+
+    /// A request step that extracts each of `names`.
+    fn extracting(names: &[&str]) -> Step {
+        let mut r = request("GET", url());
+        r.extract = names
+            .iter()
+            .map(|name| Extraction {
+                var: name.to_string(),
+                source: ExtractSource::Header("X".to_string()),
+            })
+            .collect();
+        Step::Request(Box::new(r))
+    }
+
+    /// A draft of one scenario, with the file's and the scenario's
+    /// `max_variables` at `max`.
+    fn with_max_variables(max: u32, s: Scenario) -> PlanDraft {
+        let mut d = draft(vec![s]);
+        d.limits.max_variables = max;
+        d.scenarios[0].limits.max_variables = max;
+        d
+    }
+
+    #[test]
+    fn max_variables_counts_a_users_distinct_names() {
+        let too_many = |path: &str| [at(path, PlanErrorKind::TooManyVariables)];
+        let mut s = scenario("a");
+        s.steps = vec![extracting(&["a", "b"])];
+        assert_eq!(errors(&with_max_variables(2, s.clone())), []);
+
+        let mut over = s.clone();
+        over.vu_teardown = vec![extracting(&["c"])];
+        assert_eq!(
+            errors(&with_max_variables(2, over.clone())),
+            too_many("scenarios[0].vu_teardown[0].request.extract.c")
+        );
+
+        // A name counts once, wherever it repeats.
+        let mut repeated = s.clone();
+        repeated.vu_setup = vec![extracting(&["a"])];
+        repeated.steps.push(repeat(vec![extracting(&["a"])]));
+        repeated
+            .steps
+            .push(if_then(vec![extracting(&["a"])], vec![extracting(&["b"])]));
+        assert_eq!(errors(&with_max_variables(2, repeated)), []);
+
+        // The scenario's own value overrides the file's.
+        let mut own = with_max_variables(2, over);
+        own.scenarios[0].limits.max_variables = 3;
+        assert_eq!(errors(&own), []);
+
+        assert_eq!(
+            errors(&with_max_variables(0, s.clone())),
+            too_many("scenarios[0].steps[0].request.extract.a")
+        );
+
+        // Hooks don't extract a user's names.
+        let mut hooks = s;
+        hooks.setup = vec![extracting(&["c"])];
+        let mut d = with_max_variables(2, hooks);
+        d.setup = vec![extracting(&["d"])];
+        assert_eq!(errors(&d), []);
+    }
+
+    /// The first name past the limit is found in plan order, through
+    /// `repeat`, `then` and `else`, and only it is reported.
+    #[test]
+    fn max_variables_reports_the_first_name_past_it() {
+        let mut s = scenario("a");
+        s.vu_setup = vec![extracting(&["a"])];
+        s.steps = vec![
+            repeat(vec![if_then(vec![wait()], vec![extracting(&["b", "c"])])]),
+            extracting(&["d"]),
+        ];
+        assert_eq!(
+            errors(&with_max_variables(1, s)),
+            [at(
+                "scenarios[0].steps[0].repeat.steps[0].if.else[0].request.extract.b",
+                PlanErrorKind::TooManyVariables
+            )]
+        );
+    }
+
+    #[test]
+    fn an_invalid_name_doesnt_count_toward_max_variables() {
+        let mut s = scenario("a");
+        s.steps = vec![extracting(&["a", "1bad"])];
+        assert_eq!(
+            errors(&with_max_variables(1, s)),
+            [at(
+                "scenarios[0].steps[0].request.extract.1bad",
+                PlanErrorKind::InvalidVariableName
+            )]
+        );
     }
 
     #[test]
