@@ -660,23 +660,27 @@
   - Decided 2026-12-21:
     - **What a step fills in is capped while running.** A request step, its request and checks together, fills in at most 64 MiB from its templates (`MAX_FILLED_SIZE`). An `if` gets its own 64 MiB for its `when`. The cap is checked before each copy. Going over fails the step as `unset_variable`, and nothing is sent. A worst case worked out by `vush validate` was dropped: a written value can be about 60 times its size in the response (`1e308` becomes 309 digits), so that check would refuse ordinary files.
     - **`max_variables` is checked by `vush validate`, per user.** It caps the distinct names a scenario's `vu_setup`, `steps` and `vu_teardown` extract. Hook stores aren't capped.
-    - **A step's check copies are bounded by its body.** Identical reads of one path are built once, and `body_contains` searches with fixed extra memory.
+    - **A step's check copies are bounded by twice its body.** Identical reads of one path are built once, and `body_contains` searches with fixed extra memory.
     - **URLs.** `vush validate` refuses a literal URL with no host, by the executor's rule, and a joined `path` drops leading `\` as it drops leading `/`.
     - **The flow is a YAML example run on the wire.** `examples/shop.yaml` holds the hooks, login, profile and an `if` around the cart. A `vush-http` test reads it with `vush-config` and runs a normal run and four kinds of failure.
   - Answers to the notes carried here:
     - `max_variables` and the names a scenario extracts: checked per user, as above. P1.3 didn't compare them.
     - From P3.5: the cap and the shared reads cover hook runs too, since they share the walk.
-    - From P3.3: copies for several checks on one path are shared, so a step's check copies add up to at most its body. Extraction values stay bounded by `max_variable_size`.
+    - From P3.3: copies for several checks on one path are shared, so a step's check copies add up to at most twice its body. Extraction values stay bounded by `max_variable_size`.
     - From P3.2:
       - A built request, and the texts its checks compare, count toward the cap, however many times a template repeats a value.
       - `body_contains`'s 8-bytes-per-byte table is gone.
       - A literal empty authority, written alone or before a reference (`http:///x`, `http:///${env.H}`, `http://\${env.H}`), is refused by `vush validate`.
       - A leading `\` in a joined path is dropped like `/`.
-  - [ ] The fill cap on request steps, `if`s and hook steps (plan Task 1).
-  - [ ] Shared JSON reads and a fixed-memory `body_contains` (plan Task 2).
-  - [ ] `max_variables` and URLs with no host in `vush validate`, and the `\` join (plan Task 3).
-  - [ ] The shop flow example, run on the real executor (plan Task 4).
-  - [ ] Documents (plan Task 5).
+  - [x] The fill cap on request steps, `if`s and hook steps (plan Task 1).
+    - A whole `"${x}"` in a `json` body whose value holds a number that isn't finite now fails as `unset_variable`, with nothing sent.
+  - [x] Shared JSON reads and a fixed-memory `body_contains` (plan Task 2).
+    - A check that only looks and one that compares in full keep separate copies, so check copies are bounded by twice the body, not once.
+  - [x] `max_variables` and URLs with no host in `vush validate`, and the `\` join (plan Task 3).
+    - The existing join test now expects `/x` for `\x`.
+  - [x] The shop flow example, run on the real executor (plan Task 4).
+    - The example runs `iterations: 2` per user.
+  - [x] Documents (plan Task 5).
   - [ ] CI green on all four runners after the user pushes (plan Task 6).
 
 ## Phase 4 Execution Checklist — Stateful VUs and closed scheduling
