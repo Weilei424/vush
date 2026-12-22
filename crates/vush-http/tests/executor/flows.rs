@@ -1,0 +1,431 @@
+//! `examples/shop.yaml` on the real executor, against a server inside the test
+//! process: the file and scenario hooks, login, a cart, and what each kind of
+//! failure stops.
+
+use std::num::NonZeroU32;
+use std::path::Path;
+use std::pin::pin;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use http_body_util::BodyExt;
+use rustls::RootCertStore;
+use vush_core::protocol::JsonValue;
+use vush_core::protocol::http::HttpExecutor;
+use vush_core::runner::{
+    FileRunner, HookEnd, Iteration, IterationEnd, ScenarioRunner, Scopes, StepFailure, StepReport,
+    Timer, UserState, Variables, Vu,
+};
+use vush_http::Executors;
+
+use crate::common::{Frozen, NO_DIR, RealClock, Reply, expire, reply, spawn_h1, until};
+
+/// What the shop's server does differently from its usual answers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Case {
+    Normal,
+    /// User 2's login is refused.
+    BadLogin,
+    /// User 1's first profile read fails.
+    ProfileError,
+    /// The catalog never answers.
+    SlowCatalog,
+    /// Every profile says the cart is closed.
+    ClosedCart,
+}
+
+/// One request as the server read it. An absent header is empty.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Seen {
+    method: String,
+    path: String,
+    authorization: String,
+    cookie: String,
+    body: String,
+}
+
+fn seen(method: &str, path: &str, authorization: &str, cookie: &str, body: &str) -> Seen {
+    Seen {
+        method: method.to_owned(),
+        path: path.to_owned(),
+        authorization: authorization.to_owned(),
+        cookie: cookie.to_owned(),
+        body: body.to_owned(),
+    }
+}
+
+struct Server {
+    case: Case,
+    log: Mutex<Vec<Seen>>,
+    profile_failed: AtomicBool,
+    /// Signalled once the server has read a request it never answers.
+    stalled: tokio::sync::Notify,
+}
+
+impl Server {
+    async fn answer(&self, request: http::Request<hyper::body::Incoming>) -> Reply {
+        let (parts, body) = request.into_parts();
+        let header = |name: &str| {
+            parts
+                .headers
+                .get(name)
+                .map(|value| value.to_str().unwrap().to_owned())
+                .unwrap_or_default()
+        };
+        let body = body.collect().await.unwrap().to_bytes();
+        let entry = Seen {
+            method: parts.method.as_str().to_owned(),
+            path: parts.uri.path().to_owned(),
+            authorization: header("authorization"),
+            cookie: header("cookie"),
+            body: String::from_utf8_lossy(&body).into_owned(),
+        };
+        self.log.lock().unwrap().push(entry.clone());
+
+        match (entry.method.as_str(), entry.path.as_str()) {
+            ("GET", "/catalog") => {
+                if self.case == Case::SlowCatalog {
+                    self.stalled.notify_one();
+                    std::future::pending::<()>().await;
+                }
+                reply(200, &[], r#"{"featured":{"id":"sku-1"}}"#)
+            }
+            ("POST", "/coupons") => reply(200, &[], r#"{"code":"C-1"}"#),
+            ("POST", "/login") => {
+                let user = if entry.body.contains(r#""shopper-1""#) {
+                    1
+                } else if entry.body.contains(r#""shopper-2""#) {
+                    2
+                } else {
+                    return reply(400, &[], "who");
+                };
+                if self.case == Case::BadLogin && user == 2 {
+                    return reply(401, &[], "no");
+                }
+                let cookie = format!("sid=s-{user}; Path=/");
+                let json = format!(r#"{{"token":"t-{user}"}}"#);
+                reply(200, &[("set-cookie", &cookie)], json)
+            }
+            ("GET", "/profile") => {
+                let Some(user) = entry.authorization.strip_prefix("Bearer t-") else {
+                    return reply(401, &[], "no");
+                };
+                if self.case == Case::ProfileError
+                    && user == "1"
+                    && !self.profile_failed.swap(true, Ordering::SeqCst)
+                {
+                    return reply(500, &[], "oops");
+                }
+                let open = self.case != Case::ClosedCart;
+                let json = format!(r#"{{"name":"shopper-{user}","cart_open":{open}}}"#);
+                reply(200, &[], json)
+            }
+            ("POST", "/cart") => reply(201, &[], ""),
+            ("DELETE", "/coupons/C-1") | ("POST", "/reset") => reply(204, &[], ""),
+            _ => reply(404, &[], "what"),
+        }
+    }
+}
+
+/// An iteration's user and number, and its failed step and reason, if any.
+type Ending = (u32, u64, Option<(usize, StepFailure)>);
+
+/// What one run of the shop did.
+struct Run {
+    /// Every hook run's end, in the order the hooks ran.
+    hooks: Vec<HookEnd>,
+    /// Each iteration's end, with its user and iteration numbers.
+    iterations: Vec<(u32, u64, IterationEnd)>,
+    log: Vec<Seen>,
+}
+
+impl Run {
+    /// How each iteration ended.
+    fn endings(&self) -> Vec<Ending> {
+        self.iterations
+            .iter()
+            .map(|(user, iteration, end)| {
+                let failed = match end {
+                    IterationEnd::Completed => None,
+                    IterationEnd::Failed { step, failure } => Some((step.index(), *failure)),
+                };
+                (*user, *iteration, failed)
+            })
+            .collect()
+    }
+
+    fn requests(&self) -> Vec<(&str, &str)> {
+        self.log
+            .iter()
+            .map(|seen| (seen.method.as_str(), seen.path.as_str()))
+            .collect()
+    }
+}
+
+/// Every iteration of both users completing.
+const ALL_COMPLETED: [Ending; 4] = [(1, 0, None), (1, 1, None), (2, 0, None), (2, 1, None)];
+
+const CATALOG: (&str, &str) = ("GET", "/catalog");
+const COUPON: (&str, &str) = ("POST", "/coupons");
+const LOGIN: (&str, &str) = ("POST", "/login");
+const PROFILE: (&str, &str) = ("GET", "/profile");
+const CART: (&str, &str) = ("POST", "/cart");
+const DROP_COUPON: (&str, &str) = ("DELETE", "/coupons/C-1");
+const RESET: (&str, &str) = ("POST", "/reset");
+
+/// Runs `examples/shop.yaml` once against a server of `case`: the file
+/// `setup`; if it completed, the scenario `setup`, then, if that completed,
+/// two iterations of user 1 and two of user 2, and the scenario `teardown`
+/// either way; and last the file `teardown`.
+///
+/// With [`Case::SlowCatalog`] the clock must be frozen: it moves the clock to
+/// the plan's `hook_timeout` once the server has read the catalog request.
+async fn run_shop(case: Case) -> Run {
+    let server = Arc::new(Server {
+        case,
+        log: Mutex::new(Vec::new()),
+        profile_failed: AtomicBool::new(false),
+        stalled: tokio::sync::Notify::new(),
+    });
+    let handler = server.clone();
+    let addr = spawn_h1(move |request| {
+        let server = handler.clone();
+        async move { server.answer(request).await }
+    })
+    .await;
+
+    let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/shop.yaml");
+    let plan = Arc::new(vush_config::load(&file).expect("the shop example loads"));
+    let mut env = Variables::new();
+    env.set("SHOP_URL", JsonValue::String(format!("http://{addr}")));
+    env.set("SHOP_PASSWORD", JsonValue::String("pw".to_owned()));
+    let executors =
+        Executors::with_roots(&plan, Path::new(NO_DIR), RootCertStore::empty()).unwrap();
+
+    let run = drive(plan.clone(), &executors, &env);
+    let (hooks, iterations) = if case == Case::SlowCatalog {
+        let mut running = pin!(run);
+        until(&mut running, server.stalled.notified()).await;
+        let started = RealClock.now();
+        let done = expire(running, plan.limits().hook_timeout).await;
+        assert_eq!(RealClock.now() - started, Duration::from_secs(10));
+        done
+    } else {
+        run.await
+    };
+
+    let log = server.log.lock().unwrap().clone();
+    Run {
+        hooks,
+        iterations,
+        log,
+    }
+}
+
+/// The hooks and users of the shop, in P3.5's order and failure policy.
+async fn drive(
+    plan: Arc<vush_core::plan::WorkloadPlan>,
+    executors: &Executors,
+    env: &Variables,
+) -> (Vec<HookEnd>, Vec<(u32, u64, IterationEnd)>) {
+    let file = FileRunner::new(plan.clone());
+    let runner = ScenarioRunner::new(plan, 0).unwrap();
+    let own = executors.scenario(0).unwrap();
+    let mut global = Variables::new();
+    let mut scenario = Variables::new();
+    let mut hooks = Vec::new();
+    let mut iterations = Vec::new();
+    let mut sink = |_: StepReport| {};
+
+    let setup = file
+        .run_setup(executors.file(), &RealClock, env, &mut global, &mut sink)
+        .await;
+    let file_ready = setup == HookEnd::Completed;
+    hooks.push(setup);
+
+    if file_ready {
+        let setup = runner
+            .run_setup(own, &RealClock, env, &global, &mut scenario, &mut sink)
+            .await;
+        let ready = setup == HookEnd::Completed;
+        hooks.push(setup);
+        if ready {
+            for id in [1, 2] {
+                let mut user = UserState::new(own.new_session());
+                for number in [0, 1] {
+                    let iteration = Iteration {
+                        vu: Vu {
+                            id: NonZeroU32::new(id).unwrap(),
+                            iteration: number,
+                        },
+                        user: &mut user,
+                        scopes: Scopes {
+                            env,
+                            global: &global,
+                            scenario: &scenario,
+                        },
+                    };
+                    let end = runner
+                        .run_iteration(own, &RealClock, iteration, &mut sink)
+                        .await;
+                    iterations.push((id, number, end));
+                }
+            }
+        }
+        hooks.push(
+            runner
+                .run_teardown(own, &RealClock, env, &global, &mut scenario, &mut sink)
+                .await,
+        );
+    }
+
+    hooks.push(
+        file.run_teardown(executors.file(), &RealClock, env, &mut global, &mut sink)
+            .await,
+    );
+    (hooks, iterations)
+}
+
+/// Each user logs in, reads their profile and adds to their cart twice, with
+/// their own token and cookie, between the hooks that make the catalog item
+/// and the coupon and clean them up.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_shop_flow_runs_for_two_users() {
+    let run = run_shop(Case::Normal).await;
+    assert_eq!(run.hooks, vec![HookEnd::Completed; 4]);
+    assert_eq!(run.endings(), ALL_COMPLETED);
+
+    let cart = r#"{"item":"sku-1","coupon":"C-1"}"#;
+    let mut expected = vec![
+        seen("GET", "/catalog", "", "", ""),
+        seen("POST", "/coupons", "", "", ""),
+    ];
+    for user in [1, 2] {
+        let login = format!(r#"{{"user":"shopper-{user}","password":"pw"}}"#);
+        let token = format!("Bearer t-{user}");
+        let sid = format!("sid=s-{user}");
+        // A user's first login has no cookie yet, and their second sends the
+        // one the first set.
+        for held in ["", sid.as_str()] {
+            expected.push(seen("POST", "/login", "", held, &login));
+            expected.push(seen("GET", "/profile", &token, &sid, ""));
+            expected.push(seen("POST", "/cart", &token, &sid, cart));
+        }
+    }
+    expected.push(seen("DELETE", "/coupons/C-1", "", "", ""));
+    expected.push(seen("POST", "/reset", "", "", ""));
+    assert_eq!(run.log, expected);
+}
+
+/// A refused login ends that user's iterations at their first step, so they
+/// send nothing more, and the other user and both teardowns still run.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bad_login_stops_only_that_users_iterations() {
+    let run = run_shop(Case::BadLogin).await;
+    assert_eq!(run.hooks, vec![HookEnd::Completed; 4]);
+    let refused = Some((0, StepFailure::Status));
+    assert_eq!(
+        run.endings(),
+        [(1, 0, None), (1, 1, None), (2, 0, refused), (2, 1, refused)]
+    );
+    assert_eq!(
+        run.requests(),
+        [
+            CATALOG,
+            COUPON,
+            LOGIN,
+            PROFILE,
+            CART,
+            LOGIN,
+            PROFILE,
+            CART,
+            LOGIN,
+            LOGIN,
+            DROP_COUPON,
+            RESET,
+        ]
+    );
+}
+
+/// A server error ends only the iteration that met it, before its cart, and
+/// the same user's next iteration logs in again and completes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_error_stops_only_that_iteration() {
+    let run = run_shop(Case::ProfileError).await;
+    assert_eq!(run.hooks, vec![HookEnd::Completed; 4]);
+    assert_eq!(
+        run.endings(),
+        [
+            (1, 0, Some((1, StepFailure::Status))),
+            (1, 1, None),
+            (2, 0, None),
+            (2, 1, None),
+        ]
+    );
+    assert_eq!(
+        run.requests(),
+        [
+            CATALOG,
+            COUPON,
+            LOGIN,
+            PROFILE,
+            LOGIN,
+            PROFILE,
+            CART,
+            LOGIN,
+            PROFILE,
+            CART,
+            LOGIN,
+            PROFILE,
+            CART,
+            DROP_COUPON,
+            RESET,
+        ]
+    );
+}
+
+/// A catalog that never answers ends the file `setup` at `hook_timeout`, so no
+/// scenario hook or user runs, and the file `teardown` still does.
+#[tokio::test(start_paused = true)]
+async fn a_slow_catalog_ends_the_file_setup_at_hook_timeout() {
+    let _frozen = Frozen::new();
+    let run = run_shop(Case::SlowCatalog).await;
+    let [HookEnd::Failed { step, failure }, teardown] = run.hooks.as_slice() else {
+        panic!(
+            "expected a failed setup and a teardown, got {:?}",
+            run.hooks
+        );
+    };
+    assert_eq!(step.index(), 0);
+    assert_eq!(*failure, StepFailure::Deadline);
+    assert_eq!(*teardown, HookEnd::Completed);
+    assert!(run.iterations.is_empty());
+    assert_eq!(run.requests(), [CATALOG, RESET]);
+}
+
+/// A profile that says the cart is closed takes the `else` branch, which waits
+/// and sends nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_closed_cart_takes_the_else_branch() {
+    let run = run_shop(Case::ClosedCart).await;
+    assert_eq!(run.hooks, vec![HookEnd::Completed; 4]);
+    assert_eq!(run.endings(), ALL_COMPLETED);
+    assert_eq!(
+        run.requests(),
+        [
+            CATALOG,
+            COUPON,
+            LOGIN,
+            PROFILE,
+            LOGIN,
+            PROFILE,
+            LOGIN,
+            PROFILE,
+            LOGIN,
+            PROFILE,
+            DROP_COUPON,
+            RESET,
+        ]
+    );
+}
