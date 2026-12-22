@@ -10,11 +10,15 @@
 //! reads `\` as `/` in an `http` or `https` URL, so it counts too. One limit
 //! stays: a value of `.` or `..` that fills a whole segment still moves the
 //! path, because URL rules read it as a dot segment even when encoded.
+//!
+//! Everything filled in is taken from a [`Budget`] of [`MAX_FILLED_SIZE`]
+//! bytes, before it is copied or appended, so a piece that would go over is
+//! refused before it is built, and no text grows past the budget.
 
 use std::borrow::Cow;
 
-use crate::plan::{JsonNumber, JsonTemplate, Template, TemplatePart, VarRef};
-use crate::protocol::{JsonValue, MAX_JSON_DEPTH};
+use crate::plan::{JsonNumber, JsonTemplate, MAX_FILLED_SIZE, Template, TemplatePart, VarRef};
+use crate::protocol::{JsonValue, MAX_JSON_DEPTH, escaped_len};
 
 use super::inputs::{Scopes, Variables, Vu};
 
@@ -32,9 +36,87 @@ pub(super) struct Values<'a> {
 
 /// A reference has no value, or one with no text form, or one nested too
 /// deep to send. In a `json` body, a value is too deep when it would nest
-/// the body past [`MAX_JSON_DEPTH`] levels where it is placed.
+/// the body past [`MAX_JSON_DEPTH`] levels where it is placed. It is also
+/// what filling past a [`Budget`] gives.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Unset;
+
+/// What a step or an `if` may still fill in, in bytes.
+///
+/// A request step has one for its request and its checks together, and an
+/// `if` one for its `when`. Each piece is taken from it before the piece is
+/// copied or appended, and a piece that would go over is refused, so what
+/// is filled never passes [`MAX_FILLED_SIZE`].
+pub(super) struct Budget {
+    left: u64,
+}
+
+impl Budget {
+    /// A budget of [`MAX_FILLED_SIZE`].
+    pub(super) fn new() -> Budget {
+        Budget {
+            left: MAX_FILLED_SIZE.0,
+        }
+    }
+
+    /// A budget of `bytes`.
+    #[cfg(test)]
+    pub(super) fn of(bytes: u64) -> Budget {
+        Budget { left: bytes }
+    }
+
+    /// What is left of the budget.
+    #[cfg(test)]
+    pub(super) fn left(&self) -> u64 {
+        self.left
+    }
+
+    /// Takes `bytes`, or refuses with `Unset` and takes nothing.
+    pub(super) fn take(&mut self, bytes: u64) -> Result<(), Unset> {
+        self.left = self.left.checked_sub(bytes).ok_or(Unset)?;
+        Ok(())
+    }
+
+    /// Gives back the bytes of a temporary text once it is dropped.
+    pub(super) fn give(&mut self, bytes: u64) {
+        self.left = self.left.saturating_add(bytes);
+    }
+}
+
+/// How a filled piece counts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Weigh {
+    /// One per byte appended.
+    Bytes,
+    /// Three per byte, the most the executor's percent-encoding makes of
+    /// one: for `query` and `form` names and values.
+    Tripled,
+    /// The bytes it takes escaped in a JSON string: for text in a `json`
+    /// body.
+    Escaped,
+}
+
+impl Weigh {
+    /// What `piece` counts, appended as it is.
+    pub(super) fn of(self, piece: &str) -> u64 {
+        match self {
+            Weigh::Bytes => piece.len() as u64,
+            Weigh::Tripled => (piece.len() as u64).saturating_mul(3),
+            Weigh::Escaped => escaped_len(piece),
+        }
+    }
+
+    /// What `piece` counts, appended percent-encoded, by its encoded bytes.
+    /// The encoded form is ASCII that JSON doesn't escape, so `Escaped`
+    /// counts each of its bytes once.
+    fn of_encoded(self, piece: &str) -> u64 {
+        let encoded = encoded_len(piece);
+        match self {
+            Weigh::Bytes | Weigh::Escaped => encoded,
+            Weigh::Tripled => encoded.saturating_mul(3),
+        }
+    }
+}
 
 impl<'a> Values<'a> {
     /// The value `var` reads. `vu.id` and `vu.iteration` have one whenever
@@ -68,21 +150,41 @@ fn integer(value: u64) -> JsonValue {
 
 /// The template's text, with every value as written: for `query`, `headers`,
 /// `form`, a text body, and a `json` string that isn't exactly one reference.
-pub(super) fn text(template: &Template, values: &Values<'_>) -> Result<String, Unset> {
-    fill(template, values, |_, _| true)
+/// Each piece counts toward `budget` by `weigh`, literal text included.
+pub(super) fn text(
+    template: &Template,
+    values: &Values<'_>,
+    weigh: Weigh,
+    budget: &mut Budget,
+) -> Result<String, Unset> {
+    fill(template, values, weigh, budget, |_, _| true)
 }
 
 /// For a request's `path`. A reference that is the template's first part
-/// goes in as written, and every other value is percent-encoded.
-pub(super) fn path(template: &Template, values: &Values<'_>) -> Result<String, Unset> {
-    fill(template, values, |index, _| index == 0)
+/// goes in as written, and every other value is percent-encoded. Each piece
+/// counts toward `budget` by the bytes it appends.
+pub(super) fn path(
+    template: &Template,
+    values: &Values<'_>,
+    budget: &mut Budget,
+) -> Result<String, Unset> {
+    fill(template, values, Weigh::Bytes, budget, |index, _| {
+        index == 0
+    })
 }
 
 /// For a request's `url` and the plan's `base_url`. A value goes in as
 /// written until the URL's path, query or fragment has started, at a `/`,
 /// `\`, `?` or `#` after its `://`, and is percent-encoded from there on.
-pub(super) fn url(template: &Template, values: &Values<'_>) -> Result<String, Unset> {
-    fill(template, values, |_, so_far| !past_authority(so_far))
+/// Each piece counts toward `budget` by the bytes it appends.
+pub(super) fn url(
+    template: &Template,
+    values: &Values<'_>,
+    budget: &mut Budget,
+) -> Result<String, Unset> {
+    fill(template, values, Weigh::Bytes, budget, |_, so_far| {
+        !past_authority(so_far)
+    })
 }
 
 /// A `json` body. A string that is exactly one reference becomes the value
@@ -96,8 +198,18 @@ pub(super) fn url(template: &Template, values: &Values<'_>) -> Result<String, Un
 /// level, and the check walks no more levels than the body has left there.
 /// So the template's levels and the value's together recurse no deeper than
 /// the template alone or [`MAX_JSON_DEPTH`], whichever is deeper.
-pub(super) fn json(template: &JsonTemplate, values: &Values<'_>) -> Result<JsonValue, Unset> {
-    json_within(template, values, MAX_JSON_DEPTH)
+///
+/// The body takes from `budget` the bytes of its compact JSON, the text the
+/// executor sends: its punctuation, keys and literals, a whole reference's
+/// written length before the value is copied, and text at its escaped
+/// length. A whole reference to a value that can't be written as JSON is
+/// `Unset`.
+pub(super) fn json(
+    template: &JsonTemplate,
+    values: &Values<'_>,
+    budget: &mut Budget,
+) -> Result<JsonValue, Unset> {
+    json_within(template, values, MAX_JSON_DEPTH, budget)
 }
 
 /// [`json`], with `levels` the lists and objects the body may still nest
@@ -110,47 +222,79 @@ fn json_within(
     template: &JsonTemplate,
     values: &Values<'_>,
     levels: usize,
+    budget: &mut Budget,
 ) -> Result<JsonValue, Unset> {
     let inner = levels.saturating_sub(1);
     Ok(match template {
-        JsonTemplate::Null => JsonValue::Null,
-        JsonTemplate::Bool(value) => JsonValue::Bool(*value),
-        JsonTemplate::Number(number) => JsonValue::Number(*number),
+        JsonTemplate::Null => literal(JsonValue::Null, budget)?,
+        JsonTemplate::Bool(value) => literal(JsonValue::Bool(*value), budget)?,
+        JsonTemplate::Number(number) => literal(JsonValue::Number(*number), budget)?,
         JsonTemplate::String(template) => match template.parts() {
             [TemplatePart::Var(var)] => {
                 let value = values.get(var)?;
                 if !value.nests_within(levels) {
                     return Err(Unset);
                 }
+                take_written(&value, budget)?;
                 value.into_owned()
             }
-            _ => JsonValue::String(text(template, values)?),
+            _ => {
+                // Its two quotes.
+                budget.take(2)?;
+                JsonValue::String(text(template, values, Weigh::Escaped, budget)?)
+            }
         },
         JsonTemplate::Array(items) => {
+            budget.take(punctuation(items.len()))?;
             let mut out = Vec::with_capacity(items.len());
             for item in items {
-                out.push(json_within(item, values, inner)?);
+                out.push(json_within(item, values, inner, budget)?);
             }
             JsonValue::Array(out)
         }
         JsonTemplate::Object(members) => {
+            budget.take(punctuation(members.len()))?;
             let mut out = Vec::with_capacity(members.len());
             for (key, value) in members {
-                out.push((key.clone(), json_within(value, values, inner)?));
+                // The key, escaped, its two quotes and its colon.
+                budget.take(escaped_len(key).saturating_add(3))?;
+                out.push((key.clone(), json_within(value, values, inner, budget)?));
             }
             JsonValue::Object(out)
         }
     })
 }
 
+/// `value`, a literal of a `json` body, once its written length is taken
+/// from `budget`.
+fn literal(value: JsonValue, budget: &mut Budget) -> Result<JsonValue, Unset> {
+    take_written(&value, budget)?;
+    Ok(value)
+}
+
+/// Takes `value`'s written length from `budget`, and returns that length. A
+/// value that can't be written as JSON is `Unset`.
+fn take_written(value: &JsonValue, budget: &mut Budget) -> Result<u64, Unset> {
+    let size = value.written_len().map_err(|_| Unset)?;
+    budget.take(size)?;
+    Ok(size)
+}
+
+/// The brackets or braces of a list or object of `members` members, and the
+/// commas between them.
+fn punctuation(members: usize) -> u64 {
+    2 + members.saturating_sub(1) as u64
+}
+
 /// A value a check compares with, in `equals` and `not_equals`. A template
 /// that is exactly one reference gives the value itself, with its type,
 /// `null` included. Any other template gives its text as a string, by
-/// [`text`]'s rules.
+/// [`text`]'s rules, counting its bytes toward `budget`.
 ///
 /// A whole reference to a stored variable gives the stored value, borrowed,
-/// not a copy, so checks that name one large value many times hold it once.
-/// Only `vu.id`, `vu.iteration` and text are made anew.
+/// not a copy, so checks that name one large value many times hold it once,
+/// and it takes nothing from `budget`. Only `vu.id`, `vu.iteration` and text
+/// are made anew.
 ///
 /// A whole reference to a value nested past [`MAX_JSON_DEPTH`] levels, or
 /// holding a number that isn't finite, is `Unset`, so comparing it can't
@@ -159,6 +303,7 @@ fn json_within(
 pub(super) fn typed<'a>(
     template: &Template,
     values: &Values<'a>,
+    budget: &mut Budget,
 ) -> Result<Cow<'a, JsonValue>, Unset> {
     match template.parts() {
         [TemplatePart::Var(var)] => {
@@ -168,7 +313,8 @@ pub(super) fn typed<'a>(
             }
             Ok(value)
         }
-        _ => text(template, values).map(|text| Cow::Owned(JsonValue::String(text))),
+        _ => text(template, values, Weigh::Bytes, budget)
+            .map(|text| Cow::Owned(JsonValue::String(text))),
     }
 }
 
@@ -186,39 +332,61 @@ fn finite(value: &JsonValue) -> bool {
 /// Joins the template's literal text and its values' text. `as_written`
 /// takes the index of a reference's part and the text built so far, and says
 /// whether the value goes in as it is or percent-encoded.
+///
+/// Each piece is taken from `budget` by `weigh` before it is appended, and
+/// an encoded piece by its encoded bytes. A value that isn't a string first
+/// takes the bytes of its text, while that text is held, and gives them back
+/// once it is dropped. A piece that would go over is refused before it is
+/// appended, so `out` never grows past the budget.
 fn fill(
     template: &Template,
     values: &Values<'_>,
+    weigh: Weigh,
+    budget: &mut Budget,
     as_written: impl Fn(usize, &str) -> bool,
 ) -> Result<String, Unset> {
     let mut out = String::new();
     for (index, part) in template.parts().iter().enumerate() {
         match part {
-            TemplatePart::Text(literal) => out.push_str(literal),
+            TemplatePart::Text(literal) => {
+                budget.take(weigh.of(literal))?;
+                out.push_str(literal);
+            }
             TemplatePart::Var(var) => {
                 let value = values.get(var)?;
-                let text = value_text(&value)?;
-                if as_written(index, &out) {
-                    out.push_str(&text);
+                let (text, held) = value_text(&value, budget)?;
+                let appended = if as_written(index, &out) {
+                    budget.take(weigh.of(&text)).map(|()| out.push_str(&text))
                 } else {
-                    push_encoded(&text, &mut out);
-                }
+                    budget
+                        .take(weigh.of_encoded(&text))
+                        .map(|()| push_encoded(&text, &mut out))
+                };
+                drop(text);
+                budget.give(held);
+                appended?;
             }
         }
     }
     Ok(out)
 }
 
-/// A value's text. `null` has none, and neither has a value that can't be
-/// written as JSON.
-fn value_text(value: &JsonValue) -> Result<Cow<'_, str>, Unset> {
+/// A value's text, and the bytes it took from `budget`: none for a string,
+/// whose text is lent, and for any other value the length of its compact
+/// JSON, taken before that text is built. The caller gives those bytes back
+/// once the text is dropped. `null` has no text, and neither has a value
+/// that can't be written as JSON.
+fn value_text<'v>(value: &'v JsonValue, budget: &mut Budget) -> Result<(Cow<'v, str>, u64), Unset> {
     match value {
         JsonValue::Null => Err(Unset),
-        JsonValue::String(text) => Ok(Cow::Borrowed(text)),
+        JsonValue::String(text) => Ok((Cow::Borrowed(text), 0)),
         _ => {
+            let held = take_written(value, budget)?;
             let mut text = String::new();
-            value.write_compact(&mut text).map_err(|_| Unset)?;
-            Ok(Cow::Owned(text))
+            value
+                .write_compact(&mut text)
+                .expect("a value with a written length can be written");
+            Ok((Cow::Owned(text), held))
         }
     }
 }
@@ -232,6 +400,20 @@ fn past_authority(so_far: &str) -> bool {
         .is_some_and(|(_, rest)| rest.contains(['/', '\\', '?', '#']))
 }
 
+/// Whether [`push_encoded`] keeps `byte` as it is: `A-Z a-z 0-9 - . _ ~`,
+/// the bytes a `query` keeps as they are.
+fn kept(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || b"-._~".contains(&byte)
+}
+
+/// The length in bytes of `text` as [`push_encoded`] writes it: one for a
+/// byte it keeps, and three for any other.
+fn encoded_len(text: &str) -> u64 {
+    text.bytes()
+        .map(|byte| if kept(byte) { 1 } else { 3 })
+        .fold(0, u64::saturating_add)
+}
+
 /// Appends `text` to `out` with every byte percent-encoded, `%` included,
 /// except `A-Z a-z 0-9 - . _ ~`, the bytes a `query` keeps as they are.
 fn push_encoded(text: &str, out: &mut String) {
@@ -239,7 +421,7 @@ fn push_encoded(text: &str, out: &mut String) {
         '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'A', 'B', 'C', 'D', 'E', 'F',
     ];
     for byte in text.bytes() {
-        if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
+        if kept(byte) {
             out.push(char::from(byte));
         } else {
             out.push('%');
@@ -355,12 +537,12 @@ mod tests {
         for (row, (value, want)) in rows.into_iter().enumerate() {
             with_values(&[("x", value)], |values| {
                 assert_eq!(
-                    text(&tpl("${x}"), values),
+                    text(&tpl("${x}"), values, Weigh::Bytes, &mut Budget::new()),
                     want.map(str::to_owned).ok_or(Unset),
                     "row {row}"
                 );
                 assert_eq!(
-                    text(&tpl("<${x}>"), values),
+                    text(&tpl("<${x}>"), values, Weigh::Bytes, &mut Budget::new()),
                     want.map(|want| format!("<{want}>")).ok_or(Unset),
                     "row {row}"
                 );
@@ -381,7 +563,7 @@ mod tests {
         for (template, x, want) in rows {
             with_values(&[("e", s("")), ("x", s(x))], |values| {
                 assert_eq!(
-                    path(&tpl(template), values).as_deref(),
+                    path(&tpl(template), values, &mut Budget::new()).as_deref(),
                     Ok(want),
                     "{template}"
                 );
@@ -446,7 +628,7 @@ mod tests {
                 .collect();
             with_values(&pairs, |values| {
                 assert_eq!(
-                    url(&tpl(template), values).as_deref(),
+                    url(&tpl(template), values, &mut Budget::new()).as_deref(),
                     Ok(want),
                     "{template}"
                 );
@@ -481,12 +663,19 @@ mod tests {
                 ("c", s(as_text)),
             ]);
             with_values(&[("x", value)], |values| {
-                assert_eq!(json(&body, values), Ok(want), "{as_text}");
+                assert_eq!(
+                    json(&body, values, &mut Budget::new()),
+                    Ok(want),
+                    "{as_text}"
+                );
             });
         }
         with_values(&[("x", JsonValue::Null)], |values| {
-            assert_eq!(json(&whole(), values), Ok(JsonValue::Null));
-            assert_eq!(json(&part(), values), Err(Unset));
+            assert_eq!(
+                json(&whole(), values, &mut Budget::new()),
+                Ok(JsonValue::Null)
+            );
+            assert_eq!(json(&part(), values, &mut Budget::new()), Err(Unset));
         });
     }
 
@@ -505,7 +694,7 @@ mod tests {
                 for (levels, kept) in [(3_000, false), (MAX_JSON_DEPTH, true)] {
                     let mut user = Variables::new();
                     user.set("x", deep(levels));
-                    let got = with_user(&user, |values| json(&whole, values));
+                    let got = with_user(&user, |values| json(&whole, values, &mut Budget::new()));
                     let value = user.take("x").expect("`x` is set");
                     if kept {
                         assert_eq!(got.as_ref(), Ok(&value), "{levels} levels");
@@ -552,7 +741,7 @@ mod tests {
             let template = reference_in(levels);
             let mut user = Variables::new();
             user.set("x", value);
-            let got = with_user(&user, |values| json(&template, values));
+            let got = with_user(&user, |values| json(&template, values, &mut Budget::new()));
             take_apart(user.take("x").expect("`x` is set"));
             let want = if kept {
                 Ok(deep(MAX_JSON_DEPTH))
@@ -578,7 +767,8 @@ mod tests {
                 for (value, kept) in [(deep(MAX_JSON_DEPTH), false), (s("x"), true)] {
                     let mut user = Variables::new();
                     user.set("x", value);
-                    let got = with_user(&user, |values| json(&template, values));
+                    let got =
+                        with_user(&user, |values| json(&template, values, &mut Budget::new()));
                     take_apart(user.take("x").expect("`x` is set"));
                     let Ok(body) = got else {
                         assert!(!kept, "a string is kept");
@@ -626,7 +816,7 @@ mod tests {
         ];
         for (row, (template, value, want)) in rows.into_iter().enumerate() {
             with_values(&[("x", value)], |values| {
-                let got = typed(&tpl(template), values).map(Cow::into_owned);
+                let got = typed(&tpl(template), values, &mut Budget::new()).map(Cow::into_owned);
                 assert_eq!(got, want, "row {row}");
             });
         }
@@ -643,14 +833,135 @@ mod tests {
         user.set("x", list(vec![JsonValue::Number(Int(1)), s("a")]));
         let stored = user.get("x").expect("`x` is set");
         with_user(&user, |values| {
-            let Ok(Cow::Borrowed(got)) = typed(&tpl("${x}"), values) else {
+            let Ok(Cow::Borrowed(got)) = typed(&tpl("${x}"), values, &mut Budget::new()) else {
                 panic!("a whole reference to `x` is borrowed");
             };
             assert!(std::ptr::eq(got, stored));
             for template in ["${vu.id}", "${vu.iteration}", "x${x}"] {
-                let got = typed(&tpl(template), values);
+                let got = typed(&tpl(template), values, &mut Budget::new());
                 assert!(matches!(got, Ok(Cow::Owned(_))), "{template}");
             }
+        });
+    }
+
+    /// The budget the tests below start from.
+    const N: u64 = 1_000;
+
+    #[test]
+    fn text_takes_each_byte_once() {
+        with_values(&[("x", s("cd"))], |values| {
+            let mut budget = Budget::of(N);
+            let got = text(&tpl("ab${x}"), values, Weigh::Bytes, &mut budget);
+            assert_eq!(got.as_deref(), Ok("abcd"));
+            assert_eq!(budget.left(), N - 4);
+        });
+    }
+
+    #[test]
+    fn tripled_takes_three_per_byte() {
+        with_values(&[("x", s("cd"))], |values| {
+            let mut budget = Budget::of(N);
+            let got = text(&tpl("ab${x}"), values, Weigh::Tripled, &mut budget);
+            assert_eq!(got.as_deref(), Ok("abcd"));
+            assert_eq!(budget.left(), N - 12);
+        });
+    }
+
+    #[test]
+    fn url_takes_encoded_values_at_their_encoded_length() {
+        with_values(&[("x", s("a/b"))], |values| {
+            let mut budget = Budget::of(N);
+            let got = url(&tpl("http://h/${x}"), values, &mut budget);
+            assert_eq!(got.as_deref(), Ok("http://h/a%2Fb"));
+            assert_eq!(budget.left(), N - "http://h/a%2Fb".len() as u64);
+
+            let mut budget = Budget::of(N);
+            let got = path(&tpl("/${x}"), values, &mut budget);
+            assert_eq!(got.as_deref(), Ok("/a%2Fb"));
+            assert_eq!(budget.left(), N - "/a%2Fb".len() as u64);
+        });
+    }
+
+    /// A body with every kind of piece takes what it writes: its keys,
+    /// quotes, colons, commas and brackets, its literals, a whole reference
+    /// at its value's written size, and text at its escaped size, a list's
+    /// text included.
+    #[test]
+    fn a_json_body_counts_its_written_size() {
+        let whole = |text| JsonTemplate::String(tpl(text));
+        let body = JsonTemplate::Object(vec![
+            ("n".to_owned(), JsonTemplate::Number(Int(-12))),
+            ("f".to_owned(), JsonTemplate::Number(Float(1.5))),
+            ("b\"".to_owned(), JsonTemplate::Bool(true)),
+            ("z".to_owned(), JsonTemplate::Null),
+            (
+                "l".to_owned(),
+                JsonTemplate::Array(vec![
+                    JsonTemplate::Number(UInt(u64::MAX)),
+                    JsonTemplate::Array(vec![]),
+                    JsonTemplate::Object(vec![("k".to_owned(), whole("v"))]),
+                ]),
+            ),
+            ("o".to_owned(), JsonTemplate::Object(vec![])),
+            ("w".to_owned(), whole("${list}")),
+            ("t".to_owned(), whole("q\"\n${x}")),
+            ("h".to_owned(), whole("list=${list}")),
+        ]);
+        let list_value = list(vec![s("a\"b"), JsonValue::Number(Int(1)), JsonValue::Null]);
+        with_values(&[("x", s("é\\")), ("list", list_value)], |values| {
+            let mut budget = Budget::of(N);
+            let built = json(&body, values, &mut budget).expect("every value is set");
+            let mut written = String::new();
+            built.write_compact(&mut written).unwrap();
+            assert_eq!(
+                written,
+                r#"{"n":-12,"f":1.5,"b\"":true,"z":null,"l":[18446744073709551615,[],{"k":"v"}],"o":{},"w":["a\"b",1,null],"t":"q\"\né\\","h":"list=[\"a\\\"b\",1,null]"}"#
+            );
+            assert_eq!(budget.left(), N - written.len() as u64);
+        });
+    }
+
+    #[test]
+    fn a_lent_value_takes_nothing() {
+        with_values(&[("x", list(vec![s("abc")]))], |values| {
+            let mut budget = Budget::of(N);
+            let got = typed(&tpl("${x}"), values, &mut budget);
+            assert!(matches!(got, Ok(Cow::Borrowed(_))));
+            assert_eq!(budget.left(), N);
+        });
+    }
+
+    /// The piece that would go over is refused before it is copied, so the
+    /// text never grows past the budget, and it takes nothing.
+    #[test]
+    fn a_refused_piece_takes_nothing() {
+        with_values(&[("x", s("abcdef"))], |values| {
+            let mut budget = Budget::of(10);
+            let got = text(&tpl("${x}${x}"), values, Weigh::Bytes, &mut budget);
+            assert_eq!(got, Err(Unset));
+            assert_eq!(budget.left(), 4);
+        });
+    }
+
+    /// A list's text is built first, and is held while it is appended, so
+    /// both count then. Once the text is dropped, its bytes come back.
+    #[test]
+    fn a_non_string_value_gives_its_temporary_back() {
+        let value = list(vec![JsonValue::Number(Int(1)), s("a")]);
+        let written = r#"[1,"a"]"#.len() as u64;
+        with_values(&[("x", value)], |values| {
+            let mut budget = Budget::of(N);
+            let got = text(&tpl("${x}"), values, Weigh::Bytes, &mut budget);
+            assert_eq!(got.as_deref(), Ok(r#"[1,"a"]"#));
+            assert_eq!(budget.left(), N - written);
+
+            let mut budget = Budget::of(2 * written);
+            assert!(text(&tpl("${x}"), values, Weigh::Bytes, &mut budget).is_ok());
+            assert_eq!(budget.left(), written);
+            let mut budget = Budget::of(2 * written - 1);
+            let got = text(&tpl("${x}"), values, Weigh::Bytes, &mut budget);
+            assert_eq!(got, Err(Unset));
+            assert_eq!(budget.left(), 2 * written - 1);
         });
     }
 
@@ -677,7 +988,13 @@ mod tests {
                     scenario: &empty,
                 },
             };
-            let whole = |text| json(&JsonTemplate::String(tpl(text)), &values);
+            let whole = |text| {
+                json(
+                    &JsonTemplate::String(tpl(text)),
+                    &values,
+                    &mut Budget::new(),
+                )
+            };
             assert_eq!(
                 whole("${vu.id}"),
                 Ok(JsonValue::Number(Int(u32::MAX.into())))
