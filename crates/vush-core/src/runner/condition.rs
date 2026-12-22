@@ -6,7 +6,7 @@ use std::slice;
 use crate::plan::{Comparison, Condition, VarRef};
 
 use super::compare::{Expected, Seen, holds};
-use super::render::{Unset, Values};
+use super::render::{Budget, Unset, Values};
 
 /// A condition opened on the way down to a comparison, still to be decided.
 enum Open<'c> {
@@ -23,6 +23,10 @@ enum Open<'c> {
 /// no value and isn't `exists`, or has a `${...}` in its value that can't be
 /// filled. That ends the whole `when`, wherever the comparison sits.
 ///
+/// Every text its comparisons fill counts toward `budget`, the `when`'s
+/// own, and none is given back as the `when` goes on. A text that would go
+/// over it is refused before it is built, and is `Unset` too.
+///
 /// `all` and `any` judge their conditions left to right, and stop at the
 /// first that decides them: a false one for `all`, a true one for `any`. A
 /// condition past it is never read, so it can't fail the `when`. An `all`
@@ -32,7 +36,11 @@ enum Open<'c> {
 /// It loops with a stack of its own, never calling itself, so a `when`
 /// nested however deep costs no call stack, and its work is linear in the
 /// size of the `when`.
-pub(super) fn decide(when: &Condition, values: &Values<'_>) -> Result<bool, Unset> {
+pub(super) fn decide(
+    when: &Condition,
+    values: &Values<'_>,
+    budget: &mut Budget,
+) -> Result<bool, Unset> {
     let mut open = Vec::new();
     let mut current = when;
     'judge: loop {
@@ -40,7 +48,7 @@ pub(super) fn decide(when: &Condition, values: &Values<'_>) -> Result<bool, Unse
         // on the way.
         let mut answer = loop {
             match current {
-                Condition::Compare { var, op } => break compare(var, op, values)?,
+                Condition::Compare { var, op } => break compare(var, op, values, budget)?,
                 Condition::Not(inner) => {
                     open.push(Open::Not);
                     current = inner;
@@ -88,16 +96,21 @@ pub(super) fn decide(when: &Condition, values: &Values<'_>) -> Result<bool, Unse
     }
 }
 
-/// Judges `var` with `op`. Only `exists` judges a variable with no value;
-/// any other comparison of one can't be judged. The variable is looked up
-/// first, so a comparison of a missing one fills nothing unless it is
-/// `exists`.
-fn compare(var: &VarRef, op: &Comparison, values: &Values<'_>) -> Result<bool, Unset> {
+/// Judges `var` with `op`, filling its value within `budget`. Only `exists`
+/// judges a variable with no value; any other comparison of one can't be
+/// judged. The variable is looked up first, so a comparison of a missing one
+/// fills nothing unless it is `exists`.
+fn compare(
+    var: &VarRef,
+    op: &Comparison,
+    values: &Values<'_>,
+    budget: &mut Budget,
+) -> Result<bool, Unset> {
     let seen = values.get(var);
     if seen.is_err() && !matches!(op, Comparison::Exists(_)) {
         return Err(Unset);
     }
-    let expected = Expected::fill(op, values)?;
+    let expected = Expected::fill(op, values, budget)?;
     match seen {
         Ok(value) => Ok(holds(Seen::Value(&value), &expected)),
         Err(Unset) => Ok(holds(Seen::Missing, &expected)),
@@ -192,6 +205,16 @@ mod tests {
     /// `env.` scope, in user 1's first iteration, with nothing in the other
     /// scopes.
     fn judge_in(user: &Variables, env: &Variables, when: &Condition) -> Result<bool, Unset> {
+        judge_within(user, env, when, &mut Budget::new())
+    }
+
+    /// The same, within `budget`.
+    fn judge_within(
+        user: &Variables,
+        env: &Variables,
+        when: &Condition,
+        budget: &mut Budget,
+    ) -> Result<bool, Unset> {
         let empty = Variables::new();
         decide(
             when,
@@ -207,6 +230,7 @@ mod tests {
                     scenario: &empty,
                 },
             },
+            budget,
         )
     }
 
@@ -410,6 +434,18 @@ mod tests {
         assert_eq!(judge(&pairs, &when("x", equals("${y}"))), U);
         let pairs = [("x", int(1)), ("y", float(f64::INFINITY))];
         assert_eq!(judge(&pairs, &when("x", not_equals("${y}"))), U);
+    }
+
+    /// The texts a `when` fills count toward its budget, and one that goes
+    /// over can't be judged.
+    #[test]
+    fn a_when_past_its_budget_is_unset() {
+        let user = store(&[("x", s("abcd"))]);
+        let env = Variables::new();
+        let condition = when("x", has("abcd"));
+        let within = |bytes| judge_within(&user, &env, &condition, &mut Budget::of(bytes));
+        assert_eq!(within(3), U);
+        assert_eq!(within(4), T);
     }
 
     #[test]
