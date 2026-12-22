@@ -367,7 +367,10 @@ fn is_scheme(text: &str) -> bool {
 /// and `\` right after the `://` is then skipped, and it ends at the next
 /// `/`, `\`, `?` or `#`. So an `@` after a `\` that follows a host is in the
 /// path, and one in `http:///u@h`, or with a tab between the slashes, is a
-/// user name. `at` is the URL's own place.
+/// user name. A URL with no host is one where the literal text after the
+/// `://`, tabs, LFs and CRs dropped, starts with `/`, `\`, `?` or `#`, or is
+/// empty with no reference to fill it: the executor's rule, applied here
+/// where the text is literal. `at` is the URL's own place.
 pub(super) fn url(template: &Template, is_base: bool, at: &At<'_>, errors: &mut Vec<PlanError>) {
     let prefix = literal_prefix(template);
     let whole_literal = matches!(template.parts(), [] | [TemplatePart::Text(_)]);
@@ -393,6 +396,9 @@ pub(super) fn url(template: &Template, is_base: bool, at: &At<'_>, errors: &mut 
             .chars()
             .filter(|c| !matches!(c, '\t' | '\n' | '\r'))
             .collect();
+        if rest.starts_with(['/', '\\', '?', '#']) || (rest.is_empty() && whole_literal) {
+            push(errors, at, PlanErrorKind::UrlNoHost);
+        }
         let rest = rest.trim_start_matches(['/', '\\']);
         let authority = rest.split(['/', '\\', '?', '#']).next().unwrap_or(rest);
         if authority.contains('@') {
