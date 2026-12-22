@@ -7,7 +7,7 @@ use std::path::Path;
 use std::pin::pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use http_body_util::BodyExt;
 use rustls::RootCertStore;
@@ -405,10 +405,14 @@ async fn a_slow_catalog_ends_the_file_setup_at_hook_timeout() {
 }
 
 /// A profile that says the cart is closed takes the `else` branch, which waits
-/// and sends nothing.
+/// and sends nothing. Only the time shows the branch ran: two users' two
+/// iterations each wait 100 ms, one after another.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_closed_cart_takes_the_else_branch() {
+    let started = Instant::now();
     let run = run_shop(Case::ClosedCart).await;
+    let took = started.elapsed();
+    assert!(took >= Duration::from_millis(400), "{took:?}");
     assert_eq!(run.hooks, vec![HookEnd::Completed; 4]);
     assert_eq!(run.endings(), ALL_COMPLETED);
     assert_eq!(
