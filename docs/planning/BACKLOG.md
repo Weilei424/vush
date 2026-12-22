@@ -660,13 +660,13 @@
   - Decided 2026-12-21:
     - **What a step fills in is capped while running.** A request step, its request and checks together, fills in at most 64 MiB from its templates (`MAX_FILLED_SIZE`). An `if` gets its own 64 MiB for its `when`. The cap is checked before each copy. Going over fails the step as `unset_variable`, and nothing is sent. A worst case worked out by `vush validate` was dropped: a written value can be about 60 times its size in the response (`1e308` becomes 309 digits), so that check would refuse ordinary files.
     - **`max_variables` is checked by `vush validate`, per user.** It caps the distinct names a scenario's `vu_setup`, `steps` and `vu_teardown` extract. Hook stores aren't capped.
-    - **A step's check copies are bounded by twice its body.** Identical reads of one path are built once, and `body_contains` searches with fixed extra memory.
+    - **The scalars a step's checks copy are bounded by twice its body.** Identical reads of one path are built once, and `body_contains` searches with fixed extra memory.
     - **URLs.** `vush validate` refuses a literal URL with no host, by the executor's rule, and a joined `path` drops leading `\` as it drops leading `/`.
     - **The flow is a YAML example run on the wire.** `examples/shop.yaml` holds the hooks, login, profile and an `if` around the cart. A `vush-http` test reads it with `vush-config` and runs a normal run and four kinds of failure.
   - Answers to the notes carried here:
     - `max_variables` and the names a scenario extracts: checked per user, as above. P1.3 didn't compare them.
     - From P3.5: the cap and the shared reads cover hook runs too, since they share the walk.
-    - From P3.3: copies for several checks on one path are shared, so a step's check copies add up to at most twice its body. Extraction values stay bounded by `max_variable_size`.
+    - From P3.3: copies for several checks on one path are shared, so the strings, numbers and other scalars a step's checks copy add up to at most twice its body. Extraction values, and lists or objects compared in full, are each bounded by `max_variable_size`.
     - From P3.2:
       - A built request, and the texts its checks compare, count toward the cap, however many times a template repeats a value.
       - `body_contains`'s 8-bytes-per-byte table is gone.
@@ -675,7 +675,7 @@
   - [x] The fill cap on request steps, `if`s and hook steps (plan Task 1).
     - A whole `"${x}"` in a `json` body whose value holds a number that isn't finite now fails as `unset_variable`, with nothing sent.
   - [x] Shared JSON reads and a fixed-memory `body_contains` (plan Task 2).
-    - A check that only looks and one that compares in full keep separate copies, so check copies are bounded by twice the body, not once.
+    - A check that only looks and one that compares in full keep separate copies, so the scalars a step's checks copy are bounded by twice the body, not once.
   - [x] `max_variables` and URLs with no host in `vush validate`, and the `\` join (plan Task 3).
     - The existing join test now expects `/x` for `\x`.
   - [x] The shop flow example, run on the real executor (plan Task 4).
