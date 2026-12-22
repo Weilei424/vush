@@ -122,6 +122,7 @@ pub fn parse(text: &str, format: Format) -> Result<WorkloadPlan, Vec<ConfigError
                         | PlanErrorKind::InvalidHostHeader
                         | PlanErrorKind::ExpectWithoutBody
                         | PlanErrorKind::UnsupportedScheme
+                        | PlanErrorKind::UrlNoHost
                         | PlanErrorKind::CredentialsInUrl
                         | PlanErrorKind::QueryInBaseUrl
                         | PlanErrorKind::UnsupportedMethod
@@ -133,6 +134,7 @@ pub fn parse(text: &str, format: Format) -> Result<WorkloadPlan, Vec<ConfigError
                         }
                         kind @ (PlanErrorKind::InvalidVariableName
                         | PlanErrorKind::ReservedVariableName
+                        | PlanErrorKind::TooManyVariables
                         | PlanErrorKind::ForbiddenHeader
                         | PlanErrorKind::RepeatedHostHeader
                         | PlanErrorKind::TraceCredentials
