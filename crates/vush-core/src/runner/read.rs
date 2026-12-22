@@ -116,7 +116,7 @@ pub(super) fn reads() -> usize {
 }
 
 /// How many [`Found::Value`]s this thread has built, so a test can count the
-/// copies one step makes.
+/// values a read builds.
 #[cfg(test)]
 pub(super) fn built() -> usize {
     BUILT.with(std::cell::Cell::get)
