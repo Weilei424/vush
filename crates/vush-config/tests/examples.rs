@@ -56,7 +56,7 @@ fn load_example(name: &str) -> vush_core::plan::WorkloadPlan {
 }
 
 #[test]
-fn examples_folder_holds_the_six_examples() {
+fn examples_folder_holds_the_eight_examples() {
     assert_eq!(
         example_files(),
         [
@@ -64,6 +64,8 @@ fn examples_folder_holds_the_six_examples() {
             "flow.yaml",
             "rate.json",
             "rate.yaml",
+            "shop.json",
+            "shop.yaml",
             "smoke.json",
             "smoke.yaml"
         ]
