@@ -1,0 +1,143 @@
+{
+  "schema_version": 1,
+  "name": "shop",
+  "base_url": "${env.SHOP_URL}",
+  "limits": {
+    "hook_timeout": "10s"
+  },
+  "setup": [
+    {
+      "request": {
+        "name": "catalog",
+        "method": "GET",
+        "path": "/catalog",
+        "expect": {
+          "status": 200
+        },
+        "extract": {
+          "item": {
+            "json_path": "$.featured.id"
+          }
+        }
+      }
+    }
+  ],
+  "teardown": [
+    {
+      "request": {
+        "name": "reset",
+        "method": "POST",
+        "path": "/reset"
+      }
+    }
+  ],
+  "scenarios": [
+    {
+      "name": "shoppers",
+      "load": {
+        "model": "closed_vus",
+        "vus": 2,
+        "iterations": 2
+      },
+      "setup": [
+        {
+          "request": {
+            "name": "coupon",
+            "method": "POST",
+            "path": "/coupons",
+            "extract": {
+              "coupon": {
+                "json_path": "$.code"
+              }
+            }
+          }
+        }
+      ],
+      "teardown": [
+        {
+          "request": {
+            "name": "drop_coupon",
+            "method": "DELETE",
+            "path": "/coupons/${scenario.coupon}"
+          }
+        }
+      ],
+      "steps": [
+        {
+          "request": {
+            "name": "log_in",
+            "method": "POST",
+            "path": "/login",
+            "json": {
+              "user": "shopper-${vu.id}",
+              "password": "${env.SHOP_PASSWORD}"
+            },
+            "expect": {
+              "status": 200
+            },
+            "extract": {
+              "token": {
+                "json_path": "$.token"
+              }
+            }
+          }
+        },
+        {
+          "request": {
+            "name": "profile",
+            "method": "GET",
+            "path": "/profile",
+            "headers": {
+              "Authorization": "Bearer ${token}"
+            },
+            "expect": {
+              "json": [
+                {
+                  "path": "$.name",
+                  "exists": true
+                }
+              ]
+            },
+            "extract": {
+              "cart_open": {
+                "json_path": "$.cart_open"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "when": {
+              "var": "cart_open",
+              "equals": true
+            },
+            "then": [
+              {
+                "request": {
+                  "name": "add_to_cart",
+                  "method": "POST",
+                  "path": "/cart",
+                  "headers": {
+                    "Authorization": "Bearer ${token}"
+                  },
+                  "json": {
+                    "item": "${global.item}",
+                    "coupon": "${scenario.coupon}"
+                  },
+                  "expect": {
+                    "status": 201
+                  }
+                }
+              }
+            ],
+            "else": [
+              {
+                "wait": "100ms"
+              }
+            ]
+          }
+        }
+      ]
+    }
+  ]
+}
