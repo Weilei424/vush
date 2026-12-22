@@ -1263,6 +1263,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "url",
+ "vush-config",
  "vush-core",
 ]
 
