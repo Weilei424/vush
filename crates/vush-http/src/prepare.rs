@@ -147,7 +147,7 @@ pub(crate) fn request_url(request: &HttpRequest) -> Result<Url, Failure> {
                 let joined = format!(
                     "{}/{}",
                     base.as_str().trim_end_matches('/'),
-                    path.trim_start_matches('/')
+                    path.trim_start_matches(['/', '\\'])
                 );
                 parse(&joined)?
             }
@@ -456,6 +456,16 @@ mod tests {
         }
     }
 
+    /// The parser reads a `\` as `/`, so one left in front would send
+    /// `//health`.
+    #[test]
+    fn a_leading_backslash_joins_like_a_slash() {
+        for path in [r"\health", r"\\health", r"/\health"] {
+            let url = request_url(&joined("http://api.test", path)).unwrap();
+            assert_eq!(url.as_str(), "http://api.test/health", "{path:?}");
+        }
+    }
+
     #[test]
     fn a_base_with_a_query_or_fragment_is_invalid() {
         for base in ["https://h/?x", "https://h/#f"] {
@@ -542,7 +552,7 @@ mod tests {
                 "{text:?}"
             );
         }
-        for (path, want) in [(r"\x", "http://api.test//x"), ("/x", "http://api.test/x")] {
+        for (path, want) in [(r"\x", "http://api.test/x"), ("/x", "http://api.test/x")] {
             assert_eq!(
                 request_url(&joined("http://api.test", path))
                     .unwrap()
