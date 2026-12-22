@@ -68,7 +68,7 @@ fn example_block(lang: &str) -> &'static str {
 #[test]
 fn examples_pass_validate() {
     let files = test_files(&examples_dir());
-    assert_eq!(files.len(), 6, "{files:?}");
+    assert_eq!(files.len(), 8, "{files:?}");
     let out = validate_in(&examples_dir(), &files);
     let expected: String = files.iter().map(|f| format!("{f}: valid\n")).collect();
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
@@ -192,7 +192,7 @@ fn a_broken_file_fails_a_run_of_valid_examples() {
         .iter()
         .map(|name| examples_dir().join(name))
         .collect();
-    assert_eq!(examples.len(), 6, "expected six examples");
+    assert_eq!(examples.len(), 8, "expected eight examples");
     let broken = invalid_dir().join("unknown-key.yaml");
     let mut args = examples.clone();
     args.push(broken.clone());
