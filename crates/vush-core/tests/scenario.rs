@@ -25,6 +25,8 @@ use vush_core::runner::{
     StepReport, Timer, UserState, Variables, Vu,
 };
 
+#[path = "scenario/bounds.rs"]
+mod bounds;
 #[path = "scenario/checks.rs"]
 mod checks;
 #[path = "scenario/conditions.rs"]
