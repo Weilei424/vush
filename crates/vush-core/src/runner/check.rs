@@ -6,7 +6,7 @@ use crate::protocol::JsonValue;
 use crate::protocol::http::HttpResponse;
 
 use super::compare::{Expected, Seen, holds};
-use super::extract::{extract, json_paths};
+use super::extract::{extract, hand_out, json_paths};
 use super::failure::StepFailure;
 use super::read::{Found, NotJson, Want, read};
 
@@ -45,7 +45,7 @@ pub(super) fn judge(
     limit: u64,
 ) -> Result<Vec<JsonValue>, StepFailure> {
     if let Some(text) = &checks.body_contains {
-        body_contains(response, text.as_bytes())?;
+        body_contains(response, text)?;
     }
     let read = if checks.json.is_empty() {
         None
@@ -55,12 +55,12 @@ pub(super) fn judge(
     extract(extractions, response, limit, read)
 }
 
-/// Passes when `response`'s body holds the bytes `text`, and fails as
+/// Passes when `response`'s body holds `text`, and fails as
 /// `body_contains` otherwise. A body still compressed can't be searched: it
 /// fails as `body_contains`, or as `truncated` when it was also cut. A cut
 /// body passes when the text is in the part kept, and fails as `truncated`
 /// otherwise, since the rest might have held it.
-fn body_contains(response: &HttpResponse, text: &[u8]) -> Result<(), StepFailure> {
+fn body_contains(response: &HttpResponse, text: &str) -> Result<(), StepFailure> {
     match (response.encoded, response.truncated) {
         (true, true) => Err(StepFailure::Truncated),
         (true, false) => Err(StepFailure::BodyContains),
@@ -79,7 +79,8 @@ fn body_contains(response: &HttpResponse, text: &[u8]) -> Result<(), StepFailure
 ///
 /// It reads the body once, for `checks` and for each `json_path` of
 /// `extractions`, and gives what those paths found, in their order, for
-/// [`extract`]. A check keeps nothing past this call, so it copies a null,
+/// [`extract`]. Checks and extractions that want the same of one path share
+/// one result. A check keeps nothing past this call, so it copies a null,
 /// boolean, number or string whatever its size, but of a list or object
 /// only the kind. Only a check that compares a list or object in full gets
 /// a copy, when its text fits `limit`, and fails as `json` otherwise.
@@ -107,17 +108,39 @@ fn json(
         })
         .chain(json_paths(extractions).map(|path| (path, Want::Keep(limit))))
         .collect();
-    let mut found = read(&response.body, &wants).map_err(|NotJson| StepFailure::Json)?;
-    let taken = found.split_off(checks.len());
+    let (pairs, places) = distinct(&wants);
+    let found = read(&response.body, &pairs).map_err(|NotJson| StepFailure::Json)?;
+    let (judged, taken) = places.split_at(checks.len());
     let all = checks
         .iter()
-        .zip(&found)
-        .all(|((_, expected), found)| holds(seen(found), expected));
+        .zip(judged)
+        .all(|((_, expected), &at)| holds(seen(&found[at]), expected));
     if all {
-        Ok(taken)
+        Ok(hand_out(found, taken))
     } else {
         Err(StepFailure::Json)
     }
+}
+
+/// Each distinct pair of `wants` once, in the order first seen, and for each
+/// of `wants` the place of its pair among them.
+pub(super) fn distinct<'p>(
+    wants: &[(&'p JsonPath, Want)],
+) -> (Vec<(&'p JsonPath, Want)>, Vec<usize>) {
+    let mut pairs = Vec::new();
+    let places = wants
+        .iter()
+        .map(|want| {
+            pairs
+                .iter()
+                .position(|pair| pair == want)
+                .unwrap_or_else(|| {
+                    pairs.push(*want);
+                    pairs.len() - 1
+                })
+        })
+        .collect();
+    (pairs, places)
 }
 
 /// What a check sees in `found`.
@@ -131,50 +154,21 @@ fn seen(found: &Found) -> Seen<'_> {
     }
 }
 
-/// Whether `body` holds the bytes `text` anywhere. An empty text is in every
-/// body. It is the Knuth–Morris–Pratt search, so its time is linear in the
-/// two lengths together, whatever the bytes, and it stores one number for
-/// each byte of `text`.
-fn contains(body: &[u8], text: &[u8]) -> bool {
-    if text.is_empty() {
-        return true;
-    }
-    if text.len() > body.len() {
-        return false;
-    }
-    // Entry `i` is the length of the longest proper prefix of `text[..=i]`
-    // that is also its suffix: where a match resumes after a mismatch.
-    let mut resume = vec![0; text.len()];
-    let mut matched = 0;
-    for (i, &byte) in text.iter().enumerate().skip(1) {
-        while matched > 0 && byte != text[matched] {
-            matched = resume[matched - 1];
-        }
-        if byte == text[matched] {
-            matched += 1;
-        }
-        resume[i] = matched;
-    }
-    let mut matched = 0;
-    for &byte in body {
-        while matched > 0 && byte != text[matched] {
-            matched = resume[matched - 1];
-        }
-        if byte == text[matched] {
-            matched += 1;
-            if matched == text.len() {
-                return true;
-            }
-        }
-    }
-    false
+/// Whether `body` holds `text` anywhere. An empty text is in every body.
+///
+/// `text` is valid UTF-8, so it can't match across a byte that isn't: each
+/// stretch of the body that is valid UTF-8 is searched by itself, with the
+/// standard `str` search. Its time is linear in the two lengths together, and
+/// it keeps a fixed amount of memory, however long `text` is.
+fn contains(body: &[u8], text: &str) -> bool {
+    text.is_empty() || body.utf8_chunks().any(|chunk| chunk.valid().contains(text))
 }
 
 #[cfg(test)]
 mod tests {
     use std::borrow::Cow;
 
-    use super::super::read::reads;
+    use super::super::read::{built, reads};
     use super::*;
     use crate::plan::{ExtractSource, JsonNumber};
     use crate::protocol::http::WireVersion;
@@ -247,15 +241,71 @@ mod tests {
     }
 
     #[test]
+    fn one_path_read_by_several_checks_is_built_once() {
+        let a: JsonPath = "$.a".parse().unwrap();
+        let x = JsonValue::String("x".to_owned());
+        let equals = || Expected::Equals(Cow::Borrowed(&x));
+        let checks = Checks {
+            body_contains: None,
+            json: vec![(&a, Expected::Exists(true)), (&a, equals()), (&a, equals())],
+        };
+        let extractions = [extraction("v", ExtractSource::JsonPath(a.clone()))];
+        let before = built();
+        let judged = judge(&response(r#"{"a":"x"}"#), &checks, &extractions, 64);
+        assert_eq!(judged, Ok(vec![x.clone()]));
+        // One copy for the checks to look at, and one to keep.
+        assert_eq!(built() - before, 2);
+    }
+
+    #[test]
+    fn two_extractions_of_one_path_both_get_the_value() {
+        let a: JsonPath = "$.a".parse().unwrap();
+        let x = JsonValue::String("x".to_owned());
+        let extractions = [
+            extraction("p", ExtractSource::JsonPath(a.clone())),
+            extraction("q", ExtractSource::JsonPath(a.clone())),
+        ];
+        // With no JSON check `extract` reads, and with one `json` does.
+        for json in [vec![], vec![(&a, Expected::Exists(true))]] {
+            let copies = 1 + json.len();
+            let checks = Checks {
+                body_contains: None,
+                json,
+            };
+            let before = built();
+            let judged = judge(&response(r#"{"a":"x"}"#), &checks, &extractions, 64);
+            assert_eq!(judged, Ok(vec![x.clone(), x.clone()]));
+            assert_eq!(built() - before, copies);
+        }
+    }
+
+    #[test]
+    fn body_contains_finds_text_around_invalid_bytes() {
+        assert!(contains(b"\xffab\xfe", "ab"));
+        assert!(contains(b"ab\xff", "ab"));
+        assert!(!contains(b"\xff\xfe", "a"));
+    }
+
+    #[test]
+    fn a_text_across_an_invalid_byte_doesnt_match() {
+        assert!(!contains(b"a\xffb", "ab"));
+    }
+
+    #[test]
+    fn a_replacement_char_never_matches_an_invalid_byte() {
+        assert!(!contains(b"a\xffb", "a\u{fffd}b"));
+    }
+
+    #[test]
     fn contains_is_linear() {
         let mut body = vec![b'a'; 1 << 20];
-        let mut text = vec![b'a'; 64 << 10];
-        text.push(b'b');
+        let mut text = "a".repeat(64 << 10);
+        text.push('b');
         assert!(!contains(&body, &text));
         *body.last_mut().unwrap() = b'b';
         assert!(contains(&body, &text));
-        assert!(contains(b"", b""));
-        assert!(!contains(b"ab", b"abc"));
-        assert!(contains(b"aaab", b"aab"));
+        assert!(contains(b"", ""));
+        assert!(!contains(b"ab", "abc"));
+        assert!(contains(b"aaab", "aab"));
     }
 }
