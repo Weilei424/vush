@@ -6,6 +6,7 @@ use crate::plan::{ExtractSource, Extraction, JsonPath};
 use crate::protocol::JsonValue;
 use crate::protocol::http::HttpResponse;
 
+use super::check::distinct;
 use super::failure::StepFailure;
 use super::read::{Found, NotJson, Want, read};
 
@@ -52,10 +53,10 @@ pub(super) fn extract(
 }
 
 /// What each `json_path` of `extractions` finds in the body, in their order.
-/// It fails as `truncated` when the body was cut, even if every value came
-/// before the cut, and as `extract` when the body is still encoded or isn't
-/// JSON. An encoded body isn't JSON, even when its bytes would parse as
-/// JSON.
+/// Extractions of one path share one result. It fails as `truncated` when the
+/// body was cut, even if every value came before the cut, and as `extract`
+/// when the body is still encoded or isn't JSON. An encoded body isn't JSON,
+/// even when its bytes would parse as JSON.
 fn json(
     extractions: &[Extraction],
     response: &HttpResponse,
@@ -70,7 +71,27 @@ fn json(
     let wants: Vec<(&JsonPath, Want)> = json_paths(extractions)
         .map(|path| (path, Want::Keep(limit)))
         .collect();
-    read(&response.body, &wants).map_err(|NotJson| StepFailure::Extract)
+    let (pairs, places) = distinct(&wants);
+    let found = read(&response.body, &pairs).map_err(|NotJson| StepFailure::Extract)?;
+    Ok(hand_out(found, &places))
+}
+
+/// The result of `found` at each of `places`, in their order. Where a place
+/// repeats, its last use takes the result and each one before it gets a clone,
+/// which `max_variable_size` bounds, since an extraction's result is read with
+/// that limit.
+pub(super) fn hand_out(mut found: Vec<Found>, places: &[usize]) -> Vec<Found> {
+    places
+        .iter()
+        .enumerate()
+        .map(|(i, &at)| {
+            if places[i + 1..].contains(&at) {
+                found[at].clone()
+            } else {
+                std::mem::replace(&mut found[at], Found::Missing)
+            }
+        })
+        .collect()
 }
 
 /// The path of each of `extractions` that reads the body, in their order.
