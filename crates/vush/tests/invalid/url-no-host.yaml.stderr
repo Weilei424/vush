@@ -1,0 +1,5 @@
+error: a URL needs a host after `://`
+  --> url-no-host.yaml:8:38
+   = at scenarios[0].steps[0].request.url
+
+url-no-host.yaml: not valid, 1 problem
