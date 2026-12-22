@@ -125,6 +125,9 @@ impl ScenarioRunner {
     ///   written as JSON), when it would nest a `json` body past 128 levels,
     ///   or when it is a whole `"${x}"` in `equals` or `not_equals` whose
     ///   value nests past 128 levels or holds a number that isn't finite.
+    ///   A step whose request and `expect` text together would fill in more
+    ///   than [`MAX_FILLED_SIZE`](crate::plan::MAX_FILLED_SIZE) from their
+    ///   templates fails the same way, and nothing is sent.
     ///   The plan's `base_url` is read only for a request that uses `path`.
     /// - **Conditions.** An `if` judges its `when` once, as it starts,
     ///   against the variables as they are then, so it sees what the steps
@@ -137,7 +140,9 @@ impl ScenarioRunner {
     ///   `if`. A comparison other than `exists` on a variable with no value,
     ///   or one whose value can't be filled, can't be judged: the iteration
     ///   ends at once as `Failed`, naming the `if`, with `unset_variable`.
-    ///   No branch step runs, no variable changes and nothing is reported.
+    ///   So does a `when` that would fill in more than `MAX_FILLED_SIZE`, a
+    ///   budget of its own, apart from the steps around it. No branch step
+    ///   runs, no variable changes and nothing is reported.
     /// - **Checks.** A step's final response is judged by its status, then
     ///   its `body_contains`, then each of its `expect.json` checks in
     ///   order, and the first that fails gives the step's category. Its
@@ -225,7 +230,9 @@ impl ScenarioRunner {
     ///   `${vu.id}` and `${vu.iteration}` have no value here.
     ///   `WorkloadPlan::new` refuses them, so this is only a fallback: a
     ///   request that reads one fails as `unset_variable`, and a `when`
-    ///   judges one as a missing variable.
+    ///   judges one as a missing variable. A step that would fill in more
+    ///   than [`MAX_FILLED_SIZE`](crate::plan::MAX_FILLED_SIZE) from its
+    ///   templates fails as `unset_variable` too, and nothing is sent.
     /// - **Limits.** The run reads `timer` once, as it starts, and the
     ///   scenario's merged `limits.hook_timeout` after that reading, lowered to
     ///   [`MAX_DURATION`](crate::plan::MAX_DURATION), is a hard limit on the
@@ -244,7 +251,8 @@ impl ScenarioRunner {
     ///   its branch runs.
     /// - **Endings.** The run is `Completed` when the `setup` ran to the end,
     ///   even if optional steps failed. It is `Failed` at its first failed
-    ///   required step, at an `if` whose `when` can't be judged
+    ///   required step, at an `if` whose `when` can't be judged or would
+    ///   fill in more than its own budget of `MAX_FILLED_SIZE`
     ///   (`unset_variable`, naming the `if`), and at its limit (`deadline`).
     ///   An empty `setup` completes at once: it makes no session, reads no
     ///   clock, reports nothing and leaves `scenario` untouched.
