@@ -15,12 +15,16 @@ pub enum StepFailure {
     /// that many levels where it is placed. In a check's or a `when`'s
     /// `equals` or `not_equals`, so does a whole `${...}` whose value is
     /// nested past that many levels or holds a number that isn't finite.
-    /// Nothing is sent.
+    /// So does a step whose request and checks together would fill in more
+    /// than [`MAX_FILLED_SIZE`](crate::plan::MAX_FILLED_SIZE) from their
+    /// templates. Nothing is sent.
     ///
     /// In a `when`, only `exists` can judge a `var` with no value: any other
     /// comparison of one fails this way, and so does a comparison whose
-    /// `equals`, `not_equals` or `contains` value can't be filled. The step
-    /// an iteration's or a hook run's ending names is then the `if`.
+    /// `equals`, `not_equals` or `contains` value can't be filled, or a
+    /// `when` that would fill in more than `MAX_FILLED_SIZE`, a budget of its
+    /// own. The step an iteration's or a hook run's ending names is then the
+    /// `if`.
     UnsetVariable,
     /// The step's last attempt ended without a complete response.
     NoResponse,
