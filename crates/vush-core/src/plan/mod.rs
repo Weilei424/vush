@@ -22,8 +22,8 @@ pub use error::{
 pub use json_path::{JsonPath, JsonPathSegment};
 pub use load::{ClosedStop, ClosedVusLoad, LoadModel, QueuePolicy, RateSchedule, Stage};
 pub use settings::{
-    HttpSettings, HttpVersion, MAX_COOKIES, MAX_REDIRECTS, MAX_RESPONSE_SIZE, PoolScope,
-    ResourceLimits, TlsSettings,
+    HttpSettings, HttpVersion, MAX_COOKIES, MAX_FILLED_SIZE, MAX_REDIRECTS, MAX_RESPONSE_SIZE,
+    PoolScope, ResourceLimits, TlsSettings,
 };
 pub use step::{
     Body, Comparison, Condition, DEFAULT_REPEAT_DEADLINE, DEFAULT_RETRY_BACKOFF, Expect,
