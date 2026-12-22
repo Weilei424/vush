@@ -655,15 +655,29 @@
     - The yield proof runs the spec's 1,000 `repeat` rounds, where it ran 100. It counts 62 yields, one after every 16th started step.
     - Wording: in the schema and in `run_setup`'s docs, a step that ends past `hook_timeout` ends the run as `deadline`, unless it is a required step that failed on its own. That step ends the run with its own failure, as under a `repeat`'s `deadline`. A test pins it with an `invalid_request` that comes back past the limit. Required, the run ends as `no_response`. Optional, it ends as `deadline`.
   - [x] CI green on all four runners after the user pushes (plan Task 5). Run 50918153540 on `eb177d7`, 2026-12-21, covering every fix through Codex's second review.
-- [ ] P3.6 Enforce body, variable, loop and hook bounds; test auth-flow and failing-flow cases. Enforcing `max_variable_size` moved to P3.2 on 2026-12-16.
-  - Decide how `max_variables` relates to the names a scenario extracts. P1.3 doesn't compare them.
-  - From P3.5: hook runs are bounded as iterations are, so any new bound on variables or built requests covers them too.
-  - From P3.3: a step's JSON checks and extractions are built from one read and held together, so several checks on the same large string each hold a copy until the step is judged (each bounded by `max_response_size`), and extraction values are built before the checks are judged. Decide whether that needs a bound of its own or lazy building.
-  - From P3.2:
-    - A scenario's `extract` keys already fix how many names a user can hold. Decide whether a built request needs a size limit, since one template can use a large value many times, and `body_contains`'s search table takes 8 bytes per byte of its text (`Vec<usize>`), so a large filled text costs up to 8× its size while the step is judged. A check's text, in `contains` or `body_contains`, filled from a large variable is copied once for each use too, and every copy lives until the step is judged.
-    - `vush validate` passes a literal `url` or `base_url` whose authority is empty, such as `http:///x`. The adapter refuses it when sending, as `invalid_request`, and nothing goes out. Decide whether the plan check should refuse it first.
-    - The same goes for an empty authority written before a reference, such as `http://\${env.H}` or `http:///${env.H}`. It fails safe: the adapter refuses it as `invalid_request` before parsing, so the value never becomes the host. Decide whether the plan check should refuse it too.
-    - A joined `path` that starts with `\`, such as `\health` on `http://api.test`, sends `//health`: the join removes only a leading `/`, and the URL parser reads `\` as `/`. The host can't change, and this predates P3.2. Decide whether the join should remove a leading `\` too, or refuse it.
+- [ ] P3.6 Enforce body, variable, loop and hook bounds; test auth-flow and failing-flow cases (design approved 2026-12-21). Enforcing `max_variable_size` moved to P3.2 on 2026-12-16.
+  - Spec: `docs/superpowers/specs/2026-12-21-phase-3-6-bounds-and-flow-design.md` · Plan: `docs/superpowers/plans/2026-12-21-phase-3-6-bounds-and-flow.md` (local only).
+  - Decided 2026-12-21:
+    - **What a step fills in is capped while running.** A request step, its request and checks together, fills in at most 64 MiB from its templates (`MAX_FILLED_SIZE`). An `if` gets its own 64 MiB for its `when`. The cap is checked before each copy. Going over fails the step as `unset_variable`, and nothing is sent. A worst case worked out by `vush validate` was dropped: a written value can be about 60 times its size in the response (`1e308` becomes 309 digits), so that check would refuse ordinary files.
+    - **`max_variables` is checked by `vush validate`, per user.** It caps the distinct names a scenario's `vu_setup`, `steps` and `vu_teardown` extract. Hook stores aren't capped.
+    - **A step's check copies are bounded by its body.** Identical reads of one path are built once, and `body_contains` searches with fixed extra memory.
+    - **URLs.** `vush validate` refuses a literal URL with no host, by the executor's rule, and a joined `path` drops leading `\` as it drops leading `/`.
+    - **The flow is a YAML example run on the wire.** `examples/shop.yaml` holds the hooks, login, profile and an `if` around the cart. A `vush-http` test reads it with `vush-config` and runs a normal run and four kinds of failure.
+  - Answers to the notes carried here:
+    - `max_variables` and the names a scenario extracts: checked per user, as above. P1.3 didn't compare them.
+    - From P3.5: the cap and the shared reads cover hook runs too, since they share the walk.
+    - From P3.3: copies for several checks on one path are shared, so a step's check copies add up to at most its body. Extraction values stay bounded by `max_variable_size`.
+    - From P3.2:
+      - A built request, and the texts its checks compare, count toward the cap, however many times a template repeats a value.
+      - `body_contains`'s 8-bytes-per-byte table is gone.
+      - A literal empty authority, written alone or before a reference (`http:///x`, `http:///${env.H}`, `http://\${env.H}`), is refused by `vush validate`.
+      - A leading `\` in a joined path is dropped like `/`.
+  - [ ] The fill cap on request steps, `if`s and hook steps (plan Task 1).
+  - [ ] Shared JSON reads and a fixed-memory `body_contains` (plan Task 2).
+  - [ ] `max_variables` and URLs with no host in `vush validate`, and the `\` join (plan Task 3).
+  - [ ] The shop flow example, run on the real executor (plan Task 4).
+  - [ ] Documents (plan Task 5).
+  - [ ] CI green on all four runners after the user pushes (plan Task 6).
 
 ## Phase 4 Execution Checklist — Stateful VUs and closed scheduling
 
@@ -677,9 +691,11 @@
 - [ ] P4.4 Implement per-VU setup/teardown and cleanup on retirement/scale-down.
   - From P3.4: `vu_setup` and `vu_teardown` may hold `if`, judged against the user's variables at that moment.
   - From P3.5: number `vu_setup` and `vu_teardown` after a scenario's `teardown`, and run them on the same walk with the user's session and variables.
+  - From P3.6: move `examples/shop.yaml`'s login from `steps` into `vu_setup`.
 - [ ] P4.5 Verify isolation under concurrency, memory bounds and closed-loop semantics.
 - [ ] P4.6 Run the file-level and scenario hooks around the users, in P3.5's order and with its failure policy.
   - From P3.5: lend the store the file `setup` filled to every scenario's hooks and users, and each scenario's store to its users, read only. Run a teardown once its setup started. Give each hook its scope's executor: `Executors::file()` for a `FileRunner`, `Executors::scenario(index)` for a scenario's hooks.
+  - From P3.6: the test-only driver in `crates/vush-http/tests/executor/flows.rs` stands in for the coordinator. Run the shop flow through the coordinator instead.
 
 ## Phase 5 Execution Checklist — Open/load control and overload
 
@@ -751,6 +767,7 @@
 - [x] Phase 2: where the protocol-neutral executor trait lives. Decided 2026-11-11 (P2.1): `HttpExecutor` in `vush_core::protocol::http`, implemented by `vush-http`, so crate dependencies stay acyclic and `vush-core` has none. The plan compiler's home is decided: `crates/vush-config` (2026-11-02, P1.1), so `crates/vush` doesn't need a library target for it.
 - [x] Phase 2: maintained HTTP/TLS dependencies and retry/pooling implementation. The YAML library is decided: `saphyr-parser` (2026-11-03, P1.2). Retries run in core's attempt loop (decided in P2.1). Decided 2026-11-12 (P2.2 design), revised 2026-11-27 (P2.7): hyper's connection API for HTTP/1.1 and h2 for HTTP/2, with Vush's own pool and connector, rustls with `ring`, and the system's trusted roots. Pooling and retries decided 2026-11-15 (P2.3).
 - [ ] Phases 3–4: hook failure/cleanup precedence, state reset semantics, VU worker ownership. Also whether `vu.id` and `vu.iteration` start at 0 or 1, what exceeding `max_response_size` or `deadline` does, and how `exists` treats JSON `null`. Decided 2026-12-20 (P3.5), for global and scenario hooks: a teardown runs once its setup started, whatever else failed; a failed file `setup` starts no scenario, and a failed scenario `setup` starts none of its users; any failed hook fails the run. Per-user hooks stay with Phase 4. Decided 2026-12-19 (P3.4): `all` and `any` stop at the first decisive condition, judging left to right. Decided 2026-12-19 (P3.2, P3.3 and P3.4): `exists` counts JSON `null` as a value, so a stored `null` exists, and so does a JSON `null` at a path. Decided 2026-12-12 (P3.1): `vu.id` starts at 1 and `vu.iteration` at 0, and a `repeat`'s `deadline` is a hard limit: running out fails the step in progress as `deadline` and ends the iteration.
+- [ ] Whichever phase adds `vush run`: bound each `${env.NAME}` value as it is read, by the file's `max_variable_size` (from P3.6), and run `examples/shop.yaml` through the CLI.
 - [ ] Whichever phase adds `vush run`: a `--dry-run` that makes every check a run makes before traffic, such as `${env.NAME}` being set and `tls.ca_file` being readable. It never prints the plan's `Debug` output, which holds literal header and body text. Moved from Phase 1 on 2026-11-08.
 - [ ] Phase 5: hard cap vs target request-rate, burst/fairness policy, retry attempt rate, scheduling tick precision, emergency signals.
 - [ ] Phase 6: percentile algorithm, metrics schema and exit-code precedence, default threshold behavior.
