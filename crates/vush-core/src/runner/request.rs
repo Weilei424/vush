@@ -11,7 +11,7 @@ use super::check::{Checks, judge};
 use super::compare::Expected;
 use super::failure::StepFailure;
 use super::inputs::Variables;
-use super::render::{self, Unset, Values};
+use super::render::{self, Budget, Unset, Values, Weigh};
 use super::step::{StepPolicy, StepResult, Timer, run_step};
 use super::walk::{Settings, State};
 
@@ -34,6 +34,11 @@ use super::walk::{Settings, State};
 /// when it is a whole `"${x}"` in `equals` or `not_equals` whose value nests
 /// past 128 levels or holds a number that isn't finite.
 ///
+/// The step has one [`Budget`] of `MAX_FILLED_SIZE` for its request and its
+/// checks together, built once however many attempts it makes. A step that
+/// would fill past it fails the same way, before the piece that would go
+/// over is built.
+///
 /// A step whose status passed is then judged by its body checks, and takes
 /// its `extract` values from the last attempt's response once they pass,
 /// each no larger than `settings.max_variable_size`.
@@ -55,7 +60,8 @@ pub(super) async fn run_request<E: HttpExecutor, T: Timer>(
     deadline: Option<Instant>,
 ) -> (Option<StepRecord>, Option<StepFailure>) {
     let (session, values) = state.split();
-    let Ok((request, checks)) = build(step, settings.base_url, &values) else {
+    let mut budget = Budget::new();
+    let Ok((request, checks)) = build(step, settings.base_url, &values, &mut budget) else {
         let failed = Err(StepFailure::UnsetVariable);
         return (None, write_or_clear(state.store, &step.extract, failed));
     };
@@ -123,32 +129,49 @@ fn write_or_clear(
 /// `base_url`, which only a `path` joins to, so a missing value in it fails
 /// no other step. A `path` always has a `base`: the plan requires a
 /// `base_url` for one.
+///
+/// Everything it fills is taken from `budget` before it is copied: the URL,
+/// or the filled `base` and `path`, header names and values, a text body and
+/// `body_contains` by their bytes, `query` and `form` names and values at
+/// three bytes per byte, a `json` body by its compact JSON, and comparison
+/// text by its bytes. Going over is `Unset`.
 fn build<'a>(
     step: &'a RequestStep,
     base: Option<&Template>,
     values: &Values<'a>,
+    budget: &mut Budget,
 ) -> Result<(HttpRequest, Checks<'a>), Unset> {
     let url = match &step.target {
-        RequestTarget::Url(url) => RequestUrl::Absolute(render::url(url, values)?),
+        RequestTarget::Url(url) => RequestUrl::Absolute(render::url(url, values, budget)?),
         RequestTarget::Path(path) => RequestUrl::Joined {
             base: base
-                .map(|base| render::url(base, values))
+                .map(|base| render::url(base, values, budget))
                 .transpose()?
                 .unwrap_or_default(),
-            path: render::path(path, values)?,
+            path: render::path(path, values, budget)?,
         },
     };
     let body = match &step.body {
-        Some(Body::Json(json)) => Some(HttpBody::Json(render::json(json, values)?)),
-        Some(Body::Text(text)) => Some(HttpBody::Text(render::text(text, values)?)),
-        Some(Body::Form(fields)) => Some(HttpBody::Form(pairs(fields, values)?)),
+        Some(Body::Json(json)) => Some(HttpBody::Json(render::json(json, values, budget)?)),
+        Some(Body::Text(text)) => Some(HttpBody::Text(render::text(
+            text,
+            values,
+            Weigh::Bytes,
+            budget,
+        )?)),
+        Some(Body::Form(fields)) => Some(HttpBody::Form(pairs(
+            fields,
+            values,
+            Weigh::Tripled,
+            budget,
+        )?)),
         None => None,
     };
     let request = HttpRequest {
         method: step.method.clone(),
         url,
-        query: pairs(&step.query, values)?,
-        headers: pairs(&step.headers, values)?,
+        query: pairs(&step.query, values, Weigh::Tripled, budget)?,
+        headers: pairs(&step.headers, values, Weigh::Bytes, budget)?,
         body,
     };
     let checks = Checks {
@@ -156,25 +179,33 @@ fn build<'a>(
             .expect
             .body_contains
             .as_ref()
-            .map(|text| render::text(text, values))
+            .map(|text| render::text(text, values, Weigh::Bytes, budget))
             .transpose()?,
         json: step
             .expect
             .json
             .iter()
-            .map(|check| Ok((&check.path, Expected::fill(&check.op, values)?)))
+            .map(|check| Ok((&check.path, Expected::fill(&check.op, values, budget)?)))
             .collect::<Result<_, Unset>>()?,
     };
     Ok((request, checks))
 }
 
+/// `pairs` with each value filled in from `values`. Each name, and each
+/// value's pieces, count toward `budget` by `weigh`, a name before it is
+/// copied.
 fn pairs(
     pairs: &[(String, Template)],
     values: &Values<'_>,
+    weigh: Weigh,
+    budget: &mut Budget,
 ) -> Result<Vec<(String, String)>, Unset> {
     pairs
         .iter()
-        .map(|(name, value)| Ok((name.clone(), render::text(value, values)?)))
+        .map(|(name, value)| {
+            budget.take(weigh.of(name))?;
+            Ok((name.clone(), render::text(value, values, weigh, budget)?))
+        })
         .collect()
 }
 
@@ -196,5 +227,178 @@ fn allows(expect: &StatusMatch, status: u16) -> bool {
     match expect {
         StatusMatch::AnySuccess => (200..=399).contains(&status),
         StatusMatch::OneOf(codes) => codes.contains(&status),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::num::NonZeroU32;
+    use std::time::Duration;
+
+    use super::*;
+    use crate::plan::{Comparison, Expect, JsonAssertion, JsonNumber, JsonTemplate, Scalar};
+    use crate::runner::inputs::{Scopes, Vu};
+
+    fn tpl(text: &str) -> Template {
+        text.parse().unwrap()
+    }
+
+    fn s(text: &str) -> JsonValue {
+        JsonValue::String(text.to_owned())
+    }
+
+    /// A `GET` of `http://h/`, 9 bytes, changed by `change`.
+    fn step(change: impl FnOnce(&mut RequestStep)) -> RequestStep {
+        let mut step = RequestStep {
+            name: None,
+            method: "GET".parse().unwrap(),
+            target: RequestTarget::Url(tpl("http://h/")),
+            query: vec![],
+            headers: vec![],
+            body: None,
+            timeout: Duration::from_secs(30),
+            required: true,
+            retry: None,
+            expect: Expect::default(),
+            extract: vec![],
+        };
+        change(&mut step);
+        step
+    }
+
+    /// Builds `step` within a budget of `bytes`, with `base` as the plan's
+    /// `base_url`, and gives what is left of the budget. The user holds `x`,
+    /// `a/b`, which a URL encodes as `a%2Fb`; `h`, `h`; `list`, `[1,"\""]`;
+    /// and `q`, a quote and a line feed, which JSON escapes in 4 bytes.
+    fn left_after(step: &RequestStep, base: Option<&str>, bytes: u64) -> Result<u64, Unset> {
+        let mut user = Variables::new();
+        user.set("x", s("a/b"));
+        user.set("h", s("h"));
+        let list = vec![JsonValue::Number(JsonNumber::Int(1)), s("\"")];
+        user.set("list", JsonValue::Array(list));
+        user.set("q", s("\"\n"));
+        let empty = Variables::new();
+        let values = Values {
+            vu: Some(Vu {
+                id: NonZeroU32::MIN,
+                iteration: 0,
+            }),
+            user: &user,
+            scopes: Scopes {
+                env: &empty,
+                global: &empty,
+                scenario: &empty,
+            },
+        };
+        let base = base.map(tpl);
+        let mut budget = Budget::of(bytes);
+        build(step, base.as_ref(), &values, &mut budget)?;
+        Ok(budget.left())
+    }
+
+    /// Each place a step fills counts, the URL's 9 bytes included: each step
+    /// builds within exactly its size, and not one byte lower.
+    #[test]
+    fn every_place_counts_toward_the_steps_budget() {
+        let cases: [(&str, RequestStep, Option<&str>, u64); 11] = [
+            (
+                "url",
+                step(|r| r.target = RequestTarget::Url(tpl("http://h/${x}"))),
+                None,
+                "http://h/a%2Fb".len() as u64,
+            ),
+            (
+                "base plus path",
+                step(|r| r.target = RequestTarget::Path(tpl("/${x}"))),
+                Some("http://${h}"),
+                ("http://h".len() + "/a%2Fb".len()) as u64,
+            ),
+            (
+                "query",
+                step(|r| r.query = vec![("q".to_owned(), tpl("${x}"))]),
+                None,
+                9 + 3 * "qa/b".len() as u64,
+            ),
+            (
+                "header",
+                step(|r| r.headers = vec![("X-A".to_owned(), tpl("${x}"))]),
+                None,
+                9 + "X-Aa/b".len() as u64,
+            ),
+            (
+                "form",
+                step(|r| r.body = Some(Body::Form(vec![("f".to_owned(), tpl("${x}"))]))),
+                None,
+                9 + 3 * "fa/b".len() as u64,
+            ),
+            (
+                "body",
+                step(|r| r.body = Some(Body::Text(tpl("<${x}>")))),
+                None,
+                9 + "<a/b>".len() as u64,
+            ),
+            (
+                "json, whole",
+                step(|r| {
+                    let whole = JsonTemplate::String(tpl("${list}"));
+                    r.body = Some(Body::Json(JsonTemplate::Array(vec![whole])));
+                }),
+                None,
+                9 + r#"[[1,"\""]]"#.len() as u64,
+            ),
+            (
+                "json, text",
+                step(|r| r.body = Some(Body::Json(JsonTemplate::String(tpl("<${q}>"))))),
+                None,
+                9 + r#""<\"\n>""#.len() as u64,
+            ),
+            (
+                "body_contains",
+                step(|r| r.expect.body_contains = Some(tpl("${x}"))),
+                None,
+                9 + "a/b".len() as u64,
+            ),
+            (
+                "contains",
+                step(|r| {
+                    r.expect.json = vec![JsonAssertion {
+                        path: "$.a".parse().unwrap(),
+                        op: Comparison::Contains(tpl("${x}")),
+                    }];
+                }),
+                None,
+                9 + "a/b".len() as u64,
+            ),
+            (
+                "equals, in part",
+                step(|r| {
+                    r.expect.json = vec![JsonAssertion {
+                        path: "$.a".parse().unwrap(),
+                        op: Comparison::Equals(Scalar::String(tpl("id-${x}"))),
+                    }];
+                }),
+                None,
+                9 + "id-a/b".len() as u64,
+            ),
+        ];
+        for (place, step, base, size) in cases {
+            assert_eq!(left_after(&step, base, size), Ok(0), "{place}");
+            assert_eq!(left_after(&step, base, size - 1), Err(Unset), "{place}");
+        }
+    }
+
+    /// The body and `body_contains` each fit alone, but not together.
+    #[test]
+    fn the_request_and_its_checks_share_one_budget() {
+        let body = |r: &mut RequestStep| r.body = Some(Body::Text(tpl("${x}")));
+        let contains = |r: &mut RequestStep| r.expect.body_contains = Some(tpl("${x}"));
+        assert_eq!(left_after(&step(body), None, 14), Ok(2));
+        assert_eq!(left_after(&step(contains), None, 14), Ok(2));
+        let both = step(|r| {
+            body(r);
+            contains(r);
+        });
+        assert_eq!(left_after(&both, None, 14), Err(Unset));
+        assert_eq!(left_after(&both, None, 15), Ok(0));
     }
 }
