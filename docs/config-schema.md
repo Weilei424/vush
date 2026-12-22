@@ -637,6 +637,8 @@ What a variable supplies is checked when the request is sent, with the same rule
 
 A list, object, number or boolean that goes into text also counts its compact JSON while it is being filled in, on top of what it adds. A whole `"${x}"` that a comparison uses in place, with no copy, doesn't count. A step that retries fills its values once, so it counts them once. An `if` has its own 64 MiB for the texts its `when` compares.
 
+The count is of bytes as written, not of the memory they take. A value that a whole `"${x}"` copies into a `json` body can take up to about 16 times its written size in memory.
+
 The count is checked before each copy. A request step that would go over fails as `unset_variable`, and nothing is sent. An `if` that would go over ends the iteration, or the hook run, as `unset_variable`, naming the `if`.
 
 **As text.** Each value becomes text, as follows:
