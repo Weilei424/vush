@@ -79,11 +79,12 @@ fn body_contains(response: &HttpResponse, text: &str) -> Result<(), StepFailure>
 ///
 /// It reads the body once, for `checks` and for each `json_path` of
 /// `extractions`, and gives what those paths found, in their order, for
-/// [`extract`]. Checks and extractions that want the same of one path share
-/// one result. A check keeps nothing past this call, so it copies a null,
-/// boolean, number or string whatever its size, but of a list or object
-/// only the kind. Only a check that compares a list or object in full gets
-/// a copy, when its text fits `limit`, and fails as `json` otherwise.
+/// [`extract`]. Checks that want the same of one path share one result, and
+/// so do extractions of one path. A check keeps nothing past this call, so it
+/// copies a null, boolean, number or string whatever its size, but of a list
+/// or object only the kind. Only a check that compares a list or object in
+/// full gets a copy, when its text fits `limit`, and fails as `json`
+/// otherwise.
 fn json(
     response: &HttpResponse,
     checks: &[(&JsonPath, Expected<'_>)],
@@ -255,6 +256,82 @@ mod tests {
         assert_eq!(judged, Ok(vec![x.clone()]));
         // One copy for the checks to look at, and one to keep.
         assert_eq!(built() - before, 2);
+    }
+
+    #[test]
+    fn each_check_is_judged_by_its_own_paths_value() {
+        let a: JsonPath = "$.a".parse().unwrap();
+        let b: JsonPath = "$.b".parse().unwrap();
+        let number = |n| JsonValue::Number(JsonNumber::Int(n));
+        let (one, two) = (number(1), number(2));
+        // Each check holds only for its own path's value.
+        let checks = Checks {
+            body_contains: None,
+            json: vec![
+                (&a, Expected::Equals(Cow::Borrowed(&one))),
+                (&b, Expected::Equals(Cow::Borrowed(&two))),
+                (&a, Expected::Lt(JsonNumber::Int(2))),
+            ],
+        };
+        let before = built();
+        let judged = judge(&response(r#"{"a":1,"b":2}"#), &checks, &[], 64);
+        assert_eq!(judged, Ok(vec![]));
+        assert_eq!(built() - before, 2);
+    }
+
+    #[test]
+    fn each_extraction_gets_its_own_paths_value() {
+        let a: JsonPath = "$.a".parse().unwrap();
+        let b: JsonPath = "$.b".parse().unwrap();
+        let x = JsonValue::String("x".to_owned());
+        let y = JsonValue::String("y".to_owned());
+        let extractions = [
+            extraction("p", ExtractSource::JsonPath(a.clone())),
+            extraction("q", ExtractSource::JsonPath(b)),
+            extraction("r", ExtractSource::JsonPath(a.clone())),
+        ];
+        // With no JSON check `extract` reads, and with one `json` does.
+        for json in [vec![], vec![(&a, Expected::Exists(true))]] {
+            let checks = Checks {
+                body_contains: None,
+                json,
+            };
+            let response = response(r#"{"a":"x","b":"y"}"#);
+            let judged = judge(&response, &checks, &extractions, 64);
+            assert_eq!(judged, Ok(vec![x.clone(), y.clone(), x.clone()]));
+        }
+    }
+
+    /// A check that only looks and one that compares in full want different
+    /// things of a path, so neither takes the other's result.
+    #[test]
+    fn a_look_and_a_full_comparison_of_one_path_stay_separate() {
+        let a: JsonPath = "$.a".parse().unwrap();
+        let list = JsonValue::Array(vec![JsonValue::String("x".to_owned())]);
+        // A string is copied for each of the two.
+        let checks = Checks {
+            body_contains: None,
+            json: vec![
+                (&a, Expected::Exists(true)),
+                (&a, Expected::NotEquals(Cow::Borrowed(&list))),
+            ],
+        };
+        let before = built();
+        let judged = judge(&response(r#"{"a":"x"}"#), &checks, &[], 64);
+        assert_eq!(judged, Ok(vec![]));
+        assert_eq!(built() - before, 2);
+        // A list is copied only for the comparison, which needs all of it.
+        let checks = Checks {
+            body_contains: None,
+            json: vec![
+                (&a, Expected::Exists(true)),
+                (&a, Expected::Equals(Cow::Borrowed(&list))),
+            ],
+        };
+        let before = built();
+        let judged = judge(&response(r#"{"a":["x"]}"#), &checks, &[], 64);
+        assert_eq!(judged, Ok(vec![]));
+        assert_eq!(built() - before, 1);
     }
 
     #[test]
