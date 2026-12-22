@@ -16,7 +16,7 @@ use std::collections::HashMap;
 use crate::plan::{Comparison, JsonNumber, Scalar};
 use crate::protocol::JsonValue;
 
-use super::render::{self, Unset, Values};
+use super::render::{self, Budget, Unset, Values, Weigh};
 
 /// A comparison's expected side, with its references filled in. It can hold
 /// values from variables, so it has no `Debug`. A whole `"${x}"` in
@@ -46,16 +46,25 @@ impl<'v> Expected<'v> {
     /// with its type, borrowed where it is stored, and any other string
     /// gives its text. `contains` is always text. A reference with no value,
     /// or with none that can be used there, is `Unset`.
-    pub(super) fn fill(op: &Comparison, values: &Values<'v>) -> Result<Self, Unset> {
+    ///
+    /// The text it fills counts toward `budget`, one per byte, and going
+    /// over it is `Unset`. A borrowed value takes nothing.
+    pub(super) fn fill(
+        op: &Comparison,
+        values: &Values<'v>,
+        budget: &mut Budget,
+    ) -> Result<Self, Unset> {
         Ok(match op {
             Comparison::Exists(exists) => Self::Exists(*exists),
-            Comparison::Equals(scalar) => Self::Equals(filled(scalar, values)?),
-            Comparison::NotEquals(scalar) => Self::NotEquals(filled(scalar, values)?),
+            Comparison::Equals(scalar) => Self::Equals(filled(scalar, values, budget)?),
+            Comparison::NotEquals(scalar) => Self::NotEquals(filled(scalar, values, budget)?),
             Comparison::Gt(bound) => Self::Gt(*bound),
             Comparison::Gte(bound) => Self::Gte(*bound),
             Comparison::Lt(bound) => Self::Lt(*bound),
             Comparison::Lte(bound) => Self::Lte(*bound),
-            Comparison::Contains(text) => Self::Contains(render::text(text, values)?),
+            Comparison::Contains(text) => {
+                Self::Contains(render::text(text, values, Weigh::Bytes, budget)?)
+            }
         })
     }
 
@@ -72,13 +81,17 @@ impl<'v> Expected<'v> {
 }
 
 /// The value `scalar` stands for: as written, or, for a string, filled in
-/// by [`render::typed`].
-fn filled<'v>(scalar: &Scalar, values: &Values<'v>) -> Result<Cow<'v, JsonValue>, Unset> {
+/// by [`render::typed`] within `budget`.
+fn filled<'v>(
+    scalar: &Scalar,
+    values: &Values<'v>,
+    budget: &mut Budget,
+) -> Result<Cow<'v, JsonValue>, Unset> {
     match scalar {
         Scalar::Null => Ok(Cow::Owned(JsonValue::Null)),
         Scalar::Bool(value) => Ok(Cow::Owned(JsonValue::Bool(*value))),
         Scalar::Number(number) => Ok(Cow::Owned(JsonValue::Number(*number))),
-        Scalar::String(template) => render::typed(template, values),
+        Scalar::String(template) => render::typed(template, values, budget),
     }
 }
 
@@ -644,13 +657,13 @@ mod tests {
         };
         let whole = || Scalar::String("${x}".parse().expect("a template"));
         let Ok(Expected::Equals(Cow::Borrowed(want))) =
-            Expected::fill(&Comparison::Equals(whole()), &values)
+            Expected::fill(&Comparison::Equals(whole()), &values, &mut Budget::new())
         else {
             panic!("`equals` borrows `x`");
         };
         assert!(std::ptr::eq(want, stored));
         let Ok(Expected::NotEquals(Cow::Borrowed(want))) =
-            Expected::fill(&Comparison::NotEquals(whole()), &values)
+            Expected::fill(&Comparison::NotEquals(whole()), &values, &mut Budget::new())
         else {
             panic!("`not_equals` borrows `x`");
         };
