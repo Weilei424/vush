@@ -94,7 +94,9 @@ impl FileRunner {
     ///   `${vu.id}`, `${vu.iteration}` and `${scenario.x}` have no value
     ///   here. `WorkloadPlan::new` refuses them, so this is only a fallback:
     ///   a request that reads one fails as `unset_variable`, and a `when`
-    ///   judges one as a missing variable.
+    ///   judges one as a missing variable. A step that would fill in more
+    ///   than [`MAX_FILLED_SIZE`](crate::plan::MAX_FILLED_SIZE) from its
+    ///   templates fails as `unset_variable` too, and nothing is sent.
     /// - **Limits.** The run reads `timer` once, as it starts, and the
     ///   file-level `limits.hook_timeout` after that reading, lowered to
     ///   [`MAX_DURATION`](crate::plan::MAX_DURATION), is a hard limit on the
@@ -113,7 +115,8 @@ impl FileRunner {
     ///   its branch runs.
     /// - **Endings.** The run is `Completed` when the `setup` ran to the end,
     ///   even if optional steps failed. It is `Failed` at its first failed
-    ///   required step, at an `if` whose `when` can't be judged
+    ///   required step, at an `if` whose `when` can't be judged or would
+    ///   fill in more than its own budget of `MAX_FILLED_SIZE`
     ///   (`unset_variable`, naming the `if`), and at its limit (`deadline`).
     ///   An empty `setup` completes at once: it makes no session, reads no
     ///   clock, reports nothing and leaves `global` untouched.
