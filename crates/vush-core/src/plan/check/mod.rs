@@ -2623,15 +2623,21 @@ mod tests {
     }
 
     #[test]
-    fn an_invalid_name_doesnt_count_toward_max_variables() {
+    fn an_invalid_or_reserved_name_doesnt_count_toward_max_variables() {
         let mut s = scenario("a");
-        s.steps = vec![extracting(&["a", "1bad"])];
+        s.steps = vec![extracting(&["a", "1bad", "env"])];
         assert_eq!(
             errors(&with_max_variables(1, s)),
-            [at(
-                "scenarios[0].steps[0].request.extract.1bad",
-                PlanErrorKind::InvalidVariableName
-            )]
+            [
+                at(
+                    "scenarios[0].steps[0].request.extract.1bad",
+                    PlanErrorKind::InvalidVariableName
+                ),
+                at(
+                    "scenarios[0].steps[0].request.extract.env",
+                    PlanErrorKind::ReservedVariableName
+                ),
+            ]
         );
     }
 
