@@ -1,0 +1,5 @@
+error: a user of this scenario would hold more names than `max_variables` allows
+  --> too-many-variables.yaml:18:13
+   = at scenarios[0].steps[1].request.extract.b
+
+too-many-variables.yaml: not valid, 1 problem
