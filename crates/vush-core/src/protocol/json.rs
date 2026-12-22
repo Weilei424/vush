@@ -83,6 +83,16 @@ impl JsonValue {
         write_within(self, MAX_JSON_DEPTH, out)
     }
 
+    /// The length in bytes of the text [`JsonValue::write_compact`] would
+    /// write, or the error it would fail with, worked out without building
+    /// the text. It walks the value as `write_compact` does, through the
+    /// same code, so the two can't disagree.
+    pub(crate) fn written_len(&self) -> Result<u64, Unencodable> {
+        let mut count = Count(0);
+        write_within(self, MAX_JSON_DEPTH, &mut count)?;
+        Ok(count.0)
+    }
+
     /// Whether the value nests at most [`MAX_JSON_DEPTH`] levels of arrays
     /// and objects, as [`JsonValue::write_compact`] counts them. It recurses
     /// once for each array or object it enters, and enters none past the
@@ -109,9 +119,47 @@ impl JsonValue {
     }
 }
 
+/// Where JSON text goes: a string that keeps it, or a [`Count`] of its
+/// bytes.
+trait Out {
+    fn push_str(&mut self, text: &str);
+    fn push(&mut self, c: char);
+}
+
+impl Out for String {
+    fn push_str(&mut self, text: &str) {
+        String::push_str(self, text);
+    }
+
+    fn push(&mut self, c: char) {
+        String::push(self, c);
+    }
+}
+
+/// The bytes of the text written to it, which it doesn't keep.
+struct Count(u64);
+
+impl Out for Count {
+    fn push_str(&mut self, text: &str) {
+        self.0 = self.0.saturating_add(text.len() as u64);
+    }
+
+    fn push(&mut self, c: char) {
+        self.0 = self.0.saturating_add(c.len_utf8() as u64);
+    }
+}
+
+/// The length in bytes of `text` as a JSON string writes it, escaped, and
+/// without its quotes.
+pub(crate) fn escaped_len(text: &str) -> u64 {
+    let mut count = Count(0);
+    escaped(text, &mut count);
+    count.0
+}
+
 /// [`JsonValue::write_compact`], with `levels` the arrays and objects
-/// `value` may still nest.
-fn write_within(value: &JsonValue, levels: usize, out: &mut String) -> Result<(), Unencodable> {
+/// `value` may still nest, writing to `out`.
+fn write_within(value: &JsonValue, levels: usize, out: &mut impl Out) -> Result<(), Unencodable> {
     match value {
         JsonValue::Null => out.push_str("null"),
         JsonValue::Bool(true) => out.push_str("true"),
@@ -151,8 +199,17 @@ fn write_within(value: &JsonValue, levels: usize, out: &mut String) -> Result<()
     Ok(())
 }
 
-fn string(text: &str, out: &mut String) {
+/// Writes `text` to `out` as a JSON string, quoted.
+fn string(text: &str, out: &mut impl Out) {
     out.push('"');
+    escaped(text, out);
+    out.push('"');
+}
+
+/// Writes `text` to `out` escaped, as inside a JSON string's quotes:
+/// `"`, `\` and every character below U+0020 are escaped, and everything
+/// else is written as UTF-8.
+fn escaped(text: &str, out: &mut impl Out) {
     for c in text.chars() {
         match c {
             '"' => out.push_str("\\\""),
@@ -166,7 +223,6 @@ fn string(text: &str, out: &mut String) {
             c => out.push(c),
         }
     }
-    out.push('"');
 }
 
 #[cfg(test)]
@@ -253,6 +309,65 @@ mod tests {
         let mut out = String::new();
         float(f64::MAX).write_compact(&mut out).unwrap();
         assert_eq!(out, f64::MAX.to_string());
+    }
+
+    /// `written_len` counts what `write_compact` writes, byte for byte, and
+    /// fails as it does. `escaped_len` counts a string's escaped text
+    /// without its quotes.
+    #[test]
+    fn written_len_matches_write_compact() {
+        let s = |t: &str| JsonValue::String(t.to_owned());
+        let number = JsonValue::Number;
+        let values = [
+            JsonValue::Null,
+            JsonValue::Bool(true),
+            JsonValue::Bool(false),
+            number(JsonNumber::Int(i64::MIN)),
+            number(JsonNumber::UInt(u64::MAX)),
+            number(JsonNumber::Float(1e308)),
+            number(JsonNumber::Float(5e-324)),
+            number(JsonNumber::Float(-0.0)),
+            s(""),
+            s("\"\\\n\u{1}\u{e9}"),
+            JsonValue::Array(vec![]),
+            JsonValue::Object(vec![]),
+            JsonValue::Array(vec![
+                JsonValue::Null,
+                s("a\"b"),
+                JsonValue::Array(vec![number(JsonNumber::Float(1.5))]),
+                JsonValue::Object(vec![("k\n".into(), JsonValue::Bool(false))]),
+            ]),
+            JsonValue::Object(vec![
+                ("\u{1}".into(), JsonValue::Array(vec![s("\\")])),
+                ("é".into(), JsonValue::Object(vec![("".into(), s("x"))])),
+                ("a".into(), number(JsonNumber::Int(-7))),
+            ]),
+            nested(MAX_JSON_DEPTH, false),
+            nested(MAX_JSON_DEPTH, true),
+        ];
+        for value in values {
+            let mut out = String::new();
+            value.write_compact(&mut out).unwrap();
+            assert_eq!(value.written_len(), Ok(out.len() as u64), "{value:?}");
+        }
+
+        let rows = [
+            (number(JsonNumber::Float(f64::NAN)), Unencodable::NonFinite),
+            (
+                JsonValue::Array(vec![s("a"), number(JsonNumber::Float(f64::INFINITY))]),
+                Unencodable::NonFinite,
+            ),
+            (nested(MAX_JSON_DEPTH + 1, false), Unencodable::TooDeep),
+            (nested(MAX_JSON_DEPTH + 1, true), Unencodable::TooDeep),
+        ];
+        for (value, error) in rows {
+            assert_eq!(value.write_compact(&mut String::new()), Err(error));
+            assert_eq!(value.written_len(), Err(error), "{value:?}");
+        }
+
+        assert_eq!(escaped_len("a\"\n\u{1}"), 2 + 2 + 6 + 1);
+        assert_eq!(escaped_len(""), 0);
+        assert_eq!(escaped_len("é"), 2);
     }
 
     /// Ruling R97. Arrays and objects nest up to 128 levels, the outermost
