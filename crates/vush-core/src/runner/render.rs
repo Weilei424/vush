@@ -202,8 +202,8 @@ pub(super) fn url(
 /// The body takes from `budget` the bytes of its compact JSON, the text the
 /// executor sends: its punctuation, keys and literals, a whole reference's
 /// written length before the value is copied, and text at its escaped
-/// length. A whole reference to a value that can't be written as JSON is
-/// `Unset`.
+/// length. A whole reference to a value that can't be written as JSON, one
+/// holding a number that isn't finite, is `Unset`.
 pub(super) fn json(
     template: &JsonTemplate,
     values: &Values<'_>,
