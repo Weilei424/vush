@@ -29,7 +29,7 @@ cargo run -p vush -- validate test.yaml
 
 `validate` checks one or more files and sends no traffic. It exits `0` if every file is valid and `2` otherwise. It never quotes a value from the file.
 
-Sample tests in both formats are in [`examples/`](examples/). `smoke` sends one request, `flow` logs in and reuses the token, and `rate` uses the two rate-based load models with thresholds.
+Sample tests in both formats are in [`examples/`](examples/). `smoke` sends one request, `flow` logs in and reuses the token, `rate` uses the two rate-based load models with thresholds, and `shop` logs in and fills a cart, with `setup` and `teardown` hooks.
 
 ```sh
 cargo run -p vush -- validate examples/smoke.yaml
