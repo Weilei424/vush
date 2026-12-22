@@ -17,7 +17,7 @@ use super::build::StepTable;
 use super::condition::decide;
 use super::failure::StepFailure;
 use super::inputs::{NONE, Scopes, Variables, Vu};
-use super::render::Values;
+use super::render::{Budget, Values};
 use super::report::{IterationEnd, StepId, StepReport, StepSink};
 use super::request::run_request;
 use super::step::Timer;
@@ -164,8 +164,9 @@ impl Frame<'_> {
 ///   the steps started so far are a positive multiple of 16.
 /// - A request step is built from `state`'s values, sent on its session and
 ///   judged, then reported. It writes or clears names in `state.store`. One
-///   that reads a name with no value fails without being sent. A failure of
-///   a `required` one ends the run there, wherever it is.
+///   that reads a name with no value, or would fill in more than
+///   [`MAX_FILLED_SIZE`](crate::plan::MAX_FILLED_SIZE), fails without being
+///   sent. A failure of a `required` one ends the run there, wherever it is.
 /// - A `wait` sleeps its duration through `timer`, `0s` included.
 /// - A `repeat` runs its `steps` `count` times. Every round reuses the same
 ///   numbers.
@@ -181,7 +182,8 @@ impl Frame<'_> {
 ///   reported.
 /// - An `if` whose `when` can't be judged ends the run at once as `Failed`,
 ///   naming the `if`, with `unset_variable`: no branch step runs and no
-///   variable changes.
+///   variable changes. So does one whose `when` would fill in more than
+///   `MAX_FILLED_SIZE`, a budget of its own, apart from the steps around it.
 /// - A list that ends starts its next round, or else closes. When the list
 ///   the walk runs closes, the run is `Completed`.
 ///
@@ -332,7 +334,7 @@ pub(super) async fn walk<E: HttpExecutor, T: Timer, S: StepSink>(
                 continue;
             }
             Step::If(block) => {
-                let Ok(holds) = decide(&block.when, &state.values()) else {
+                let Ok(holds) = decide(&block.when, &state.values(), &mut Budget::new()) else {
                     return IterationEnd::Failed {
                         step: StepId::new(id),
                         failure: StepFailure::UnsetVariable,
