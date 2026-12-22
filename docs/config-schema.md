@@ -188,7 +188,7 @@ A body Vush doesn't decode, for any of these reasons, is still in the coding its
 | Key | Type | Default | Notes | Runs |
 |---|---|---|---|---|
 | `max_request_rate` | rate | none | At file level, a budget across all scenarios. On a scenario, that scenario's own budget. Both can apply at once. A scenario does not inherit the file-level value as its own. Above zero | 5 |
-| `max_variables` | integer | `256` | Per user. A scenario's value overrides the file's | 3 |
+| `max_variables` | integer | `256` | Per user. `vush validate` counts the distinct names a scenario's `vu_setup`, `steps` and `vu_teardown` extract, and refuses more. A scenario's value overrides the file's | 3 |
 | `max_variable_size` | size | `64KiB` | Per variable value, counted as its bytes in the response, without a string's quotes. A larger value fails the step. It also bounds the copy of a list or object compared in full with a variable in `equals` or `not_equals` (see [Comparisons](#comparisons)). A scenario's value overrides the file's | 3 |
 | `max_cookies` | integer, 0 to 3000 | `64` | Per user and per hook run. A scenario's value overrides the file's. `0` keeps none. A full jar drops expired cookies first, then the one least recently sent or set | 2 |
 | `hook_timeout` | duration | `60s` | For one whole hook run. A hard limit, as a `repeat`'s `deadline` is on a loop: a run that hits it ends as `deadline`, naming the outermost `repeat` whose deadline has passed, else the hook's running step. See [Hooks](#hooks). Longer than zero. A scenario's value overrides the file's | 3 |
@@ -579,11 +579,11 @@ This section says what a request becomes on the wire. It holds for every step.
 ### URLs
 
 - A URL is parsed the way browsers parse it. The scheme and host are lowercased, a space in the path becomes `%20`, and a non-ASCII host becomes punycode.
-- The scheme must be `http` or `https`, the host can't be empty, and the URL can't hold a user name or password. The host is checked as the URL parser reads it, so `http:///api.test/x`, or `http://${env.HOST}/x` with an empty `env.HOST`, fails as `invalid_request` and nothing is sent. Tabs and line breaks don't count as a host, since the parser drops them.
+- The scheme must be `http` or `https`, the host can't be empty, and the URL can't hold a user name or password. The host is checked as the URL parser reads it, so `http:///api.test/x`, or `http://${env.HOST}/x` with an empty `env.HOST`, fails as `invalid_request` and nothing is sent. Tabs and line breaks don't count as a host, since the parser drops them. `vush validate` refuses a literal `url` or `base_url` with nothing, or a `/`, `\`, `?` or `#`, right after `://`, such as `http:///x` or `http:///${env.H}`.
 - A whole URL as sent, from its scheme to its query, is at most 65,534 bytes. With `Host` set, the URL with the `Host` value in place of its host and port must also be at most 65,534 bytes, on every HTTP version, because HTTP/2 sends the `Host` as the request's authority. So a `Host` shorter than the URL's host and port never lets a URL over 65,534 bytes through. A URL over either limit fails as `invalid_request`, and nothing is sent. Both limits hold for a redirect's target too, with the `Host` the next request keeps. They are checked only when a request is sent, not by `vush validate`.
 - A fragment (`#...`) is removed, because it is never sent.
 - A `base_url` can't hold a query or a fragment.
-- A `path` is joined to `base_url` by removing any trailing `/` from the base, any leading `/` from the path, and putting one `/` between them. An empty `path` gives the base itself, and a `path` can carry its own `?query`.
+- A `path` is joined to `base_url` by removing any trailing `/` from the base, any leading `/` and `\` from the path, and putting one `/` between them. An empty `path` gives the base itself, and a `path` can carry its own `?query`.
 
 | `base_url` | `path` | URL sent |
 |---|---|---|
@@ -591,6 +591,7 @@ This section says what a request becomes on the wire. It holds for every step.
 | `https://api.test/v1/` | `users` | `https://api.test/v1/users` |
 | `https://api.test` | `/users?active=1` | `https://api.test/users?active=1` |
 | `https://api.test/v1` | empty | `https://api.test/v1` |
+| `https://api.test` | `\health` | `https://api.test/health` |
 
 ### Query, body and headers
 
@@ -624,6 +625,20 @@ When the body is dropped, every header about it is dropped too, in any letter ca
 
 What a variable supplies is checked when the request is sent, with the same rules as a literal value. A request that breaks one fails as `invalid_request`, and nothing is sent. A reference with no value fails the step as `unset_variable`, and nothing is sent.
 
+**How much a step fills in.** Each request step may fill in at most 64 MiB from its templates, its request and checks together, literal text included. It counts:
+
+| What | Counts as |
+|---|---|
+| The URL: a `url`, or `base_url` and `path` | its bytes |
+| `headers` names and values, and a `body` | their bytes |
+| `query` and `form` names and values | 3 bytes per byte, the most percent-encoding can make of them |
+| A `json` body | its written size, as the compact JSON that is sent |
+| The texts its checks compare: `body_contains`, and `equals`, `not_equals` and `contains` | their bytes |
+
+A list, object, number or boolean that goes into text also counts its compact JSON while it is being filled in, on top of what it adds. A whole `"${x}"` that a comparison uses in place, with no copy, doesn't count. A step that retries fills its values once, so it counts them once. An `if` has its own 64 MiB for the texts its `when` compares.
+
+The count is checked before each copy. A request step that would go over fails as `unset_variable`, and nothing is sent. An `if` that would go over ends the iteration, or the hook run, as `unset_variable`, naming the `if`.
+
 **As text.** Each value becomes text, as follows:
 
 | Value | Text |
@@ -636,7 +651,7 @@ What a variable supplies is checked when the request is sent, with the same rule
 
 `query` and `form` values are then encoded as literal ones are. A value is data, so a `${` inside it is never read as a reference.
 
-**In a `json` body.** A string that is exactly one reference, such as `"${id}"`, becomes the value itself, with its type. Any other string is text. A number is never turned into a string this way, so to send one as text, put it in a `body` or inside longer text. A whole reference whose value would make the body nest more than 128 levels fails the step as `unset_variable`, and nothing is sent.
+**In a `json` body.** A string that is exactly one reference, such as `"${id}"`, becomes the value itself, with its type. Any other string is text. A number is never turned into a string this way, so to send one as text, put it in a `body` or inside longer text. A whole reference whose value would make the body nest more than 128 levels, or holding a number that isn't finite, fails the step as `unset_variable`, and nothing is sent. Only a library caller can set a number that isn't finite.
 
 **In a URL.** A value is percent-encoded once the path has started, so it can't add a path segment or a query. Percent-encoded means every byte except `A-Z a-z 0-9 - . _ ~`, the same set `query` uses, and a `%` in the value is encoded too.
 
@@ -709,7 +724,7 @@ A test file holds one YAML or JSON document. These rules apply however the file 
 | Values | At most 250,000, counting copies made by YAML anchors and aliases |
 | Text | At most 64 MiB of keys and strings, counting copies made by YAML anchors and aliases |
 
-The request rules above (header names and values, the URL scheme, credentials in a URL, a query in `base_url`, and `CONNECT`) and the number of header names a request sets (at most 256, counted ignoring case; every name in a file is literal, so this check is complete) are checked here only where the text is literal. The rules for a `TRACE` request (no `Authorization`, `Proxy-Authorization` or `Cookie`, and no body) are checked here too, and they are complete, because header names and whether there is a body are always literal. A literal `Expect` value that holds `100-continue` is checked here when the request has no body, an empty `body` or a `form` with no fields. An empty `url` or `base_url` is literal, so it fails here. They are checked again when the request is sent, for values that come from variables.
+The request rules above (header names and values, the URL scheme, credentials in a URL, a URL with no host, a query in `base_url`, and `CONNECT`) and the number of header names a request sets (at most 256, counted ignoring case; every name in a file is literal, so this check is complete) are checked here only where the text is literal. The rules for a `TRACE` request (no `Authorization`, `Proxy-Authorization` or `Cookie`, and no body) are checked here too, and they are complete, because header names and whether there is a body are always literal. A literal `Expect` value that holds `100-continue` is checked here when the request has no body, an empty `body` or a `form` with no fields. An empty `url` or `base_url` is literal, so it fails here. They are checked again when the request is sent, for values that come from variables.
 
 Most errors give a key path, a line and a column. Syntax errors give a line and a column, and errors about the whole file, such as its size, give neither. Some rules are checked only after the file has no other errors, so fixing one round of errors can reveal more. An error never quotes a value from the file, so a token in a test file can't reach a log through an error message. Key names can appear, escaped and cut to 64 characters, so don't put secrets in key names.
 
