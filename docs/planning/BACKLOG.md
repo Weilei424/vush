@@ -697,6 +697,7 @@
   - From P3.5: number `vu_setup` and `vu_teardown` after a scenario's `teardown`, and run them on the same walk with the user's session and variables.
   - From P3.6: move `examples/shop.yaml`'s login from `steps` into `vu_setup`.
 - [ ] P4.5 Verify isolation under concurrency, memory bounds and closed-loop semantics.
+  - From P3.6: the fill cap counts JSON as written, so a whole `${x}` copied into a `json` body can hold a tree up to about 16 times that. P4.5 measures this and removes the copy, by sending pre-written bytes or sharing stored values (a protocol change).
 - [ ] P4.6 Run the file-level and scenario hooks around the users, in P3.5's order and with its failure policy.
   - From P3.5: lend the store the file `setup` filled to every scenario's hooks and users, and each scenario's store to its users, read only. Run a teardown once its setup started. Give each hook its scope's executor: `Executors::file()` for a `FileRunner`, `Executors::scenario(index)` for a scenario's hooks.
   - From P3.6: the test-only driver in `crates/vush-http/tests/executor/flows.rs` stands in for the coordinator. Run the shop flow through the coordinator instead.
