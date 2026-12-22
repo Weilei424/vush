@@ -34,3 +34,4 @@ hyper = { workspace = true, features = ["server", "http1", "http2"] }
 hyper-util = { workspace = true, features = ["server", "server-auto", "tokio"] }
 rcgen = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }
+vush-config.workspace = true
