@@ -10,6 +10,10 @@
 //! within a size limit. So no list or object is copied past a limit,
 //! however large the body.
 //!
+//! A read builds a copy for each pair of a path and its [`Want`] that it is
+//! given, even when two pairs are the same. So a step's checks and extractions
+//! ask for each pair once, and share what it found.
+//!
 //! - **Stack.** Both parts recurse once for each list or object they are
 //!   inside, and the pass enters none past [`MAX_JSON_DEPTH`].
 //! - **Work.** At each key or item, the pass looks once at each path that
@@ -38,7 +42,7 @@ pub(super) enum Want {
 }
 
 /// What one path found.
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(super) enum Found {
     /// The value, with its type.
     Value(JsonValue),
@@ -100,6 +104,8 @@ pub(super) fn read(body: &[u8], wants: &[(&JsonPath, Want)]) -> Result<Vec<Found
 thread_local! {
     /// How many times this thread has called [`read`].
     static READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many [`Found::Value`]s this thread has built.
+    static BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// How many times this thread has called [`read`], so a test can count the
@@ -107,6 +113,13 @@ thread_local! {
 #[cfg(test)]
 pub(super) fn reads() -> usize {
     READS.with(std::cell::Cell::get)
+}
+
+/// How many [`Found::Value`]s this thread has built, so a test can count the
+/// copies one step makes.
+#[cfg(test)]
+pub(super) fn built() -> usize {
+    BUILT.with(std::cell::Cell::get)
 }
 
 /// What `want` gets of the value whose text is `text`, which the pass
@@ -133,7 +146,11 @@ fn keep(text: &str, limit: u64) -> Found {
         return Found::TooLarge;
     }
     match build(&mut Cursor { text, at: 0 }) {
-        Ok(value) => Found::Value(value),
+        Ok(value) => {
+            #[cfg(test)]
+            BUILT.with(|built| built.set(built.get() + 1));
+            Found::Value(value)
+        }
         Err(Unkeepable) => Found::Unkeepable,
     }
 }
