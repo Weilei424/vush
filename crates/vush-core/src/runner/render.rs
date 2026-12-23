@@ -1006,6 +1006,22 @@ mod tests {
         });
     }
 
+    /// The same for the other two appends: an encoded value's and a literal's.
+    /// Each template's second piece doesn't fit.
+    #[test]
+    fn no_encoded_or_literal_piece_grows_past_the_budget() {
+        with_values(&[("x", s("abcdef"))], |values| {
+            take_longest();
+            let got = path(&tpl("${x}${x}"), values, &mut Budget::of(10));
+            assert_eq!(got, Err(Unset));
+            assert_eq!(take_longest(), 6);
+
+            let got = path(&tpl("${x}ghijkl"), values, &mut Budget::of(10));
+            assert_eq!(got, Err(Unset));
+            assert_eq!(take_longest(), 6);
+        });
+    }
+
     /// A whole reference that doesn't fit is refused before its value is
     /// copied. One that fits shows the copy is counted.
     #[test]
