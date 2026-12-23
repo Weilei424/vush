@@ -821,22 +821,41 @@ mod tests {
         }
     }
 
-    /// 32,000 references before the path: [`url`] looks at each byte of its
-    /// text once, and at most two again for each reference.
+    /// 32,000 references before the path, after the `://` and before any:
+    /// [`url`] looks at each byte of its text once, and at most two again for
+    /// each reference.
     #[test]
     fn a_url_with_many_references_in_its_authority_is_scanned_once() {
         const REFERENCES: usize = 32_000;
-        let authority = "${z}".repeat(REFERENCES);
-        let template = tpl(&format!("http://h:{authority}/p/${{z}}/${{x}}"));
-        with_values(&[("z", s("0")), ("x", s("a/b"))], |values| {
-            take_scanned();
-            let got = url(&template, values, &mut Budget::new()).unwrap();
-            let scanned = take_scanned();
-            let want = format!("http://h:{}/p/0/a%2Fb", "0".repeat(REFERENCES));
-            assert!(got == want, "the filled URL differs");
-            let bound = got.len() + 2 * (REFERENCES + 2);
-            assert!(scanned <= bound, "{scanned} bytes scanned, over {bound}");
-        });
+        let many = "${z}".repeat(REFERENCES);
+        let filled = "h".repeat(REFERENCES);
+        // Each template, its text once filled, and the bytes of that text up
+        // to where the path's last reference goes, all of which are looked at.
+        let rows = [
+            (
+                format!("http://h:{many}/p/${{z}}/${{x}}"),
+                format!("http://h:{filled}/p/h/a%2Fb"),
+                "http://h:".len() + REFERENCES + "/p/".len(),
+            ),
+            // The `://` arrives only after all of them.
+            (
+                format!("{many}://h/p/${{x}}"),
+                format!("{filled}://h/p/a%2Fb"),
+                REFERENCES + "://h/p/".len(),
+            ),
+        ];
+        for (template, want, least) in rows {
+            let template = tpl(&template);
+            with_values(&[("z", s("h")), ("x", s("a/b"))], |values| {
+                take_scanned();
+                let got = url(&template, values, &mut Budget::new()).unwrap();
+                let scanned = take_scanned();
+                assert!(got == want, "the filled URL differs");
+                assert!(scanned >= least, "{scanned} bytes scanned, under {least}");
+                let most = got.len() + 2 * (REFERENCES + 2);
+                assert!(scanned <= most, "{scanned} bytes scanned, over {most}");
+            });
+        }
     }
 
     #[test]
