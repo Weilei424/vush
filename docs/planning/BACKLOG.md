@@ -699,7 +699,7 @@
     - A step copies no extracted value until all its extractions pass. Its checks handed `extract` a copy of a repeated path's result for every extraction but the last, so a header extraction that then failed wasted them all: Codex measured 64 copies of a 64 KiB list at 66.3 MiB and 28.7 ms, past a 20 ms hook. `extract` now judges every extraction first. A test counts no copies with the missing header first or last, and 63 for 64 extractions that pass.
     - A stored value is vetted once per fill. Each whole `${x}` a comparison named walked the stored value for its depth and its numbers, so 2,048 checks naming one 64 KiB list took 198 ms to prepare, past a 100 ms hook. The fill budget remembers what it vetted, and is dropped before the step changes any value. Tests count one walk in a step's checks and in an `if`.
     - Found while reviewing that fix: a repeated comparison is judged once. In one step's checks or one `when`, `equals` and `not_equals` against the same stored value, and `contains` with the same text, are worked out once for the same value and remembered. The memo copies no text: a step's checks lend theirs, and a `when` hands over the text it filled, which its fill cap already counted. Tests count one comparison for 2,048 in a step and in an `if`.
-  - [ ] CI green on all four runners on the fixes from both reviews after the user pushes.
+  - [x] CI green on all four runners on the fixes from both reviews after the user pushes. Run 51450418545 on `7f915bf`, 2026-12-23, covering every fix through Codex's second review of Phase 3.
 
 ## Phase 4 Execution Checklist — Stateful VUs and closed scheduling
 
