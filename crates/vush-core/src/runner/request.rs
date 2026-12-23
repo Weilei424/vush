@@ -60,8 +60,8 @@ pub(super) async fn run_request<E: HttpExecutor, T: Timer>(
     deadline: Option<Instant>,
 ) -> (Option<StepRecord>, Option<StepFailure>) {
     let (session, values) = state.split();
-    let mut budget = Budget::new();
-    let Ok((request, checks)) = build(step, settings.base_url, &values, &mut budget) else {
+    // The budget is a temporary, gone before any store changes.
+    let Ok((request, checks)) = build(step, settings.base_url, &values, &mut Budget::new()) else {
         let failed = Err(StepFailure::UnsetVariable);
         return (None, write_or_clear(state.store, &step.extract, failed));
     };
