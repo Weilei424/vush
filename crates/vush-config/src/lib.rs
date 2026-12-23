@@ -110,6 +110,7 @@ pub fn parse(text: &str, format: Format) -> Result<WorkloadPlan, Vec<ConfigError
                         | PlanErrorKind::TooManyCookies
                         | PlanErrorKind::ResponseSizeTooLarge
                         | PlanErrorKind::TooManyHeaders
+                        | PlanErrorKind::TooManyUsers
                         | PlanErrorKind::RetryNeedsOptIn
                         | PlanErrorKind::StatusOutOfRange
                         | PlanErrorKind::EmptyStatus
