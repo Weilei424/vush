@@ -79,13 +79,18 @@ fn json(
 /// The result of `found` at each of `places`, in their order. Where a place
 /// repeats, its last use takes the result and each one before it gets a clone,
 /// which `max_variable_size` bounds, since an extraction's result is read with
-/// that limit.
+/// that limit. Counting each place's uses first keeps this linear in the
+/// number of `places`.
 pub(super) fn hand_out(mut found: Vec<Found>, places: &[usize]) -> Vec<Found> {
+    let mut uses = vec![0_usize; found.len()];
+    for &at in places {
+        uses[at] += 1;
+    }
     places
         .iter()
-        .enumerate()
-        .map(|(i, &at)| {
-            if places[i + 1..].contains(&at) {
+        .map(|&at| {
+            uses[at] -= 1;
+            if uses[at] > 0 {
                 found[at].clone()
             } else {
                 std::mem::replace(&mut found[at], Found::Missing)
