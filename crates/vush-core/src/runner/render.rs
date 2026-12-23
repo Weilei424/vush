@@ -184,14 +184,16 @@ pub(super) fn path(
 /// For a request's `url` and the plan's `base_url`. A value goes in as
 /// written until the URL's path, query or fragment has started, at a `/`,
 /// `\`, `?` or `#` after its `://`, and is percent-encoded from there on.
-/// Each piece counts toward `budget` by the bytes it appends.
+/// Each piece counts toward `budget` by the bytes it appends. It looks for
+/// that start in each byte once, however many references there are.
 pub(super) fn url(
     template: &Template,
     values: &Values<'_>,
     budget: &mut Budget,
 ) -> Result<String, Unset> {
+    let mut authority = Authority::default();
     fill(template, values, Weigh::Bytes, budget, |_, so_far| {
-        !past_authority(so_far)
+        !authority.has_ended(so_far)
     })
 }
 
@@ -282,12 +284,27 @@ thread_local! {
     /// The bytes, as written, of the values whole `json` references have
     /// copied on this thread.
     static CLONED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// The bytes [`url`] has looked at on this thread, to see whether its
+    /// authority has ended.
+    static SCANNED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Records that [`fill`]'s text is `len` bytes long.
 #[cfg(test)]
 fn note_filled(len: usize) {
     LONGEST.with(|longest| longest.set(longest.get().max(len)));
+}
+
+/// Records that [`url`] looked at `len` more bytes of its text.
+#[cfg(test)]
+fn note_scanned(len: usize) {
+    SCANNED.with(|scanned| scanned.set(scanned.get() + len));
+}
+
+/// The bytes [`url`] has looked at on this thread since the last call.
+#[cfg(test)]
+fn take_scanned() -> usize {
+    SCANNED.with(|scanned| scanned.replace(0))
 }
 
 /// Records that a whole `json` reference copies `value`.
@@ -388,7 +405,7 @@ fn fill(
     values: &Values<'_>,
     weigh: Weigh,
     budget: &mut Budget,
-    as_written: impl Fn(usize, &str) -> bool,
+    mut as_written: impl FnMut(usize, &str) -> bool,
 ) -> Result<String, Unset> {
     let mut out = String::new();
     for (index, part) in template.parts().iter().enumerate() {
@@ -440,9 +457,56 @@ fn value_text<'v>(value: &'v JsonValue, budget: &mut Budget) -> Result<(Cow<'v, 
     }
 }
 
-/// Whether the path, query or fragment of the URL that starts with `so_far`
-/// has started: a `/`, `\`, `?` or `#` follows its `://`. The URL parser
-/// reads `\` as `/` in an `http` or `https` URL, so it starts the path too.
+/// How far [`url`] has looked through its text for the end of the URL's
+/// authority, so that each call looks only at what was appended since the
+/// last one.
+#[derive(Default)]
+struct Authority {
+    /// The bytes of the text looked at.
+    scanned: usize,
+    /// Whether the first `://` is among them.
+    scheme: bool,
+    /// Whether a `/`, `\`, `?` or `#` follows it.
+    ended: bool,
+}
+
+impl Authority {
+    /// Whether the path, query or fragment of the URL that starts with
+    /// `so_far` has started: a `/`, `\`, `?` or `#` follows its first `://`.
+    /// The URL parser reads `\` as `/` in an `http` or `https` URL, so it
+    /// starts the path too. Each call's `so_far` must begin with the last
+    /// one's.
+    fn has_ended(&mut self, so_far: &str) -> bool {
+        if self.ended {
+            return true;
+        }
+        let bytes = so_far.as_bytes();
+        let mut from = self.scanned;
+        self.scanned = bytes.len();
+        if !self.scheme {
+            // A `://` may have begun in the last two bytes looked at.
+            let start = from.saturating_sub(2);
+            let found = bytes[start..].windows(3).position(|w| w == b"://");
+            let Some(at) = found else {
+                #[cfg(test)]
+                note_scanned(bytes.len() - start);
+                return false;
+            };
+            self.scheme = true;
+            from = start + at + 3;
+            #[cfg(test)]
+            note_scanned(from - start);
+        }
+        let rest = &bytes[from..];
+        #[cfg(test)]
+        note_scanned(rest.len());
+        self.ended = rest.iter().any(|byte| b"/\\?#".contains(byte));
+        self.ended
+    }
+}
+
+/// The rule [`Authority`] keeps, judged on the whole text at once.
+#[cfg(test)]
 fn past_authority(so_far: &str) -> bool {
     so_far
         .split_once("://")
@@ -683,6 +747,96 @@ mod tests {
                 );
             });
         }
+    }
+
+    /// However a URL's text is cut into literal parts and references, [`url`]
+    /// fills it as judging the whole text before each reference does.
+    #[test]
+    fn a_url_cut_into_parts_is_judged_as_its_whole_text_is() {
+        let texts = [
+            "http://h:80/p?q#f",
+            r"https://a\b/c",
+            "http:/x://y/z",
+            "http://h?x",
+            "http://h#x",
+            "http://user",
+            r"h/p?q#f\g:/h",
+            "a/b?c://h/d",
+        ];
+        for text in texts {
+            // Three pieces cut anywhere, so a `://` also falls across two
+            // or three of them, and one piece per byte.
+            let mut cuts = vec![(0..=text.len()).collect::<Vec<_>>()];
+            for i in 0..=text.len() {
+                for j in i..=text.len() {
+                    cuts.push(vec![0, i, j, text.len()]);
+                }
+            }
+            for cut in cuts {
+                let pieces: Vec<_> = cut.windows(2).map(|w| &text[w[0]..w[1]]).collect();
+                // Which pieces are references: each choice for three, and
+                // every other one, from either start, for more.
+                let choices: Vec<Vec<bool>> = if pieces.len() == 3 {
+                    (0..8)
+                        .map(|mask| (0..3).map(|i| mask & (1 << i) != 0).collect())
+                        .collect()
+                } else {
+                    [0, 1]
+                        .map(|first| (0..pieces.len()).map(|i| i % 2 == first).collect())
+                        .into()
+                };
+                for (references, probed) in choices.iter().flat_map(|c| [(c, false), (c, true)]) {
+                    // A probe is a `%`, which shows how it was judged and
+                    // adds no delimiter.
+                    let mut user = Variables::new();
+                    user.set("p", s("%"));
+                    let mut template = String::new();
+                    for (i, (piece, reference)) in pieces.iter().zip(references).enumerate() {
+                        if *reference {
+                            let name = format!("v{i}");
+                            template.push_str(&format!("${{{name}}}"));
+                            user.set(name, s(piece));
+                        } else {
+                            template.push_str(piece);
+                        }
+                        if probed {
+                            template.push_str("${p}");
+                        }
+                    }
+                    template.push_str("${p}");
+                    let template = tpl(&template);
+                    with_user(&user, |values| {
+                        let want = fill(
+                            &template,
+                            values,
+                            Weigh::Bytes,
+                            &mut Budget::new(),
+                            |_, so_far| !past_authority(so_far),
+                        );
+                        let got = url(&template, values, &mut Budget::new());
+                        assert_eq!(got, want, "{text} {pieces:?} {references:?} {probed}");
+                    });
+                }
+            }
+        }
+    }
+
+    /// 32,000 references before the path: [`url`] looks at each byte of its
+    /// text once, and at most two again for each reference.
+    #[test]
+    fn a_url_with_many_references_in_its_authority_is_scanned_once() {
+        const REFERENCES: usize = 32_000;
+        let authority = "${z}".repeat(REFERENCES);
+        let template = tpl(&format!("http://h:{authority}/p/${{z}}/${{x}}"));
+        with_values(&[("z", s("0")), ("x", s("a/b"))], |values| {
+            take_scanned();
+            let got = url(&template, values, &mut Budget::new()).unwrap();
+            let scanned = take_scanned();
+            let want = format!("http://h:{}/p/0/a%2Fb", "0".repeat(REFERENCES));
+            assert!(got == want, "the filled URL differs");
+            let bound = got.len() + 2 * (REFERENCES + 2);
+            assert!(scanned <= bound, "{scanned} bytes scanned, over {bound}");
+        });
     }
 
     #[test]
