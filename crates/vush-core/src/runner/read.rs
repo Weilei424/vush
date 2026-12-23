@@ -28,7 +28,7 @@ use crate::plan::{JsonNumber, JsonPath, JsonPathSegment};
 use crate::protocol::{JsonValue, MAX_JSON_DEPTH};
 
 /// What a read wants at one path.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum Want {
     /// The value, if its text is at most this many bytes as sent: an
     /// extraction.
