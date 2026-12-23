@@ -13,6 +13,7 @@ use super::super::step::{
 };
 use super::super::template::{Template, TemplatePart};
 use super::super::value::{ByteSize, JsonNumber, MAX_DURATION, Rate};
+use super::super::workload::Scenario;
 use super::{At, push};
 
 /// Checks a duration at `at`: it may not be above [`MAX_DURATION`], and when
@@ -181,6 +182,17 @@ fn fixed_rate(rate: Rate, at: &At<'_>, errors: &mut Vec<PlanError>) {
     if rate.count == 0 {
         push(errors, at, PlanErrorKind::ZeroRate);
     }
+}
+
+/// The index of the first scenario where the peak user counts, added up in
+/// order, pass the most user numbers there are.
+pub(super) fn first_past_user_limit(scenarios: &[Scenario]) -> Option<usize> {
+    let mut total = 0_u64;
+    scenarios.iter().position(|scenario| {
+        // Saturating, so no list of scenarios can overflow the total.
+        total = total.saturating_add(u64::from(scenario.load.peak_users()));
+        total > u64::from(u32::MAX)
+    })
 }
 
 /// Checks a load model, whose own place is `at`.
