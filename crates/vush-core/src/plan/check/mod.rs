@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use super::error::{MAX_PLAN_ERRORS, PathSegment, PlanError, PlanErrorKind, PlanPath};
 use super::step::{
-    Body, Comparison, Condition, JsonTemplate, RequestStep, RequestTarget, Scalar, Step,
+    Body, Comparison, Condition, Extraction, JsonTemplate, RequestStep, RequestTarget, Scalar, Step,
 };
 use super::template::Template;
 use super::threshold::{BoundOp, Threshold, ThresholdCheck};
@@ -84,14 +84,16 @@ pub(super) fn push(errors: &mut Vec<PlanError>, at: &At<'_>, kind: PlanErrorKind
 }
 
 /// What the walk carries down: the `http.timeout` that requests inherit,
-/// whether there is a `base_url`, where references are read, and the names
-/// each list's `extract`s set.
+/// whether there is a `base_url`, where references are read, the names each
+/// list's `extract`s set, and the scenario's `extract` entry that goes past
+/// its `max_variables`.
 #[derive(Clone, Copy)]
 struct Scope<'w> {
     request_timeout: Duration,
     has_base_url: bool,
     place: Place,
     writers: &'w Writers<'w>,
+    past_max: Option<&'w Extraction>,
 }
 
 /// Finds the problems in a draft, in plan order: `base_url`, file-level
@@ -107,6 +109,7 @@ pub(super) fn check(draft: &PlanDraft) -> Vec<PlanError> {
         has_base_url: draft.base_url.is_some(),
         place: Place::FileSetup,
         writers: &writers,
+        past_max: None,
     };
     if let Some(base_url) = &draft.base_url {
         values::url(base_url, true, &root.key("base_url"), &mut errors);
@@ -220,6 +223,7 @@ fn check_scenario<'a>(
         has_base_url: draft.base_url.is_some(),
         place: Place::User(index),
         writers,
+        past_max: vars::first_past_max_variables(scenario),
     };
     if !seen_names.insert(scenario.name.as_str()) {
         push(
@@ -285,7 +289,6 @@ fn check_scenario<'a>(
         push(errors, &steps, PlanErrorKind::NoSteps);
     }
     check_steps(&scenario.steps, &steps, scope, errors);
-    vars::user_names(scenario, at, errors);
 }
 
 /// Checks a condition, whose own place is `at`.
@@ -458,7 +461,8 @@ fn check_request(
     for (index, assertion) in request.expect.json.iter().enumerate() {
         check_comparison(&assertion.op, &json.index(index), scope, errors);
     }
-    vars::extract_names(&request.extract, &at.key("extract"), errors);
+    let extract = at.key("extract");
+    vars::extract_names(&request.extract, scope.past_max, &extract, errors);
 }
 
 /// Checks every step in a list, and the lists nested inside them.
@@ -2620,6 +2624,66 @@ mod tests {
                 PlanErrorKind::TooManyVariables
             )]
         );
+    }
+
+    /// A request step whose URL has no host.
+    fn no_host() -> Step {
+        Step::Request(Box::new(request("GET", RequestTarget::Url(tpl("http://")))))
+    }
+
+    /// The limit's error comes where the walk reaches its name, among the
+    /// scenario's other errors: the walk reads `vu_setup`, `vu_teardown` and
+    /// then `steps`, though the names count in `vu_teardown` last.
+    #[test]
+    fn max_variables_keeps_plan_order_with_other_errors() {
+        let too_many = PlanErrorKind::TooManyVariables;
+        let mut s = scenario("a");
+        s.vu_setup = vec![extracting(&["a"])];
+        s.steps = vec![no_host()];
+        assert_eq!(
+            errors(&with_max_variables(0, s)),
+            [
+                at(
+                    "scenarios[0].vu_setup[0].request.extract.a",
+                    too_many.clone()
+                ),
+                at(
+                    "scenarios[0].steps[0].request.url",
+                    PlanErrorKind::UrlNoHost
+                ),
+            ]
+        );
+
+        let mut s = scenario("a");
+        s.steps = vec![extracting(&["a"])];
+        s.vu_teardown = vec![no_host()];
+        assert_eq!(
+            errors(&with_max_variables(0, s)),
+            [
+                at(
+                    "scenarios[0].vu_teardown[0].request.url",
+                    PlanErrorKind::UrlNoHost
+                ),
+                at("scenarios[0].steps[0].request.extract.a", too_many),
+            ]
+        );
+    }
+
+    #[test]
+    fn max_variables_survives_the_error_cap() {
+        let mut s = scenario("a");
+        s.vu_setup = vec![extracting(&["a"])];
+        s.steps = (0..=MAX_PLAN_ERRORS).map(|_| no_host()).collect();
+        let found = errors(&with_max_variables(0, s));
+        assert_eq!(found.len(), MAX_PLAN_ERRORS + 1);
+        assert_eq!(
+            found[0],
+            at(
+                "scenarios[0].vu_setup[0].request.extract.a",
+                PlanErrorKind::TooManyVariables
+            )
+        );
+        assert_eq!(found[MAX_PLAN_ERRORS].1, PlanErrorKind::TooManyErrors);
     }
 
     #[test]
