@@ -22,8 +22,8 @@ pub(super) struct JsonFound {
 /// `max_variable_size`, the scenario's or, in a file hook, the file's: the
 /// most bytes a value may have, as the response sent it.
 ///
-/// Every extraction is judged before any value is built, so one that fails
-/// copies nothing.
+/// Every extraction is judged before any value is copied or any header string
+/// is built, so one that fails copies nothing.
 ///
 /// `read` holds what each `json_path` found, when the step's checks already
 /// read the body for them with [`Want::Keep`] of `limit`. With `None`, the
