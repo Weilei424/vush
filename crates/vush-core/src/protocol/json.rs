@@ -69,8 +69,10 @@ impl JsonValue {
     ///
     /// Members keep their order. Strings escape `"`, `\` and every character
     /// below U+0020, and write everything else as UTF-8. `Int` and `UInt` are
-    /// written exactly, and `Float` uses Rust's shortest round-trip
-    /// `Display`.
+    /// written exactly. A `Float` is written with the shortest digits that
+    /// read back as the same `f64`: with Rust's `Display` below 2^53, and
+    /// with an exponent from 2^53 up, so its text reads back as the same
+    /// number, not as another integer.
     ///
     /// A `Float` that is NaN or an infinity, at any depth, fails with
     /// [`Unencodable::NonFinite`], and an array or object past
@@ -157,6 +159,9 @@ pub(crate) fn escaped_len(text: &str) -> u64 {
     count.0
 }
 
+/// 2^53: a float of this magnitude or more is written with an exponent.
+const EXPONENT_FROM: f64 = 9_007_199_254_740_992.0;
+
 /// [`JsonValue::write_compact`], with `levels` the arrays and objects
 /// `value` may still nest, writing to `out`.
 fn write_within(value: &JsonValue, levels: usize, out: &mut impl Out) -> Result<(), Unencodable> {
@@ -168,6 +173,11 @@ fn write_within(value: &JsonValue, levels: usize, out: &mut impl Out) -> Result<
         JsonValue::Number(JsonNumber::UInt(n)) => out.push_str(&n.to_string()),
         JsonValue::Number(JsonNumber::Float(n)) if !n.is_finite() => {
             return Err(Unencodable::NonFinite);
+        }
+        // From 2^53 up every float is an integer, and `Display`'s digits
+        // would read back as an integer that may be another one.
+        JsonValue::Number(JsonNumber::Float(n)) if n.abs() >= EXPONENT_FROM => {
+            out.push_str(&format!("{n:e}"));
         }
         JsonValue::Number(JsonNumber::Float(n)) => out.push_str(&n.to_string()),
         JsonValue::String(text) => string(text, out),
@@ -308,7 +318,83 @@ mod tests {
         }
         let mut out = String::new();
         float(f64::MAX).write_compact(&mut out).unwrap();
-        assert_eq!(out, f64::MAX.to_string());
+        assert_eq!(out, "1.7976931348623157e308");
+    }
+
+    /// The text of the float `n`.
+    fn written(n: f64) -> String {
+        let value = JsonValue::Number(JsonNumber::Float(n));
+        let mut out = String::new();
+        value.write_compact(&mut out).unwrap();
+        assert_eq!(value.written_len(), Ok(out.len() as u64), "{n:e}");
+        out
+    }
+
+    /// A float's text reads back as the same number, by exact value.
+    #[test]
+    fn a_floats_text_reads_back_as_the_same_number() {
+        let two_53 = 9_007_199_254_740_992.0_f64;
+        let numbers = [
+            0.0,
+            -0.0,
+            1.0,
+            1.5,
+            0.1,
+            1e-7,
+            1e-300,
+            5e-324,
+            two_53 - 1.0,
+            two_53,
+            two_53 + 2.0,
+            1000000000000000128.0,
+            (1_u64 << 60) as f64,
+            1e20,
+            u64::MAX as f64,
+            f64::MAX,
+            f64::MIN,
+            -1e20,
+        ];
+        let mut changed = vec![];
+        for n in numbers {
+            let text = written(n);
+            let same = match JsonNumber::parse(&text) {
+                Some(Ok(JsonNumber::Float(back))) => back == n,
+                // An integer's text: `n` is integral and below 2^53 then, so
+                // it converts exactly.
+                Some(Ok(JsonNumber::Int(back))) => {
+                    n.fract() == 0.0 && i128::from(back) == n as i128
+                }
+                Some(Ok(JsonNumber::UInt(back))) => {
+                    n.fract() == 0.0 && i128::from(back) == n as i128
+                }
+                _ => false,
+            };
+            if !same {
+                changed.push((n, text));
+            }
+        }
+        assert!(changed.is_empty(), "{changed:?}");
+    }
+
+    /// From 2^53 up, a float is written with an exponent, and below it as
+    /// `Display` writes it.
+    #[test]
+    fn a_float_from_2_to_the_53_up_is_written_with_an_exponent() {
+        let rows = [
+            (1.0, "1"),
+            (1.5, "1.5"),
+            (9_007_199_254_740_991.0, "9007199254740991"),
+            (-9_007_199_254_740_991.0, "-9007199254740991"),
+            (9_007_199_254_740_992.0, "9.007199254740992e15"),
+            (-9_007_199_254_740_992.0, "-9.007199254740992e15"),
+            (1000000000000000128.0, "1.0000000000000001e18"),
+            (1e20, "1e20"),
+            (-1e20, "-1e20"),
+            (f64::MAX, "1.7976931348623157e308"),
+        ];
+        for (n, want) in rows {
+            assert_eq!(written(n), want);
+        }
     }
 
     /// `written_len` counts what `write_compact` writes, byte for byte, and
