@@ -241,6 +241,9 @@ pub enum PlanErrorKind {
     /// A scenario's `vu_setup`, `steps` and `vu_teardown` extract more
     /// distinct names than its `max_variables`.
     TooManyVariables,
+    /// The scenarios' peak user counts, added up in order to this scenario,
+    /// pass 4294967295, the most user numbers there are.
+    TooManyUsers,
     /// An `extract` name, or a reference's bare name, is `env`, `global`,
     /// `scenario` or `vu`.
     ReservedVariableName,
@@ -368,6 +371,9 @@ impl fmt::Display for PlanErrorKind {
             Self::NonFiniteNumber => f.write_str("a number must be finite, not NaN or infinity"),
             Self::TooManyVariables => f.write_str(
                 "a user of this scenario would hold more names than `max_variables` allows",
+            ),
+            Self::TooManyUsers => f.write_str(
+                "the peak user counts of the scenarios up to this one add up to more than 4294967295, the most user numbers there are",
             ),
             Self::InvalidVariableName => {
                 f.write_str("a variable name must match `[A-Za-z_][A-Za-z0-9_]*`")
@@ -562,5 +568,13 @@ mod tests {
             kind: PlanErrorKind::NoScenarios,
         };
         assert!(error.to_string().starts_with("scenarios: "));
+    }
+
+    #[test]
+    fn too_many_users_has_fixed_text() {
+        assert_eq!(
+            PlanErrorKind::TooManyUsers.to_string(),
+            "the peak user counts of the scenarios up to this one add up to more than 4294967295, the most user numbers there are"
+        );
     }
 }
