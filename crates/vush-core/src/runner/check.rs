@@ -8,7 +8,7 @@ use crate::protocol::JsonValue;
 use crate::protocol::http::HttpResponse;
 
 use super::compare::{Expected, Seen, holds};
-use super::extract::{extract, hand_out, json_paths};
+use super::extract::{JsonFound, extract, json_paths};
 use super::failure::StepFailure;
 use super::read::{Found, NotJson, Want, read};
 
@@ -80,8 +80,8 @@ fn body_contains(response: &HttpResponse, text: &str) -> Result<(), StepFailure>
 /// does any other body that isn't JSON, even for `exists: false`.
 ///
 /// It reads the body once, for `checks` and for each `json_path` of
-/// `extractions`, and gives what those paths found, in their order, for
-/// [`extract`]. Checks that want the same of one path share one result, and
+/// `extractions`, and gives what those paths found, for [`extract`], which
+/// copies none of it until every extraction has passed. Checks that want the same of one path share one result, and
 /// so do extractions of one path. A check keeps nothing past this call, so it
 /// copies a null, boolean, number or string whatever its size, but of a list
 /// or object only the kind. Only a check that compares a list or object in
@@ -92,7 +92,7 @@ fn json(
     checks: &[(&JsonPath, Expected<'_>)],
     extractions: &[Extraction],
     limit: u64,
-) -> Result<Vec<Found>, StepFailure> {
+) -> Result<JsonFound, StepFailure> {
     if response.truncated {
         return Err(StepFailure::Truncated);
     }
@@ -119,7 +119,8 @@ fn json(
         .zip(judged)
         .all(|((_, expected), &at)| holds(seen(&found[at]), expected));
     if all {
-        Ok(hand_out(found, taken))
+        let places = taken.to_vec();
+        Ok(JsonFound { found, places })
     } else {
         Err(StepFailure::Json)
     }
@@ -170,6 +171,7 @@ fn contains(body: &[u8], text: &str) -> bool {
 mod tests {
     use std::borrow::Cow;
 
+    use super::super::extract::take_copies;
     use super::super::read::{built, reads};
     use super::*;
     use crate::plan::{ExtractSource, JsonNumber};
@@ -439,5 +441,67 @@ mod tests {
         assert!(contains(b"", ""));
         assert!(!contains(b"ab", "abc"));
         assert!(contains(b"aaab", "aab"));
+    }
+
+    /// A body whose `a` is a list of 1,000 numbers, 64 extractions of it,
+    /// and the value each gets.
+    fn many_extractions_of_one_list() -> (HttpResponse, Vec<Extraction>, JsonValue) {
+        let a: JsonPath = "$.a".parse().unwrap();
+        let body = format!(r#"{{"a":[{}]}}"#, vec!["1"; 1_000].join(","));
+        let extractions = (0..64)
+            .map(|i| extraction(&format!("v{i}"), ExtractSource::JsonPath(a.clone())))
+            .collect();
+        let one = JsonValue::Number(JsonNumber::Int(1));
+        (
+            response(&body),
+            extractions,
+            JsonValue::Array(vec![one; 1_000]),
+        )
+    }
+
+    /// A missing header, before the extractions of the body or after them,
+    /// fails the step before any of their results is copied, whether the
+    /// checks read the body or `extract` does.
+    #[test]
+    fn a_failed_extraction_copies_nothing() {
+        let a: JsonPath = "$.a".parse().unwrap();
+        let (response, extractions, _) = many_extractions_of_one_list();
+        let missing = extraction("h", ExtractSource::Header("x".to_owned()));
+        for checked in [true, false] {
+            for at in [0, extractions.len()] {
+                let checks = Checks {
+                    body_contains: None,
+                    json: if checked {
+                        vec![(&a, Expected::Exists(true))]
+                    } else {
+                        vec![]
+                    },
+                };
+                let mut extractions = extractions.clone();
+                extractions.insert(at, missing.clone());
+                take_copies();
+                let judged = judge(&response, &checks, &extractions, 65_536);
+                assert_eq!(judged, Err(StepFailure::Extract));
+                assert_eq!(take_copies(), 0, "checked: {checked}, header at {at}");
+            }
+        }
+    }
+
+    /// Extractions that all pass each get the value: every one but the last
+    /// gets a copy.
+    #[test]
+    fn extractions_of_one_path_copy_it_for_all_but_one() {
+        let a: JsonPath = "$.a".parse().unwrap();
+        let (response, extractions, list) = many_extractions_of_one_list();
+        for json in [vec![], vec![(&a, Expected::Exists(true))]] {
+            let checks = Checks {
+                body_contains: None,
+                json,
+            };
+            take_copies();
+            let judged = judge(&response, &checks, &extractions, 65_536);
+            assert_eq!(judged, Ok(vec![list.clone(); 64]));
+            assert_eq!(take_copies(), 63);
+        }
     }
 }
