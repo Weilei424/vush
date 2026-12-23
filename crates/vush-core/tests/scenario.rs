@@ -22,7 +22,7 @@ use vush_core::protocol::{
 };
 use vush_core::runner::{
     FileRunner, HookEnd, Iteration, IterationEnd, RunnerError, ScenarioRunner, Scopes, StepFailure,
-    StepReport, Timer, UserState, Variables, Vu,
+    StepReport, Timer, UserNumbers, UserState, Variables, Vu,
 };
 
 #[path = "scenario/bounds.rs"]
@@ -35,6 +35,8 @@ mod conditions;
 mod extraction;
 #[path = "scenario/hooks.rs"]
 mod hooks;
+#[path = "scenario/numbers.rs"]
+mod numbers;
 #[path = "scenario/variables.rs"]
 mod variables;
 
