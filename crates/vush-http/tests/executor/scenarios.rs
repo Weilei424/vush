@@ -1099,3 +1099,56 @@ async fn a_cleared_token_is_guarded_on_the_wire() {
         }
     }
 }
+
+// ---- Numbers from a response ----
+
+/// Numbers taken out of a response and sent in a `json` body arrive as the
+/// same numbers: the server sends the body back, and each echoed number
+/// equals the variable it came from.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_extracted_number_is_sent_as_the_same_number() {
+    use http_body_util::BodyExt;
+    let numbers = concat!(
+        r#"{"a":1.0,"b":1000000000000000128.0,"#,
+        r#""c":1000000000000000128,"d":1e20}"#
+    );
+    let addr = spawn_h1(move |request| async move {
+        if request.uri().path() == "/numbers" {
+            return reply(200, &[], numbers);
+        }
+        let body = request.into_body().collect().await.unwrap().to_bytes();
+        reply(200, &[], body)
+    })
+    .await;
+    let names = ["a", "b", "c", "d"];
+    let mut first = request("GET", format!("http://{addr}/numbers"));
+    first.extract = names
+        .map(|name| extract_json(name, &format!("$.{name}")))
+        .into();
+    let mut second = request("POST", format!("http://{addr}/echo"));
+    second.body = Some(Body::Json(JsonTemplate::Object(
+        names
+            .map(|name| {
+                let reference = template(&format!("${{{name}}}"));
+                (name.to_owned(), JsonTemplate::String(reference))
+            })
+            .into(),
+    )));
+    second.expect.json = names
+        .map(|name| {
+            let reference = template(&format!("${{{name}}}"));
+            assertion(
+                &format!("$.{name}"),
+                Comparison::Equals(Scalar::String(reference)),
+            )
+        })
+        .into();
+    let steps = vec![
+        Step::Request(Box::new(first)),
+        Step::Request(Box::new(second)),
+    ];
+    assert_eq!(
+        failures_of(&executor(HttpVersion::Http1), steps).await,
+        [None, None]
+    );
+}
