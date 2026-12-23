@@ -2686,6 +2686,55 @@ mod tests {
         assert_eq!(found[MAX_PLAN_ERRORS].1, PlanErrorKind::TooManyErrors);
     }
 
+    /// A request step that extracts `a` from a header with an invalid name.
+    fn bad_header() -> Step {
+        let mut r = request("GET", url());
+        r.extract = vec![Extraction {
+            var: "a".to_string(),
+            source: ExtractSource::Header("a b".to_string()),
+        }];
+        Step::Request(Box::new(r))
+    }
+
+    /// The name's own key comes before its `header`, so the limit's error
+    /// does too.
+    #[test]
+    fn max_variables_comes_before_the_extractions_header() {
+        let mut s = scenario("a");
+        s.steps = vec![bad_header()];
+        let name = "scenarios[0].steps[0].request.extract.a";
+        assert_eq!(
+            errors(&with_max_variables(0, s)),
+            [
+                at(name, PlanErrorKind::TooManyVariables),
+                at(&format!("{name}.header"), PlanErrorKind::InvalidHeaderName),
+            ]
+        );
+    }
+
+    #[test]
+    fn max_variables_takes_the_last_slot_before_the_header() {
+        let mut s = scenario("a");
+        // `vu_setup` is walked before `steps`, so these errors come first.
+        s.vu_setup = (1..MAX_PLAN_ERRORS).map(|_| no_host()).collect();
+        s.steps = vec![bad_header()];
+        let found = errors(&with_max_variables(0, s));
+        assert_eq!(found.len(), MAX_PLAN_ERRORS + 1);
+        assert!(
+            found[..MAX_PLAN_ERRORS - 1]
+                .iter()
+                .all(|(_, kind)| *kind == PlanErrorKind::UrlNoHost)
+        );
+        assert_eq!(
+            found[MAX_PLAN_ERRORS - 1],
+            at(
+                "scenarios[0].steps[0].request.extract.a",
+                PlanErrorKind::TooManyVariables
+            )
+        );
+        assert_eq!(found[MAX_PLAN_ERRORS].1, PlanErrorKind::TooManyErrors);
+    }
+
     #[test]
     fn an_invalid_or_reserved_name_doesnt_count_toward_max_variables() {
         let mut s = scenario("a");
