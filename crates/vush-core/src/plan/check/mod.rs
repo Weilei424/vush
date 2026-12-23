@@ -14,7 +14,7 @@ use super::step::{
 };
 use super::template::Template;
 use super::threshold::{BoundOp, Threshold, ThresholdCheck};
-use super::workload::{PlanDraft, Scenario};
+use super::workload::PlanDraft;
 
 use vars::{Place, Writers};
 
@@ -175,11 +175,12 @@ pub(super) fn check(draft: &PlanDraft) -> Vec<PlanError> {
         push(&mut errors, &scenarios, PlanErrorKind::NoScenarios);
     }
     let mut seen_names = HashSet::new();
-    for (index, scenario) in draft.scenarios.iter().enumerate() {
+    let users_past = values::first_past_user_limit(&draft.scenarios);
+    for index in 0..draft.scenarios.len() {
         check_scenario(
             draft,
             index,
-            scenario,
+            users_past == Some(index),
             &scenarios.index(index),
             &mut seen_names,
             &writers,
@@ -208,16 +209,18 @@ fn check_threshold(
     values::threshold_scenario(threshold.scenario.as_deref(), names, at, errors);
 }
 
-/// Checks scenario number `index`, whose own place is `at`.
+/// Checks scenario number `index`, whose own place is `at`. `users_past` says
+/// that this scenario takes the users past the most numbers there are.
 fn check_scenario<'a>(
-    draft: &PlanDraft,
+    draft: &'a PlanDraft,
     index: usize,
-    scenario: &'a Scenario,
+    users_past: bool,
     at: &At<'_>,
     seen_names: &mut HashSet<&'a str>,
     writers: &Writers<'_>,
     errors: &mut Vec<PlanError>,
 ) {
+    let scenario = &draft.scenarios[index];
     let scope = Scope {
         request_timeout: scenario.http.timeout,
         has_base_url: draft.base_url.is_some(),
@@ -233,6 +236,9 @@ fn check_scenario<'a>(
         );
     }
     values::load(&scenario.load, &at.key("load"), errors);
+    if users_past {
+        push(errors, &at.key("load"), PlanErrorKind::TooManyUsers);
+    }
     values::inherited(
         scenario.http.timeout,
         draft.http.timeout,
@@ -585,7 +591,9 @@ mod tests {
     use std::time::Duration;
 
     use super::super::error::MAX_PATH_KEY_BYTES;
-    use super::super::load::{ClosedVusLoad, LoadModel, QueuePolicy, RateSchedule};
+    use super::super::load::{
+        ClosedStop, ClosedVusLoad, LoadModel, QueuePolicy, RateSchedule, Stage,
+    };
     use super::super::settings::{HttpSettings, ResourceLimits};
     use super::super::step::{
         Comparison, Condition, Expect, ExtractSource, Extraction, IfStep, RepeatStep, StatusMatch,
@@ -595,6 +603,7 @@ mod tests {
     use super::super::template::VarRef;
     use super::super::threshold::{Bound, PercentileStat};
     use super::super::value::{ByteSize, MAX_DURATION, Rate};
+    use super::super::workload::Scenario;
     use super::testing::{draft, errors, request, scenario, tpl, wait};
     use super::*;
 
@@ -2779,5 +2788,56 @@ mod tests {
         for ok in ["GET", "PATCH", "PURGE"] {
             assert!(errors(&with_method(ok)).is_empty(), "{ok}");
         }
+    }
+
+    fn with_vus(name: &str, vus: u32) -> Scenario {
+        let mut s = scenario(name);
+        s.load = LoadModel::ClosedVus(ClosedVusLoad::Fixed {
+            vus: NonZeroU32::new(vus).unwrap(),
+            stop: ClosedStop::Duration(Duration::from_secs(1)),
+        });
+        s
+    }
+
+    fn ramp_to_u32_max(name: &str) -> Scenario {
+        let mut s = scenario(name);
+        let over = Duration::from_secs(1);
+        s.load = LoadModel::ClosedVus(ClosedVusLoad::Ramping {
+            start: 0,
+            stages: vec![Stage { to: u32::MAX, over }, Stage { to: 0, over }],
+        });
+        s
+    }
+
+    fn past_at_second() -> Vec<(String, PlanErrorKind)> {
+        vec![("scenarios[1].load".to_string(), PlanErrorKind::TooManyUsers)]
+    }
+
+    #[test]
+    fn user_peaks_may_add_up_to_u32_max() {
+        let d = draft(vec![with_vus("a", u32::MAX - 1), with_vus("b", 1)]);
+        assert_eq!(errors(&d), Vec::<(String, PlanErrorKind)>::new());
+    }
+
+    #[test]
+    fn user_peaks_past_u32_max_fail_at_that_load() {
+        let d = draft(vec![with_vus("a", u32::MAX), with_vus("b", 1)]);
+        assert_eq!(errors(&d), past_at_second());
+    }
+
+    #[test]
+    fn only_the_first_scenario_past_the_limit_is_reported() {
+        let d = draft(vec![
+            with_vus("a", u32::MAX),
+            with_vus("b", 1),
+            with_vus("c", 1),
+        ]);
+        assert_eq!(errors(&d), past_at_second());
+    }
+
+    #[test]
+    fn a_ramps_peak_counts_toward_the_total() {
+        let d = draft(vec![ramp_to_u32_max("a"), with_vus("b", 1)]);
+        assert_eq!(errors(&d), past_at_second());
     }
 }
