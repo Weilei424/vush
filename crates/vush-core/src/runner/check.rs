@@ -1,6 +1,8 @@
 //! Judging a step's response past its status: its body checks, then its
 //! `extract`.
 
+use std::collections::HashMap;
+
 use crate::plan::{Extraction, JsonPath};
 use crate::protocol::JsonValue;
 use crate::protocol::http::HttpResponse;
@@ -124,21 +126,20 @@ fn json(
 }
 
 /// Each distinct pair of `wants` once, in the order first seen, and for each
-/// of `wants` the place of its pair among them.
+/// of `wants` the place of its pair among them. A map from each pair to its
+/// place keeps this linear in the number of `wants`, however many differ.
 pub(super) fn distinct<'p>(
     wants: &[(&'p JsonPath, Want)],
 ) -> (Vec<(&'p JsonPath, Want)>, Vec<usize>) {
     let mut pairs = Vec::new();
+    let mut seen = HashMap::new();
     let places = wants
         .iter()
-        .map(|want| {
-            pairs
-                .iter()
-                .position(|pair| pair == want)
-                .unwrap_or_else(|| {
-                    pairs.push(*want);
-                    pairs.len() - 1
-                })
+        .map(|&want| {
+            *seen.entry(want).or_insert_with(|| {
+                pairs.push(want);
+                pairs.len() - 1
+            })
         })
         .collect();
     (pairs, places)
@@ -353,6 +354,60 @@ mod tests {
             let judged = judge(&response(r#"{"a":"x"}"#), &checks, &extractions, 64);
             assert_eq!(judged, Ok(vec![x.clone(), x.clone()]));
             assert_eq!(built() - before, copies);
+        }
+    }
+
+    /// Many checks and extractions on distinct paths, some of them repeated,
+    /// each get their own path's value, in order. The body groups its values,
+    /// so that the read itself stays quick with this many paths.
+    #[test]
+    fn a_large_list_of_paths_gets_each_paths_own_value() {
+        const GROUPS: i64 = 200;
+        const SIZE: i64 = 100;
+        const PATHS: i64 = GROUPS * SIZE;
+        let paths: Vec<JsonPath> = (0..PATHS)
+            .map(|i| format!("$.g{}.k{}", i / SIZE, i % SIZE).parse().unwrap())
+            .collect();
+        let groups: Vec<String> = (0..GROUPS)
+            .map(|group| {
+                let members: Vec<String> = (0..SIZE)
+                    .map(|key| format!(r#""k{key}":{}"#, group * SIZE + key))
+                    .collect();
+                format!(r#""g{group}":{{{}}}"#, members.join(","))
+            })
+            .collect();
+        let response = response(&format!("{{{}}}", groups.join(",")));
+        // Every path once, then every seventh again, from the last back.
+        let order: Vec<i64> = (0..PATHS).chain((0..PATHS).rev().step_by(7)).collect();
+        let number = |i| JsonValue::Number(JsonNumber::Int(i));
+        let extractions: Vec<Extraction> = order
+            .iter()
+            .map(|&i| {
+                let path = paths[i as usize].clone();
+                extraction(&format!("v{i}"), ExtractSource::JsonPath(path))
+            })
+            .collect();
+        let values: Vec<JsonValue> = order.iter().map(|&i| number(i)).collect();
+        let each_equals = || {
+            order
+                .iter()
+                .map(|&i| {
+                    let expected = Expected::Equals(Cow::Owned(number(i)));
+                    (&paths[i as usize], expected)
+                })
+                .collect()
+        };
+        // With no JSON check `extract` reads, and with one `json` does, where
+        // a path's checks want their own copy of its value.
+        for (json, copies) in [(vec![], 1), (each_equals(), 2)] {
+            let checks = Checks {
+                body_contains: None,
+                json,
+            };
+            let before = built();
+            let judged = judge(&response, &checks, &extractions, 64);
+            assert_eq!(judged.as_ref(), Ok(&values));
+            assert_eq!(built() - before, copies * PATHS as usize);
         }
     }
 
