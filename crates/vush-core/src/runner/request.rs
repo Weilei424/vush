@@ -238,6 +238,7 @@ mod tests {
     use super::*;
     use crate::plan::{Comparison, Expect, JsonAssertion, JsonNumber, JsonTemplate, Scalar};
     use crate::runner::inputs::{Scopes, Vu};
+    use crate::runner::render::take_vetted;
 
     fn tpl(text: &str) -> Template {
         text.parse().unwrap()
@@ -400,5 +401,18 @@ mod tests {
         });
         assert_eq!(left_after(&both, None, 14), Err(Unset));
         assert_eq!(left_after(&both, None, 15), Ok(0));
+    }
+
+    /// A step's checks that all name one stored list walk it once to vet it.
+    #[test]
+    fn a_stored_value_named_by_many_checks_is_vetted_once() {
+        let check = || JsonAssertion {
+            path: "$.a".parse().unwrap(),
+            op: Comparison::Equals(Scalar::String(tpl("${list}"))),
+        };
+        let step = step(|r| r.expect.json = (0..2_048).map(|_| check()).collect());
+        take_vetted();
+        assert!(left_after(&step, None, 9).is_ok());
+        assert_eq!(take_vetted(), 1);
     }
 }
