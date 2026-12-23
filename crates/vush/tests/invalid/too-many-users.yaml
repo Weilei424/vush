@@ -1,0 +1,12 @@
+# user numbers past 4294967295
+schema_version: 1
+name: broken
+scenarios:
+  - name: big
+    load: { model: closed_vus, vus: 4294967295, iterations: 1 }
+    steps:
+      - request: { method: GET, url: "http://localhost:8080/" }
+  - name: one_more
+    load: { model: iteration_rate, rate: 1/s, duration: 1m, max_vus: 1 }
+    steps:
+      - request: { method: GET, url: "http://localhost:8080/" }
