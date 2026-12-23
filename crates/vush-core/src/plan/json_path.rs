@@ -13,7 +13,7 @@ fn is_name_char(c: char) -> bool {
 }
 
 /// One step of a [`JsonPath`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum JsonPathSegment {
     /// `.name`: an object field.
     Field(String),
@@ -24,7 +24,7 @@ pub enum JsonPathSegment {
 /// A path into a JSON document.
 ///
 /// `$` alone is the whole document.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct JsonPath {
     segments: Vec<JsonPathSegment>,
 }
