@@ -1,6 +1,6 @@
 # Backlog — Vush
 
-> **Status:** MVP planning baseline, 2026-11-01. Phase 0 complete 2026-11-01 (CI green on all four targets); Phase 1 complete 2026-11-11 (CI green on all four targets); Phase 2 complete 2026-12-12 (CI green on all four targets); Phases 3–8 remain baseline planning. `IMPLEMENTATION_PLAN.md` defines phase goals and acceptance criteria; `ARCHITECTURE_NOTES.md` is the architecture reference. This is a phase/task checklist, **not** a substitute for phase-specific design specs/plans.
+> **Status:** MVP planning baseline, 2026-11-01. Phase 0 complete 2026-11-01 (CI green on all four targets); Phase 1 complete 2026-11-11 (CI green on all four targets); Phase 2 complete 2026-12-12 (CI green on all four targets); Phase 3 complete 2026-12-23 (CI green on all four targets); Phases 4–8 remain baseline planning. `IMPLEMENTATION_PLAN.md` defines phase goals and acceptance criteria; `ARCHITECTURE_NOTES.md` is the architecture reference. This is a phase/task checklist, **not** a substitute for phase-specific design specs/plans.
 
 ## Status legend
 
@@ -655,7 +655,7 @@
     - The yield proof runs the spec's 1,000 `repeat` rounds, where it ran 100. It counts 62 yields, one after every 16th started step.
     - Wording: in the schema and in `run_setup`'s docs, a step that ends past `hook_timeout` ends the run as `deadline`, unless it is a required step that failed on its own. That step ends the run with its own failure, as under a `repeat`'s `deadline`. A test pins it with an `invalid_request` that comes back past the limit. Required, the run ends as `no_response`. Optional, it ends as `deadline`.
   - [x] CI green on all four runners after the user pushes (plan Task 5). Run 50918153540 on `eb177d7`, 2026-12-21, covering every fix through Codex's second review.
-- [ ] P3.6 Enforce body, variable, loop and hook bounds; test auth-flow and failing-flow cases (design approved 2026-12-21). Enforcing `max_variable_size` moved to P3.2 on 2026-12-16.
+- [x] P3.6 Enforce body, variable, loop and hook bounds; test auth-flow and failing-flow cases (design approved 2026-12-21, finished 2026-12-23). Enforcing `max_variable_size` moved to P3.2 on 2026-12-16.
   - Spec: `docs/superpowers/specs/2026-12-21-phase-3-6-bounds-and-flow-design.md` · Plan: `docs/superpowers/plans/2026-12-21-phase-3-6-bounds-and-flow.md` (local only).
   - Decided 2026-12-21:
     - **What a step fills in is capped while running.** A request step, its request and checks together, fills in at most 64 MiB from its templates (`MAX_FILLED_SIZE`). An `if` gets its own 64 MiB for its `when`. The cap is checked before each copy. Going over fails the step as `unset_variable`, and nothing is sent. A worst case worked out by `vush validate` was dropped: a written value can be about 60 times its size in the response (`1e308` becomes 309 digits), so that check would refuse ordinary files.
@@ -681,7 +681,17 @@
   - [x] The shop flow example, run on the real executor (plan Task 4).
     - The example runs `iterations: 2` per user.
   - [x] Documents (plan Task 5).
-  - [ ] CI green on all four runners after the user pushes (plan Task 6).
+  - [x] Fixes from the final review (2026-12-22, on `8694592`):
+    - The docs said what a step fills in never takes more memory than the cap. The cap counts JSON as written, and a whole `${x}` copied into a `json` body is held as a tree that can take up to about 16 times that. The schema, the architecture notes and `render.rs` now say so, and P4.5 measures it and removes the copy.
+    - A proof the spec requires: a piece the cap refuses is never built. Test-only counters record the longest text a fill builds and the bytes whole references copy, so a fill that copied before it took from the cap would fail.
+    - Tests: shared reads keep their places when a path repeats between others (`a`, `b`, `a`), a check that only looks and one that compares in full on one path stay separate, a reserved name doesn't count toward `max_variables`, the closed cart runs its `else`, and the schema's 64 MiB matches `MAX_FILLED_SIZE`.
+    - Wording in the step record, the read counter and the shared reads.
+  - [x] Fixes from Codex's review (2026-12-23, on `99b1238`):
+    - Shared reads are found in linear time. Finding a step's distinct reads and handing them out each scanned a list, so 16,000 checks on one step took 338.6 ms, where P3.5 took 0.69 ms, and a hook with a 100 ms limit timed out. A map finds them now, and the same run takes 3.96 ms. A test with 20,000 checks pins the answers.
+    - `max_variables`' error comes in plan order. It was pushed after the scenario's whole walk, so 100 earlier errors could drop it. The name past the limit is now found before the walk, in the counting order, and its error is pushed when the walk reaches it.
+    - The closed cart's test counts its waits on a recording clock, four of 100 ms, and a normal run's, none. It measured wall time, which could pass with the waits skipped.
+  - [x] Fix from Codex's second review (2026-12-23, on `135b091`): an extraction's header error came before its `max_variables` error, so at the error cap the header error could take the last slot. The `max_variables` error now comes right after the name's own check. Tests pin both errors on one extraction, and the error as the 100th, followed by the cap's.
+  - [x] CI green on all four runners after the user pushes (plan Task 6). Run 51411321172 on `0d5ebed`, 2026-12-23, covering every fix through Codex's second review. Phase 3 is marked complete here, in `IMPLEMENTATION_PLAN.md` and in `ARCHITECTURE_NOTES.md`.
 
 ## Phase 4 Execution Checklist — Stateful VUs and closed scheduling
 
@@ -746,6 +756,9 @@
   - From P2.4: the jar's `mark_used` compares every picked ID with every stored cookie (about 9M compares at the 3000 cap when all match). `self.cookies` is sorted by creation number, so sorting the IDs and using `binary_search` would make it near-linear. Measure first.
   - From P2.7:
     - Each HTTP/1.1 attempt hands hyper a shaped copy of the request (a `HeaderMap` clone and a `Bytes` clone), under `http1` too, where a hop can't move to HTTP/2, and `h2_request` copies the head too. Measure before changing either.
+  - From P3.6:
+    - The JSON reader's work grows with the body's length times the number of distinct paths a step reads (`runner/read.rs`). Measure whether many paths on large bodies need an index.
+    - A `json` body's literal pieces are measured for the fill cap on every build, so their numbers are written twice. Their size could be worked out once, when the plan is built. Measure first.
 - [ ] P7.6 Publish baseline conditions, numerical budgets and known limits, without unsupported superiority claims.
 
 ## Phase 8 Execution Checklist — MVP release
@@ -753,6 +766,7 @@
 - [ ] P8.1 Document config schema, flow and hook semantics, three load models, timeouts, limits and threshold behavior.
 - [ ] P8.2 Add Linux/macOS release builds, Linux Docker packaging and CI examples.
 - [ ] P8.3 Validate graceful signal behavior, secret redaction, container permissions and errors.
+  - From P3.6: `vush validate` passes a literal URL whose host is empty before a port (`http://:8080/x`), which fails only when sent. Refusing it needs a rule of its own, since `http://:pw@h` has a host.
 - [ ] P8.4 Run full cross-platform smoke/e2e/benchmark regression and resolve release blockers.
 - [ ] P8.5 Publish MVP release notes, supported platform matrix and result JSON compatibility policy.
 
