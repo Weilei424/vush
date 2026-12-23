@@ -703,10 +703,19 @@
 
 ## Phase 4 Execution Checklist — Stateful VUs and closed scheduling
 
-- [ ] P4.1 Implement VU lifecycle/ownership; one iteration at a time; persistent state by default.
-  - From P3.1: each user gets one `UserState` and one `Vu`, and a loop that calls `ScenarioRunner::run_iteration`. Decide whether user numbers are unique per scenario or per run, whether a retired user's number comes back, and what `vu.iteration` is in `vu_setup` and `vu_teardown`.
+- [ ] P4.1 Implement VU lifecycle/ownership; one iteration at a time; persistent state by default. (design approved 2026-12-23)
+  - From P3.1: each user gets one `UserState` and one `Vu`, and a loop that calls `ScenarioRunner::run_iteration`. Decide whether user numbers are unique per scenario or per run, whether a retired user's number comes back, and what `vu.iteration` is in `vu_setup` and `vu_teardown`. Decided below.
+  - Decisions: user numbers are unique across the run, in blocks by scenario order (each block holds its scenario's peak user count), and a retired number is reused, the lowest free first. `vu.iteration` is 0 in `vu_setup`, and in `vu_teardown` the number of iterations the user started. `iterations: N` counts every iteration the user starts, failed or cancelled ones too. A user lives in core with no runtime, and P4.1 runs `persist` only.
+  - [ ] `vush_core::runner::User`: owns its number, its count of started iterations and its `UserState`. `run_iteration` counts an iteration as it starts (the count stops at `u64::MAX`), and `&mut self` means one iteration at a time. `Shared` carries the runner, executor, timer and scopes a scenario's users share.
+  - [ ] `User::run_closed`: checks its limit, then a `Stop`, before each iteration; lets a running iteration finish; hands each ending to an `IterationSink`; yields once after every iteration. Ends as `LoopEnd::Limit` or `LoopEnd::Stopped`.
+  - [ ] `LoadModel::peak_users` and `UserNumbers`, one table per scenario: `take` gives the lowest free number in the block, `give_back` frees one, and a bad give-back changes nothing. Memory follows the users that existed, never the block.
+  - [ ] `vush validate` refuses a file whose peak user counts add up past 4,294,967,295, at the first scenario's `load` that passes it (`TooManyUsers`), with a golden CLI fixture.
+  - [ ] The shop flow on the real executor runs each user through `UserNumbers` and `User::run_closed`, with every expectation unchanged.
+  - [ ] Schema doc: user numbers, `vu.iteration` in the user hooks, the new check, and what `iterations` counts. `ARCHITECTURE_NOTES.md` §4.4: users and their numbering.
+  - [ ] CI green on all four runners after the user pushes.
 - [ ] P4.2 Implement fixed and ramping VU schedules; avoid one OS thread per VU.
   - Decide a ceiling on VU counts from measurements. P1.3 sets none.
+  - From P4.1: spawn users with `User::run_closed`, take their numbers from each scenario's `UserNumbers`, and build each user's `Stop` from the schedule. Decide what a duration stop does to an iteration that is running: P4.1's loop lets it finish, and only dropping its future cuts it short.
 - [ ] P4.3 Add configurable per-iteration state reset and shared/scenario/VU connection scope.
   - From P2.4: `reset_each_iteration` restores a clone of the session taken after `vu_setup`. A clone has its own cookie jar.
   - From P2.7: the pool's sweep task outlives its pool by up to 90 s, because it sleeps first and sees the pool gone only at its next tick. Under `pool: vu`, each session's pool starts its own sweep task, where hyper-util's idle task exited when its pool was dropped. Decide whether the sweep should stop with its pool when per-VU pools arrive.
@@ -714,8 +723,10 @@
   - From P3.4: `vu_setup` and `vu_teardown` may hold `if`, judged against the user's variables at that moment.
   - From P3.5: number `vu_setup` and `vu_teardown` after a scenario's `teardown`, and run them on the same walk with the user's session and variables.
   - From P3.6: move `examples/shop.yaml`'s login from `steps` into `vu_setup`.
+  - From P4.1: run `vu_setup` with `vu.iteration` 0 and `vu_teardown` with `User::iterations()`, and give a retiring user's number back to `UserNumbers` once its `vu_teardown` ends.
 - [ ] P4.5 Verify isolation under concurrency, memory bounds and closed-loop semantics.
   - From P3.6: the fill cap counts JSON as written, so a whole `${x}` copied into a `json` body can hold a tree up to about 16 times that. P4.5 measures this and removes the copy, by sending pre-written bytes or sharing stored values (a protocol change).
+  - From P4.1: P4.1 tests two users interleaved on one executor. P4.5 tests many users at once on a runtime.
 - [ ] P4.6 Run the file-level and scenario hooks around the users, in P3.5's order and with its failure policy.
   - From P3.5: lend the store the file `setup` filled to every scenario's hooks and users, and each scenario's store to its users, read only. Run a teardown once its setup started. Give each hook its scope's executor: `Executors::file()` for a `FileRunner`, `Executors::scenario(index)` for a scenario's hooks.
   - From P3.6: the test-only driver in `crates/vush-http/tests/executor/flows.rs` stands in for the coordinator. Run the shop flow through the coordinator instead.
