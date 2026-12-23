@@ -1,11 +1,12 @@
 //! Judging an `if` step's `when` against the values of an iteration or
 //! a hook run.
 
+use std::borrow::Cow;
 use std::slice;
 
 use crate::plan::{Comparison, Condition, VarRef};
 
-use super::compare::{Expected, Seen, holds};
+use super::compare::{Expected, Judged, Seen};
 use super::render::{Budget, Unset, Values};
 
 /// A condition opened on the way down to a comparison, still to be decided.
@@ -33,6 +34,9 @@ enum Open<'c> {
 /// with no conditions is true, and an `any` with none is false, though a
 /// plan holds neither.
 ///
+/// A comparison it repeats with a large value is computed once (see
+/// [`Judged`]).
+///
 /// It loops with a stack of its own, never calling itself, so a `when`
 /// nested however deep costs no call stack, and its work is linear in the
 /// size of the `when`.
@@ -42,13 +46,16 @@ pub(super) fn decide(
     budget: &mut Budget,
 ) -> Result<bool, Unset> {
     let mut open = Vec::new();
+    let mut judged = Judged::default();
     let mut current = when;
     'judge: loop {
         // Down to the first comparison of `current`, opening each condition
         // on the way.
         let mut answer = loop {
             match current {
-                Condition::Compare { var, op } => break compare(var, op, values, budget)?,
+                Condition::Compare { var, op } => {
+                    break compare(var, op, values, budget, &mut judged)?;
+                }
                 Condition::Not(inner) => {
                     open.push(Open::Not);
                     current = inner;
@@ -99,22 +106,29 @@ pub(super) fn decide(
 /// Judges `var` with `op`, filling its value within `budget`. Only `exists`
 /// judges a variable with no value; any other comparison of one can't be
 /// judged. The variable is looked up first, so a comparison of a missing one
-/// fills nothing unless it is `exists`.
+/// fills nothing unless it is `exists`. `judged` is the `when`'s own.
 fn compare(
     var: &VarRef,
     op: &Comparison,
     values: &Values<'_>,
     budget: &mut Budget,
+    judged: &mut Judged,
 ) -> Result<bool, Unset> {
     let seen = values.get(var);
     if seen.is_err() && !matches!(op, Comparison::Exists(_)) {
         return Err(Unset);
     }
     let expected = Expected::fill(op, values, budget)?;
-    match seen {
-        Ok(value) => Ok(holds(Seen::Value(&value), &expected)),
-        Err(Unset) => Ok(holds(Seen::Missing, &expected)),
-    }
+    Ok(match seen {
+        // A stored value is known by its address. One made anew, such as
+        // `vu.id`, isn't remembered.
+        Ok(Cow::Borrowed(value)) => {
+            let id = std::ptr::from_ref(value) as usize;
+            judged.holds(Some(id), Seen::Value(value), &expected)
+        }
+        Ok(Cow::Owned(value)) => judged.holds(None, Seen::Value(&value), &expected),
+        Err(Unset) => judged.holds(None, Seen::Missing, &expected),
+    })
 }
 
 #[cfg(test)]
@@ -125,6 +139,7 @@ mod tests {
     use crate::plan::JsonNumber::{self, Float, Int};
     use crate::plan::{Scalar, Template};
     use crate::protocol::JsonValue;
+    use crate::runner::compare::take_compared;
     use crate::runner::inputs::{Scopes, Variables, Vu};
     use crate::runner::render::take_vetted;
 
@@ -526,5 +541,105 @@ mod tests {
         assert_eq!(judge(&pairs, &all), F);
         assert_eq!(take_vetted(), 2);
         assert_eq!(judge(&pairs, &bad), U);
+    }
+
+    /// Two lists of 1,000 numbers, equal but stored apart.
+    fn two_lists() -> [(&'static str, JsonValue); 2] {
+        let numbers = list(vec![int(1); 1_000]);
+        [("x", numbers.clone()), ("y", numbers)]
+    }
+
+    /// An `all` that repeats one comparison with a large value computes it
+    /// once.
+    #[test]
+    fn a_repeated_comparison_is_computed_once() {
+        let all = Condition::All(vec![when("x", equals("${y}")); 2_048]);
+        take_compared();
+        assert_eq!(judge(&two_lists(), &all), T);
+        assert_eq!(take_compared(), 1);
+
+        let pairs = [("x", s(&"a".repeat(64 * 1024)))];
+        let all = Condition::All(vec![when("x", has("a")); 2_048]);
+        assert_eq!(judge(&pairs, &all), T);
+        assert_eq!(take_compared(), 1);
+    }
+
+    /// `equals` and `not_equals` of one pair share what is remembered, and
+    /// still give opposite answers.
+    #[test]
+    fn equals_and_not_equals_of_one_pair_are_opposite() {
+        let eq = || when("x", equals("${y}"));
+        let ne = || when("x", not_equals("${y}"));
+        for (y, want) in [(int(1), T), (int(2), F)] {
+            let pairs = [("x", int(1)), ("y", y)];
+            take_compared();
+            let both = Condition::All(vec![eq(), not(ne()), eq(), not(ne())]);
+            assert_eq!(judge(&pairs, &both), want);
+            let both = Condition::All(vec![not(eq()), ne(), not(eq()), ne()]);
+            assert_eq!(judge(&pairs, &both), want.map(|answer| !answer));
+            // Once in each `when`: nothing is remembered between them.
+            assert_eq!(take_compared(), 2);
+        }
+    }
+
+    /// A pair that can't be judged, for a NaN, fails `equals` and
+    /// `not_equals` each time it is named.
+    #[test]
+    fn a_remembered_nan_fails_both() {
+        let pairs = [
+            ("x", list(vec![float(f64::NAN)])),
+            ("y", list(vec![int(1)])),
+        ];
+        let eq = || when("x", equals("${y}"));
+        let ne = || when("x", not_equals("${y}"));
+        take_compared();
+        let any = Condition::Any(vec![eq(), ne(), eq(), ne()]);
+        assert_eq!(judge(&pairs, &any), F);
+        assert_eq!(take_compared(), 1);
+    }
+
+    /// A comparison of another variable, or with another value or text, is
+    /// computed for itself, and so is each one of a value made anew.
+    #[test]
+    fn different_comparisons_are_each_computed() {
+        let pairs = [
+            ("x", s("ab")),
+            ("z", s("ab")),
+            ("y", s("ab")),
+            ("w", s("ab")),
+            ("one", int(1)),
+        ];
+        let all = Condition::All(vec![
+            when("x", equals("${y}")),
+            when("z", equals("${y}")),
+            when("x", equals("${w}")),
+            when("x", has("a")),
+            when("z", has("a")),
+            when("x", has("b")),
+            when("vu.id", equals("${one}")),
+            when("vu.id", equals("${one}")),
+        ]);
+        take_compared();
+        assert_eq!(judge(&pairs, &all), T);
+        assert_eq!(take_compared(), 8);
+    }
+
+    /// A remembered answer decides an `all` or `any` where a computed one
+    /// would, so neither reads further or stops sooner.
+    #[test]
+    fn a_remembered_answer_stops_all_and_any_where_a_new_one_would() {
+        let eq = || when("x", equals("${y}"));
+        let ne = || when("x", not_equals("${y}"));
+        let u = || when("none", equals("a"));
+        let pairs = two_lists();
+        let cases = [
+            (Condition::All(vec![eq(), eq(), u()]), U),
+            (Condition::All(vec![eq(), ne(), ne(), u()]), F),
+            (Condition::Any(vec![ne(), ne(), u()]), U),
+            (Condition::Any(vec![ne(), eq(), u()]), T),
+        ];
+        for (index, (condition, want)) in cases.into_iter().enumerate() {
+            assert_eq!(judge(&pairs, &condition), want, "case {index}");
+        }
     }
 }
