@@ -34,11 +34,11 @@ enum Open<'c> {
 /// with no conditions is true, and an `any` with none is false, though a
 /// plan holds neither.
 ///
-/// A comparison it repeats with a large value is computed once (see
+/// A comparison it repeats with a large value is judged once (see
 /// [`Judged`]).
 ///
 /// It loops with a stack of its own, never calling itself, so a `when`
-/// nested however deep costs no call stack, and its work is linear in the
+/// nested however deep costs no call stack, and its walk is linear in the
 /// size of the `when`.
 pub(super) fn decide(
     when: &Condition,
@@ -112,7 +112,7 @@ fn compare(
     op: &Comparison,
     values: &Values<'_>,
     budget: &mut Budget,
-    judged: &mut Judged,
+    judged: &mut Judged<'_>,
 ) -> Result<bool, Unset> {
     let seen = values.get(var);
     if seen.is_err() && !matches!(op, Comparison::Exists(_)) {
@@ -124,10 +124,10 @@ fn compare(
         // `vu.id`, isn't remembered.
         Ok(Cow::Borrowed(value)) => {
             let id = std::ptr::from_ref(value) as usize;
-            judged.holds(Some(id), Seen::Value(value), &expected)
+            judged.holds_owned(Some(id), Seen::Value(value), expected)
         }
-        Ok(Cow::Owned(value)) => judged.holds(None, Seen::Value(&value), &expected),
-        Err(Unset) => judged.holds(None, Seen::Missing, &expected),
+        Ok(Cow::Owned(value)) => judged.holds_owned(None, Seen::Value(&value), expected),
+        Err(Unset) => judged.holds_owned(None, Seen::Missing, expected),
     })
 }
 
