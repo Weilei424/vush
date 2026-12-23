@@ -119,7 +119,7 @@ pub(super) enum Seen<'v> {
 /// and `not_equals` compare a value of any type, `gt`, `gte`, `lt` and
 /// `lte` only a number, and `contains` only a string: any other value fails
 /// them. `contains` never looks inside a list for an item.
-pub(super) fn holds(seen: Seen<'_>, expected: &Expected<'_>) -> bool {
+fn holds(seen: Seen<'_>, expected: &Expected<'_>) -> bool {
     match expected {
         Expected::Exists(exists) => *exists != matches!(seen, Seen::Missing),
         Expected::Equals(want) => {
@@ -141,11 +141,16 @@ pub(super) fn holds(seen: Seen<'_>, expected: &Expected<'_>) -> bool {
         Expected::Lt(bound) => order_to(seen, *bound).is_some_and(Ordering::is_lt),
         Expected::Lte(bound) => order_to(seen, *bound).is_some_and(Ordering::is_le),
         Expected::Contains(text) => {
-            #[cfg(test)]
-            note_compared();
-            matches!(seen, Seen::Value(JsonValue::String(found)) if found.contains(text.as_str()))
+            matches!(seen, Seen::Value(JsonValue::String(found)) if search(found, text))
         }
     }
+}
+
+/// Whether `found` holds `text` anywhere.
+fn search(found: &str, text: &str) -> bool {
+    #[cfg(test)]
+    note_compared();
+    found.contains(text)
 }
 
 /// The answers to the comparisons of one scope, a step's checks or one
@@ -157,40 +162,71 @@ pub(super) fn holds(seen: Seen<'_>, expected: &Expected<'_>) -> bool {
 /// Different comparisons are each computed, so many of them on large values
 /// are bounded only by their count times those sizes.
 ///
-/// A pair is known by the addresses of what it compares, so a `Judged` must
-/// not outlive the values it has seen, which don't change while it lives.
+/// A value seen is known by its `id`, a stored value expected by its
+/// address, and a `contains` text by itself, so a `Judged` must not outlive
+/// the values that ids and addresses stand for, which don't change while it
+/// lives. It copies no text: it borrows one from a step's checks for `'t`,
+/// and takes one over from a `when`'s comparison, whose fill budget has
+/// already counted it.
 #[derive(Default)]
-pub(super) struct Judged {
+pub(super) struct Judged<'t> {
     /// What [`equal_to`] gave for a value seen and a stored value.
     equal: HashMap<(usize, usize), Option<bool>>,
-    /// Whether a value seen holds a text, for each value and each text.
-    contains: HashMap<usize, HashMap<String, bool>>,
+    /// Whether a string seen holds a text, for each string and each text.
+    contains: HashMap<usize, HashMap<Cow<'t, str>, bool>>,
 }
 
-impl Judged {
+impl<'t> Judged<'t> {
     /// [`holds`], remembered. `id` is a number that stands for the value
     /// `seen` for as long as this lives, or `None` for a value made anew,
-    /// which is small and isn't remembered.
+    /// which is small and isn't remembered. A `contains` text is borrowed.
     pub(super) fn holds(
         &mut self,
         id: Option<usize>,
         seen: Seen<'_>,
-        expected: &Expected<'_>,
+        expected: &'t Expected<'_>,
     ) -> bool {
-        let Some(id) = id else {
-            return holds(seen, expected);
-        };
-        match expected {
-            Expected::Equals(Cow::Borrowed(want)) => self.equal(id, seen, want) == Some(true),
-            Expected::NotEquals(Cow::Borrowed(want)) => self.equal(id, seen, want) == Some(false),
-            Expected::Contains(text) => {
-                let texts = self.contains.entry(id).or_default();
-                if let Some(&answer) = texts.get(text) {
-                    return answer;
-                }
-                let answer = holds(seen, expected);
-                texts.insert(text.clone(), answer);
-                answer
+        match (id, seen, expected) {
+            (Some(id), Seen::Value(JsonValue::String(found)), Expected::Contains(text)) => {
+                self.contains(id, found, Cow::Borrowed(text))
+            }
+            _ => self.compare(id, seen, expected),
+        }
+    }
+
+    /// The same, for an `expected` that is dropped after this: a `contains`
+    /// text is moved into the memo.
+    pub(super) fn holds_owned(
+        &mut self,
+        id: Option<usize>,
+        seen: Seen<'_>,
+        expected: Expected<'_>,
+    ) -> bool {
+        match (id, seen, expected) {
+            (Some(id), Seen::Value(JsonValue::String(found)), Expected::Contains(text)) => {
+                self.contains(id, found, Cow::Owned(text))
+            }
+            (id, seen, expected) => self.compare(id, seen, &expected),
+        }
+    }
+
+    /// Whether the string `found`, which `id` stands for, holds `text`.
+    fn contains(&mut self, id: usize, found: &str, text: Cow<'t, str>) -> bool {
+        let texts = self.contains.entry(id).or_default();
+        *texts
+            .entry(text)
+            .or_insert_with_key(|text| search(found, text))
+    }
+
+    /// [`holds`] for all but a `contains` of a string seen with an `id`,
+    /// remembering `equals` and `not_equals` against a stored value.
+    fn compare(&mut self, id: Option<usize>, seen: Seen<'_>, expected: &Expected<'_>) -> bool {
+        match (id, expected) {
+            (Some(id), Expected::Equals(Cow::Borrowed(want))) => {
+                self.equal(id, seen, want) == Some(true)
+            }
+            (Some(id), Expected::NotEquals(Cow::Borrowed(want))) => {
+                self.equal(id, seen, want) == Some(false)
             }
             _ => holds(seen, expected),
         }
@@ -807,5 +843,35 @@ mod tests {
         for seen in [int(5), JsonValue::Number(UInt(5)), float(5.0)] {
             assert_eq!(order_of(&seen, Float(f64::NAN)), [false; 4], "{seen:?}");
         }
+    }
+
+    /// The memo keeps the one text it was given, borrowed or moved, and
+    /// nothing for a `contains` of a value that isn't a string.
+    #[test]
+    fn a_memo_keeps_no_copy_of_a_text_and_none_for_a_non_string() {
+        let string = JsonValue::String("abc".to_owned());
+        let number = JsonValue::Number(JsonNumber::Int(1));
+        let contains = || Expected::Contains("b".to_owned());
+        let borrowed = contains();
+        let owned = contains();
+        let address = |expected: &Expected<'_>| match expected {
+            Expected::Contains(text) => text.as_ptr(),
+            _ => unreachable!(),
+        };
+        let (borrowed_at, owned_at) = (address(&borrowed), address(&owned));
+        let mut judged = Judged::default();
+        take_compared();
+        for seen in [Seen::Value(&number), Seen::List, Seen::Missing] {
+            assert!(!judged.holds(Some(1), seen, &borrowed));
+            assert!(!judged.holds_owned(Some(1), seen, contains()));
+        }
+        assert!(judged.contains.is_empty());
+        assert_eq!(take_compared(), 0);
+
+        assert!(judged.holds(Some(2), Seen::Value(&string), &borrowed));
+        assert!(judged.holds_owned(Some(3), Seen::Value(&string), owned));
+        let kept = |id| judged.contains[&id].keys().next().unwrap().as_ptr();
+        assert_eq!((kept(2), kept(3)), (borrowed_at, owned_at));
+        assert_eq!(take_compared(), 2);
     }
 }
