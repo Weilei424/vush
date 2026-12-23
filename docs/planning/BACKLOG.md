@@ -695,7 +695,11 @@
   - [x] Fixes from Codex's review of Phase 3 (2026-12-23, on `401ded8`):
     - A float is written so it reads back as the same number. From 2^53 in size every float is a whole number, and its text could read back as another exact integer (`1000000000000000128.0` went out as `1000000000000000100`) or as no integer at all (`1e20`), so a number extracted, sent in a `json` body and echoed back no longer equaled itself. Such a float is now written with an exponent, as `1.0000000000000001e18` or `1e20`. Below 2^53 nothing changes: `7`, `1.5`, and `1` for `1.0`. A wire test extracts the numbers, sends them, and checks that the echo equals them. So `1e308` no longer grows to 309 digits when written, but a tiny number such as `1e-300` still does, so the reason P3.6 dropped a worst case worked out by `vush validate` stands.
     - A URL is scanned once as it is filled. Each reference rescanned the whole URL to see whether its path had started, so references before the path took quadratic time: Codex measured 32,000 at 238.8 ms, past a 100 ms hook limit. The scan keeps its place now. A test-only counter shows the bytes it looks at stay linear, with references before and after the `://`, and a test checks every decision against the old rule with the URL cut into parts.
-  - [ ] CI green on all four runners on these fixes after the user pushes.
+  - [x] Fixes from Codex's second review of Phase 3 (2026-12-23, on `2505893`):
+    - A step copies no extracted value until all its extractions pass. Its checks handed `extract` a copy of a repeated path's result for every extraction but the last, so a header extraction that then failed wasted them all: Codex measured 64 copies of a 64 KiB list at 66.3 MiB and 28.7 ms, past a 20 ms hook. `extract` now judges every extraction first. A test counts no copies with the missing header first or last, and 63 for 64 extractions that pass.
+    - A stored value is vetted once per fill. Each whole `${x}` a comparison named walked the stored value for its depth and its numbers, so 2,048 checks naming one 64 KiB list took 198 ms to prepare, past a 100 ms hook. The fill budget remembers what it vetted, and is dropped before the step changes any value. Tests count one walk in a step's checks and in an `if`.
+    - Found while reviewing that fix: a repeated comparison is judged once. In one step's checks or one `when`, `equals` and `not_equals` against the same stored value, and `contains` with the same text, are worked out once for the same value and remembered. The memo copies no text: a step's checks lend theirs, and a `when` hands over the text it filled, which its fill cap already counted. Tests count one comparison for 2,048 in a step and in an `if`.
+  - [ ] CI green on all four runners on the fixes from both reviews after the user pushes.
 
 ## Phase 4 Execution Checklist — Stateful VUs and closed scheduling
 
@@ -763,6 +767,7 @@
   - From P3.6:
     - The JSON reader's work grows with the body's length times the number of distinct paths a step reads (`runner/read.rs`). Measure whether many paths on large bodies need an index.
     - A `json` body's literal pieces are measured for the fill cap on every build, so their numbers are written twice. Their size could be worked out once, when the plan is built. Measure first.
+    - A step's checks and a `when` remember repeated comparisons, but many different comparisons of large values are bounded only by their count times their size, since a borrowed value takes nothing from the fill cap. Measure whether that needs a bound.
 - [ ] P7.6 Publish baseline conditions, numerical budgets and known limits, without unsupported superiority claims.
 
 ## Phase 8 Execution Checklist — MVP release
