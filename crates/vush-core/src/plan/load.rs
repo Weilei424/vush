@@ -24,6 +24,20 @@ pub enum LoadModel {
     },
 }
 
+impl LoadModel {
+    /// The most users the model can have at once.
+    pub fn peak_users(&self) -> u32 {
+        match self {
+            Self::ClosedVus(ClosedVusLoad::Fixed { vus, .. }) => vus.get(),
+            Self::ClosedVus(ClosedVusLoad::Ramping { start, stages }) => {
+                stages.iter().fold(*start, |peak, stage| peak.max(stage.to))
+            }
+            Self::IterationRate { max_vus, .. } => max_vus.get(),
+            Self::RequestRate { vus, .. } => vus.get(),
+        }
+    }
+}
+
 /// A closed-model load: the number of users is set, not the rate.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ClosedVusLoad {
@@ -98,5 +112,52 @@ mod tests {
                 max_wait: Duration::from_secs(1)
             }
         );
+    }
+
+    fn non_zero(n: u32) -> NonZeroU32 {
+        NonZeroU32::new(n).unwrap()
+    }
+
+    fn ramp(start: u32, to: &[u32]) -> LoadModel {
+        LoadModel::ClosedVus(ClosedVusLoad::Ramping {
+            start,
+            stages: to
+                .iter()
+                .map(|&to| Stage {
+                    to,
+                    over: Duration::from_secs(1),
+                })
+                .collect(),
+        })
+    }
+
+    #[test]
+    fn each_model_has_a_peak() {
+        let schedule = RateSchedule::Fixed {
+            rate: "1/s".parse().unwrap(),
+            duration: Duration::from_secs(1),
+        };
+        let fixed = LoadModel::ClosedVus(ClosedVusLoad::Fixed {
+            vus: non_zero(7),
+            stop: ClosedStop::Duration(Duration::from_secs(1)),
+        });
+        let arrivals = LoadModel::IterationRate {
+            schedule: schedule.clone(),
+            max_vus: non_zero(3),
+            queue: QueuePolicy::default(),
+        };
+        let paced = LoadModel::RequestRate {
+            schedule,
+            vus: non_zero(4),
+        };
+        assert_eq!(fixed.peak_users(), 7);
+        assert_eq!(ramp(1, &[5, 0]).peak_users(), 5);
+        assert_eq!(arrivals.peak_users(), 3);
+        assert_eq!(paced.peak_users(), 4);
+    }
+
+    #[test]
+    fn a_ramps_start_can_be_its_peak() {
+        assert_eq!(ramp(10, &[5, 0]).peak_users(), 10);
     }
 }
