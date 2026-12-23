@@ -122,15 +122,88 @@ pub(super) enum Seen<'v> {
 pub(super) fn holds(seen: Seen<'_>, expected: &Expected<'_>) -> bool {
     match expected {
         Expected::Exists(exists) => *exists != matches!(seen, Seen::Missing),
-        Expected::Equals(want) => equal_to(seen, want) == Some(true),
-        Expected::NotEquals(want) => equal_to(seen, want) == Some(false),
+        Expected::Equals(want) => {
+            #[cfg(test)]
+            if matches!(want, Cow::Borrowed(_)) {
+                note_compared();
+            }
+            equal_to(seen, want) == Some(true)
+        }
+        Expected::NotEquals(want) => {
+            #[cfg(test)]
+            if matches!(want, Cow::Borrowed(_)) {
+                note_compared();
+            }
+            equal_to(seen, want) == Some(false)
+        }
         Expected::Gt(bound) => order_to(seen, *bound).is_some_and(Ordering::is_gt),
         Expected::Gte(bound) => order_to(seen, *bound).is_some_and(Ordering::is_ge),
         Expected::Lt(bound) => order_to(seen, *bound).is_some_and(Ordering::is_lt),
         Expected::Lte(bound) => order_to(seen, *bound).is_some_and(Ordering::is_le),
         Expected::Contains(text) => {
+            #[cfg(test)]
+            note_compared();
             matches!(seen, Seen::Value(JsonValue::String(found)) if found.contains(text.as_str()))
         }
+    }
+}
+
+/// The answers to the comparisons of one scope, a step's checks or one
+/// `when`, whose work a value's size sets and no budget pays for: `equals`
+/// and `not_equals` against a borrowed stored value, and `contains`, which
+/// searches the whole of the string seen. Each is computed the first time it
+/// is reached, so a comparison repeated costs no more than its first.
+///
+/// Different comparisons are each computed, so many of them on large values
+/// are bounded only by their count times those sizes.
+///
+/// A pair is known by the addresses of what it compares, so a `Judged` must
+/// not outlive the values it has seen, which don't change while it lives.
+#[derive(Default)]
+pub(super) struct Judged {
+    /// What [`equal_to`] gave for a value seen and a stored value.
+    equal: HashMap<(usize, usize), Option<bool>>,
+    /// Whether a value seen holds a text, for each value and each text.
+    contains: HashMap<usize, HashMap<String, bool>>,
+}
+
+impl Judged {
+    /// [`holds`], remembered. `id` is a number that stands for the value
+    /// `seen` for as long as this lives, or `None` for a value made anew,
+    /// which is small and isn't remembered.
+    pub(super) fn holds(
+        &mut self,
+        id: Option<usize>,
+        seen: Seen<'_>,
+        expected: &Expected<'_>,
+    ) -> bool {
+        let Some(id) = id else {
+            return holds(seen, expected);
+        };
+        match expected {
+            Expected::Equals(Cow::Borrowed(want)) => self.equal(id, seen, want) == Some(true),
+            Expected::NotEquals(Cow::Borrowed(want)) => self.equal(id, seen, want) == Some(false),
+            Expected::Contains(text) => {
+                let texts = self.contains.entry(id).or_default();
+                if let Some(&answer) = texts.get(text) {
+                    return answer;
+                }
+                let answer = holds(seen, expected);
+                texts.insert(text.clone(), answer);
+                answer
+            }
+            _ => holds(seen, expected),
+        }
+    }
+
+    /// [`equal_to`] of the value `id` stands for and the stored value `want`.
+    fn equal(&mut self, id: usize, seen: Seen<'_>, want: &JsonValue) -> Option<bool> {
+        let stored = std::ptr::from_ref(want) as usize;
+        *self.equal.entry((id, stored)).or_insert_with(|| {
+            #[cfg(test)]
+            note_compared();
+            equal_to(seen, want)
+        })
     }
 }
 
@@ -266,6 +339,24 @@ fn order_int_float(n: i128, f: f64) -> Ordering {
     let whole = f.trunc();
     n.cmp(&(whole as i128))
         .then_with(|| 0.0_f64.partial_cmp(&(f - whole)).unwrap_or(Ordering::Equal))
+}
+
+#[cfg(test)]
+thread_local! {
+    static COMPARED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn note_compared() {
+    COMPARED.with(|compared| compared.set(compared.get() + 1));
+}
+
+/// The comparisons computed on this thread since the last call, of the kinds
+/// whose work a value's size sets: `equals` and `not_equals` against a
+/// borrowed value, and `contains`.
+#[cfg(test)]
+pub(super) fn take_compared() -> usize {
+    COMPARED.with(|compared| compared.replace(0))
 }
 
 #[cfg(test)]
