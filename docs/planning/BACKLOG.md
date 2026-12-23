@@ -709,7 +709,7 @@
   - [ ] `vush_core::runner::User`: owns its number, its count of started iterations and its `UserState`. `run_iteration` counts an iteration as it starts (the count stops at `u64::MAX`), and `&mut self` means one iteration at a time. `Shared` carries the runner, executor, timer and scopes a scenario's users share.
   - [ ] `User::run_closed`: checks its limit, then a `Stop`, before each iteration; lets a running iteration finish; hands each ending to an `IterationSink`; yields once after every iteration. Ends as `LoopEnd::Limit` or `LoopEnd::Stopped`.
   - [ ] `LoadModel::peak_users` and `UserNumbers`, one table per scenario: `take` gives the lowest free number in the block, `give_back` frees one, and a bad give-back changes nothing. Memory follows the users that existed, never the block.
-  - [ ] `vush validate` refuses a file whose peak user counts add up past 4,294,967,295, at the first scenario's `load` that passes it (`TooManyUsers`), with a golden CLI fixture.
+  - [x] `vush validate` refuses a file whose peak user counts add up past 4,294,967,295, at the first scenario's `load` that passes it (`TooManyUsers`), with a golden CLI fixture.
   - [ ] The shop flow on the real executor runs each user through `UserNumbers` and `User::run_closed`, with every expectation unchanged.
   - [ ] Schema doc: user numbers, `vu.iteration` in the user hooks, the new check, and what `iterations` counts. `ARCHITECTURE_NOTES.md` §4.4: users and their numbering.
   - [ ] CI green on all four runners after the user pushes.
