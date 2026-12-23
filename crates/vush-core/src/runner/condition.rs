@@ -126,6 +126,7 @@ mod tests {
     use crate::plan::{Scalar, Template};
     use crate::protocol::JsonValue;
     use crate::runner::inputs::{Scopes, Variables, Vu};
+    use crate::runner::render::take_vetted;
 
     const T: Result<bool, Unset> = Ok(true);
     const F: Result<bool, Unset> = Ok(false);
@@ -494,5 +495,36 @@ mod tests {
             .join()
             .expect("no stack overflow");
         assert_eq!(judged, [T, T, T]);
+    }
+
+    /// An `all` whose comparisons all name one stored list walks it once to
+    /// vet it.
+    #[test]
+    fn a_stored_value_named_by_many_comparisons_is_vetted_once() {
+        let pairs = [("x", list(vec![int(1); 1_000])), ("y", int(1))];
+        let all = Condition::All(vec![when("y", not_equals("${x}")); 2_048]);
+        take_vetted();
+        assert_eq!(judge(&pairs, &all), T);
+        assert_eq!(take_vetted(), 1);
+    }
+
+    /// An `all` or `any` that its first condition decides never vets the
+    /// value a later one names, however bad it is.
+    #[test]
+    fn a_decided_condition_vets_no_later_value() {
+        let pairs = [
+            ("bad", list(vec![float(f64::NAN)])),
+            ("good", int(1)),
+            ("y", int(1)),
+        ];
+        let first = |name: &str| when("y", equals(name));
+        let bad = when("y", not_equals("${bad}"));
+        let any = Condition::Any(vec![first("${good}"), bad.clone()]);
+        let all = Condition::All(vec![when("y", not_equals("${good}")), bad.clone()]);
+        take_vetted();
+        assert_eq!(judge(&pairs, &any), T);
+        assert_eq!(judge(&pairs, &all), F);
+        assert_eq!(take_vetted(), 2);
+        assert_eq!(judge(&pairs, &bad), U);
     }
 }
