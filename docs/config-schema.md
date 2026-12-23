@@ -646,7 +646,7 @@ The count is checked before each copy. A request step that would go over fails a
 | Value | Text |
 |---|---|
 | string | itself |
-| number | as a `json` body writes it: `7`, `1.5`, and `1` for `1.0`. From 2^53 up it has an exponent, such as `1e20`, so it reads back as the same number |
+| number | as a `json` body writes it: `7`, `1.5`, and `1` for `1.0`. A number with a fraction or an exponent, of 2^53 or more in size, positive or negative, is written with an exponent, such as `1e20` or `-1e20`, so it reads back as the same number |
 | boolean | `true` or `false` |
 | list or object | compact JSON, members in their order |
 | `null` | none: the step fails as `unset_variable` |
