@@ -1,0 +1,5 @@
+error: the peak user counts of the scenarios up to this one add up to more than 4294967295, the most user numbers there are
+  --> too-many-users.yaml:10:11
+   = at scenarios[1].load
+
+too-many-users.yaml: not valid, 1 problem
