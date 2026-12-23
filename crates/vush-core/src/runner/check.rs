@@ -7,7 +7,7 @@ use crate::plan::{Extraction, JsonPath};
 use crate::protocol::JsonValue;
 use crate::protocol::http::HttpResponse;
 
-use super::compare::{Expected, Seen, holds};
+use super::compare::{Expected, Judged, Seen};
 use super::extract::{JsonFound, extract, json_paths};
 use super::failure::StepFailure;
 use super::read::{Found, NotJson, Want, read};
@@ -81,8 +81,10 @@ fn body_contains(response: &HttpResponse, text: &str) -> Result<(), StepFailure>
 ///
 /// It reads the body once, for `checks` and for each `json_path` of
 /// `extractions`, and gives what those paths found, for [`extract`], which
-/// copies none of it until every extraction has passed. Checks that want the same of one path share one result, and
-/// so do extractions of one path. A check keeps nothing past this call, so it
+/// copies none of it until every extraction has passed. Checks that want the
+/// same of one path share one result, and so do extractions of one path.
+/// Checks that repeat one comparison of a result share its answer (see
+/// [`Judged`]). A check keeps nothing past this call, so it
 /// copies a null, boolean, number or string whatever its size, but of a list
 /// or object only the kind. Only a check that compares a list or object in
 /// full gets a copy, when its text fits `limit`, and fails as `json`
@@ -114,10 +116,12 @@ fn json(
     let (pairs, places) = distinct(&wants);
     let found = read(&response.body, &pairs).map_err(|NotJson| StepFailure::Json)?;
     let (judged, taken) = places.split_at(checks.len());
+    // A result's place among them stands for its value.
+    let mut answers = Judged::default();
     let all = checks
         .iter()
         .zip(judged)
-        .all(|((_, expected), &at)| holds(seen(&found[at]), expected));
+        .all(|((_, expected), &at)| answers.holds(Some(at), seen(&found[at]), expected));
     if all {
         let places = taken.to_vec();
         Ok(JsonFound { found, places })
@@ -171,6 +175,7 @@ fn contains(body: &[u8], text: &str) -> bool {
 mod tests {
     use std::borrow::Cow;
 
+    use super::super::compare::take_compared;
     use super::super::extract::take_copies;
     use super::super::read::{built, reads};
     use super::*;
@@ -503,5 +508,61 @@ mod tests {
             assert_eq!(judged, Ok(vec![list.clone(); 64]));
             assert_eq!(take_copies(), 63);
         }
+    }
+
+    /// Checks of `expected` on `$.a`, 2,048 of them.
+    fn repeated<'s>(a: &'s JsonPath, expected: impl Fn() -> Expected<'s>) -> Checks<'s> {
+        Checks {
+            body_contains: None,
+            json: (0..2_048).map(|_| (a, expected())).collect(),
+        }
+    }
+
+    /// A step's checks that repeat one comparison with a large value compute
+    /// it once.
+    #[test]
+    fn a_repeated_comparison_is_computed_once() {
+        let a: JsonPath = "$.a".parse().unwrap();
+        let one = JsonValue::Number(JsonNumber::Int(1));
+        let list = JsonValue::Array(vec![one; 1_000]);
+        let body = format!(r#"{{"a":[{}]}}"#, vec!["1"; 1_000].join(","));
+        let checks = repeated(&a, || Expected::Equals(Cow::Borrowed(&list)));
+        take_compared();
+        let judged = judge(&response(&body), &checks, &[], 65_536);
+        assert_eq!(judged, Ok(vec![]));
+        assert_eq!(take_compared(), 1);
+
+        let body = format!(r#"{{"a":"{}"}}"#, "a".repeat(60_000));
+        let checks = repeated(&a, || Expected::Contains("a".to_owned()));
+        let judged = judge(&response(&body), &checks, &[], 65_536);
+        assert_eq!(judged, Ok(vec![]));
+        assert_eq!(take_compared(), 1);
+    }
+
+    /// A comparison of another path's value, or with another value or text,
+    /// is computed for itself.
+    #[test]
+    fn different_comparisons_are_each_computed() {
+        let a: JsonPath = "$.a".parse().unwrap();
+        let b: JsonPath = "$.b".parse().unwrap();
+        let x = JsonValue::String("xy".to_owned());
+        let y = x.clone();
+        let equals = |want| Expected::Equals(Cow::Borrowed(want));
+        let contains = |text: &str| Expected::Contains(text.to_owned());
+        let checks = Checks {
+            body_contains: None,
+            json: vec![
+                (&a, equals(&x)),
+                (&b, equals(&x)),
+                (&a, equals(&y)),
+                (&a, contains("x")),
+                (&b, contains("x")),
+                (&a, contains("y")),
+            ],
+        };
+        take_compared();
+        let judged = judge(&response(r#"{"a":"xy","b":"xy"}"#), &checks, &[], 64);
+        assert_eq!(judged, Ok(vec![]));
+        assert_eq!(take_compared(), 6);
     }
 }
