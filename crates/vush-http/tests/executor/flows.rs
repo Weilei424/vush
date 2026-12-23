@@ -128,6 +128,35 @@ impl Server {
     }
 }
 
+/// One wait the runner asked its clock for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Sleep {
+    For(Duration),
+    Until(Instant),
+}
+
+/// [`RealClock`], keeping a note of each wait the runner asks of it.
+#[derive(Default)]
+struct Recorder {
+    sleeps: Mutex<Vec<Sleep>>,
+}
+
+impl Timer for Recorder {
+    async fn sleep(&self, duration: Duration) {
+        self.sleeps.lock().unwrap().push(Sleep::For(duration));
+        RealClock.sleep(duration).await;
+    }
+
+    async fn sleep_until(&self, deadline: Instant) {
+        self.sleeps.lock().unwrap().push(Sleep::Until(deadline));
+        RealClock.sleep_until(deadline).await;
+    }
+
+    fn now(&self) -> Instant {
+        RealClock.now()
+    }
+}
+
 /// An iteration's user and number, and its failed step and reason, if any.
 type Ending = (u32, u64, Option<(usize, StepFailure)>);
 
@@ -138,6 +167,8 @@ struct Run {
     /// Each iteration's end, with its user and iteration numbers.
     iterations: Vec<(u32, u64, IterationEnd)>,
     log: Vec<Seen>,
+    /// Every wait the runner asked for, in order.
+    sleeps: Vec<Sleep>,
 }
 
 impl Run {
@@ -203,7 +234,8 @@ async fn run_shop(case: Case) -> Run {
     let executors =
         Executors::with_roots(&plan, Path::new(NO_DIR), RootCertStore::empty()).unwrap();
 
-    let run = drive(plan.clone(), &executors, &env);
+    let clock = Recorder::default();
+    let run = drive(plan.clone(), &executors, &env, &clock);
     let (hooks, iterations) = if case == Case::SlowCatalog {
         let mut running = pin!(run);
         until(&mut running, server.stalled.notified()).await;
@@ -216,10 +248,12 @@ async fn run_shop(case: Case) -> Run {
     };
 
     let log = server.log.lock().unwrap().clone();
+    let sleeps = clock.sleeps.lock().unwrap().clone();
     Run {
         hooks,
         iterations,
         log,
+        sleeps,
     }
 }
 
@@ -228,6 +262,7 @@ async fn drive(
     plan: Arc<vush_core::plan::WorkloadPlan>,
     executors: &Executors,
     env: &Variables,
+    clock: &Recorder,
 ) -> (Vec<HookEnd>, Vec<(u32, u64, IterationEnd)>) {
     let file = FileRunner::new(plan.clone());
     let runner = ScenarioRunner::new(plan, 0).unwrap();
@@ -239,14 +274,14 @@ async fn drive(
     let mut sink = |_: StepReport| {};
 
     let setup = file
-        .run_setup(executors.file(), &RealClock, env, &mut global, &mut sink)
+        .run_setup(executors.file(), clock, env, &mut global, &mut sink)
         .await;
     let file_ready = setup == HookEnd::Completed;
     hooks.push(setup);
 
     if file_ready {
         let setup = runner
-            .run_setup(own, &RealClock, env, &global, &mut scenario, &mut sink)
+            .run_setup(own, clock, env, &global, &mut scenario, &mut sink)
             .await;
         let ready = setup == HookEnd::Completed;
         hooks.push(setup);
@@ -266,22 +301,20 @@ async fn drive(
                             scenario: &scenario,
                         },
                     };
-                    let end = runner
-                        .run_iteration(own, &RealClock, iteration, &mut sink)
-                        .await;
+                    let end = runner.run_iteration(own, clock, iteration, &mut sink).await;
                     iterations.push((id, number, end));
                 }
             }
         }
         hooks.push(
             runner
-                .run_teardown(own, &RealClock, env, &global, &mut scenario, &mut sink)
+                .run_teardown(own, clock, env, &global, &mut scenario, &mut sink)
                 .await,
         );
     }
 
     hooks.push(
-        file.run_teardown(executors.file(), &RealClock, env, &mut global, &mut sink)
+        file.run_teardown(executors.file(), clock, env, &mut global, &mut sink)
             .await,
     );
     (hooks, iterations)
@@ -316,6 +349,7 @@ async fn the_shop_flow_runs_for_two_users() {
     expected.push(seen("DELETE", "/coupons/C-1", "", "", ""));
     expected.push(seen("POST", "/reset", "", "", ""));
     assert_eq!(run.log, expected);
+    assert_eq!(run.sleeps, []);
 }
 
 /// A refused login ends that user's iterations at their first step, so they
@@ -405,14 +439,12 @@ async fn a_slow_catalog_ends_the_file_setup_at_hook_timeout() {
 }
 
 /// A profile that says the cart is closed takes the `else` branch, which waits
-/// and sends nothing. Only the time shows the branch ran: two users' two
+/// and sends nothing. Only the waits show the branch ran: two users' two
 /// iterations each wait 100 ms, one after another.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_closed_cart_takes_the_else_branch() {
-    let started = Instant::now();
     let run = run_shop(Case::ClosedCart).await;
-    let took = started.elapsed();
-    assert!(took >= Duration::from_millis(400), "{took:?}");
+    assert_eq!(run.sleeps, [Sleep::For(Duration::from_millis(100)); 4]);
     assert_eq!(run.hooks, vec![HookEnd::Completed; 4]);
     assert_eq!(run.endings(), ALL_COMPLETED);
     assert_eq!(
