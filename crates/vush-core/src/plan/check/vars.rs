@@ -149,68 +149,40 @@ fn add_written<'d>(steps: &'d [Step], names: &mut HashSet<&'d str>) {
     }
 }
 
-/// Checks that one user of `scenario`, whose own place is `at`, holds no more
-/// names than its `max_variables`: the distinct names that its `vu_setup`,
-/// `steps` and `vu_teardown` extract. Only the first name past the limit, in
-/// plan order, is reported. A name that isn't valid or is reserved isn't
-/// counted, as it has its own error.
-pub(super) fn user_names(scenario: &Scenario, at: &At<'_>, errors: &mut Vec<PlanError>) {
+/// The `extract` entry that takes one user of `scenario` past its
+/// `max_variables`: the distinct names that its `vu_setup`, `steps` and
+/// `vu_teardown` extract, counted in that order. A name that isn't valid or
+/// is reserved isn't counted, as it has its own error.
+///
+/// It only finds the entry, before the walk. [`extract_names`] records the
+/// error when the walk reaches it, so the error keeps its place in plan order.
+pub(super) fn first_past_max_variables(scenario: &Scenario) -> Option<&Extraction> {
     let max = usize::try_from(scenario.limits.max_variables).unwrap_or(usize::MAX);
     let mut names = HashSet::new();
-    let lists = [
-        ("vu_setup", &scenario.vu_setup),
-        ("steps", &scenario.steps),
-        ("vu_teardown", &scenario.vu_teardown),
-    ];
-    for (key, list) in lists {
-        if !count_names(list, &at.key(key), max, &mut names, errors) {
-            return;
-        }
-    }
+    [&scenario.vu_setup, &scenario.steps, &scenario.vu_teardown]
+        .into_iter()
+        .find_map(|list| first_past(list, max, &mut names))
 }
 
-/// Adds the names that `steps`, the list at `at`, extract to `names`, at any
-/// depth. At the first one that takes the count past `max`, records the
-/// problem and returns `false`.
-fn count_names<'d>(
+/// Adds the names that `steps` extract to `names`, at any depth, and gives
+/// the first entry that takes the count past `max`, if one does.
+fn first_past<'d>(
     steps: &'d [Step],
-    at: &At<'_>,
     max: usize,
     names: &mut HashSet<&'d str>,
-    errors: &mut Vec<PlanError>,
-) -> bool {
-    for (index, step) in steps.iter().enumerate() {
-        let step_at = at.index(index);
-        let within = match step {
-            Step::Request(request) => {
-                let request_at = step_at.key("request");
-                let extract = request_at.key("extract");
-                request.extract.iter().all(|extraction| {
-                    let name = extraction.var.as_str();
-                    let counted = is_name(name) && !RESERVED.contains(&name);
-                    let within = !counted || !names.insert(name) || names.len() <= max;
-                    if !within {
-                        push(errors, &extract.key(name), PlanErrorKind::TooManyVariables);
-                    }
-                    within
-                })
-            }
-            Step::Wait(_) => true,
-            Step::If(step) => {
-                let if_at = step_at.key("if");
-                count_names(&step.then, &if_at.key("then"), max, names, errors)
-                    && count_names(&step.otherwise, &if_at.key("else"), max, names, errors)
-            }
-            Step::Repeat(step) => {
-                let inner = step_at.key("repeat");
-                count_names(&step.steps, &inner.key("steps"), max, names, errors)
-            }
-        };
-        if !within {
-            return false;
+) -> Option<&'d Extraction> {
+    steps.iter().find_map(|step| match step {
+        Step::Request(request) => request.extract.iter().find(|extraction| {
+            let name = extraction.var.as_str();
+            let counted = is_name(name) && !RESERVED.contains(&name);
+            counted && names.insert(name) && names.len() > max
+        }),
+        Step::Wait(_) => None,
+        Step::If(step) => {
+            first_past(&step.then, max, names).or_else(|| first_past(&step.otherwise, max, names))
         }
-    }
-    true
+        Step::Repeat(step) => first_past(&step.steps, max, names),
+    })
 }
 
 /// Checks each `${...}` reference in a template at `place`. The template's
@@ -319,7 +291,15 @@ fn invalid_name(var: &VarRef) -> Option<PlanErrorKind> {
 /// source's name must be a header name, as in `headers`, reported at
 /// `<name>.header`. A header the client sets itself, such as
 /// `Content-Length`, can still be read from a response.
-pub(super) fn extract_names(extract: &[Extraction], at: &At<'_>, errors: &mut Vec<PlanError>) {
+///
+/// The entry that is `past_max`, the one [`first_past_max_variables`] found,
+/// also gets `max_variables`' error at its name, after its other checks.
+pub(super) fn extract_names(
+    extract: &[Extraction],
+    past_max: Option<&Extraction>,
+    at: &At<'_>,
+    errors: &mut Vec<PlanError>,
+) {
     for extraction in extract {
         let name = extraction.var.as_str();
         let name_at = at.key(name);
@@ -330,6 +310,9 @@ pub(super) fn extract_names(extract: &[Extraction], at: &At<'_>, errors: &mut Ve
             && let Some(kind) = values::header_name_problem(header)
         {
             push(errors, &name_at.key("header"), kind);
+        }
+        if past_max.is_some_and(|past| std::ptr::eq(past, extraction)) {
+            push(errors, &name_at, PlanErrorKind::TooManyVariables);
         }
     }
 }
