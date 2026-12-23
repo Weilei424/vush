@@ -21,6 +21,7 @@
 //! is held as a tree, which can take up to about 16 times its written size.
 
 use std::borrow::Cow;
+use std::collections::HashSet;
 
 use crate::plan::{JsonNumber, JsonTemplate, MAX_FILLED_SIZE, Template, TemplatePart, VarRef};
 use crate::protocol::{JsonValue, MAX_JSON_DEPTH, escaped_len};
@@ -55,8 +56,14 @@ pub(super) struct Unset;
 /// value copied whole into a `json` body is held as a tree, which can take up
 /// to about 16 times its written size. A whole `${vu.id}` or
 /// `${vu.iteration}`, at most 20 bytes, is built before any take.
+///
+/// It also remembers which stored values [`typed`] has vetted, so that a
+/// step or an `if` walks each of them once. It must not outlive the stores it
+/// reads, which don't change while it lives.
 pub(super) struct Budget {
     left: u64,
+    /// The address of each stored value that passed its vetting.
+    vetted: HashSet<usize>,
 }
 
 impl Budget {
@@ -64,13 +71,17 @@ impl Budget {
     pub(super) fn new() -> Budget {
         Budget {
             left: MAX_FILLED_SIZE.0,
+            vetted: HashSet::new(),
         }
     }
 
     /// A budget of `bytes`.
     #[cfg(test)]
     pub(super) fn of(bytes: u64) -> Budget {
-        Budget { left: bytes }
+        Budget {
+            left: bytes,
+            vetted: HashSet::new(),
+        }
     }
 
     /// What is left of the budget.
@@ -82,6 +93,23 @@ impl Budget {
     /// Takes `bytes`, or refuses with `Unset` and takes nothing.
     pub(super) fn take(&mut self, bytes: u64) -> Result<(), Unset> {
         self.left = self.left.checked_sub(bytes).ok_or(Unset)?;
+        Ok(())
+    }
+
+    /// Refuses with `Unset` a stored value nested past [`MAX_JSON_DEPTH`]
+    /// levels or holding a number that isn't finite. A value that passed is
+    /// not walked again.
+    fn vet(&mut self, value: &JsonValue) -> Result<(), Unset> {
+        let address = std::ptr::from_ref(value).addr();
+        if self.vetted.contains(&address) {
+            return Ok(());
+        }
+        #[cfg(test)]
+        note_vetted();
+        if !value.nests_within(MAX_JSON_DEPTH) || !finite(value) {
+            return Err(Unset);
+        }
+        self.vetted.insert(address);
         Ok(())
     }
 
@@ -287,6 +315,21 @@ thread_local! {
     /// The bytes [`url`] has looked at on this thread, to see whether its
     /// authority has ended.
     static SCANNED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The stored values [`typed`] has walked on this thread to vet them.
+    static VETTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Records that a stored value is walked to vet it.
+#[cfg(test)]
+fn note_vetted() {
+    VETTED.with(|vetted| vetted.set(vetted.get() + 1));
+}
+
+/// The walks that have vetted stored values on this thread since the last
+/// call.
+#[cfg(test)]
+pub(super) fn take_vetted() -> usize {
+    VETTED.with(|vetted| vetted.replace(0))
 }
 
 /// Records that [`fill`]'s text is `len` bytes long.
@@ -361,7 +404,8 @@ fn punctuation(members: usize) -> u64 {
 /// A whole reference to a value nested past [`MAX_JSON_DEPTH`] levels, or
 /// holding a number that isn't finite, is `Unset`, so comparing it can't
 /// overflow the stack or meet a NaN. The check of its numbers walks no
-/// deeper than that limit.
+/// deeper than that limit. `budget` remembers a stored value that passed, so
+/// however many references name it, it is walked once.
 pub(super) fn typed<'a>(
     template: &Template,
     values: &Values<'a>,
@@ -370,8 +414,10 @@ pub(super) fn typed<'a>(
     match template.parts() {
         [TemplatePart::Var(var)] => {
             let value = values.get(var)?;
-            if !value.nests_within(MAX_JSON_DEPTH) || !finite(&value) {
-                return Err(Unset);
+            // A value made anew is `vu.id` or `vu.iteration`, an integer,
+            // which needs no vetting.
+            if let Cow::Borrowed(stored) = value {
+                budget.vet(stored)?;
             }
             Ok(value)
         }
@@ -1272,5 +1318,25 @@ mod tests {
             );
             assert_eq!(whole("${vu.iteration}"), Ok(JsonValue::Number(want)));
         }
+    }
+
+    /// A value that fails its vetting fails each time it is named, and one
+    /// that passed lets no other value through.
+    #[test]
+    fn each_stored_value_is_vetted_for_itself() {
+        let pairs = [
+            ("good", list(vec![s("x")])),
+            ("deep", deep(MAX_JSON_DEPTH + 1)),
+            ("nan", list(vec![JsonValue::Number(Float(f64::NAN))])),
+        ];
+        with_values(&pairs, |values| {
+            let mut budget = Budget::new();
+            let mut named = |name: &str| typed(&tpl(name), values, &mut budget).is_ok();
+            for _ in 0..2 {
+                assert!(named("${good}"));
+                assert!(!named("${deep}"));
+                assert!(!named("${nan}"));
+            }
+        });
     }
 }
