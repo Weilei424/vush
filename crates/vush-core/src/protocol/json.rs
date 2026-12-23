@@ -70,9 +70,9 @@ impl JsonValue {
     /// Members keep their order. Strings escape `"`, `\` and every character
     /// below U+0020, and write everything else as UTF-8. `Int` and `UInt` are
     /// written exactly. A `Float` is written with the shortest digits that
-    /// read back as the same `f64`: with Rust's `Display` below 2^53, and
-    /// with an exponent from 2^53 up, so its text reads back as the same
-    /// number, not as another integer.
+    /// read back as the same `f64`: with Rust's `Display` below 2^53 in
+    /// size, and with an exponent from 2^53 in size, positive or negative, so
+    /// its text reads back as the same number, not as another integer.
     ///
     /// A `Float` that is NaN or an infinity, at any depth, fails with
     /// [`Unencodable::NonFinite`], and an array or object past
