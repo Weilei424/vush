@@ -293,7 +293,8 @@ fn invalid_name(var: &VarRef) -> Option<PlanErrorKind> {
 /// `Content-Length`, can still be read from a response.
 ///
 /// The entry that is `past_max`, the one [`first_past_max_variables`] found,
-/// also gets `max_variables`' error at its name, after its other checks.
+/// also gets `max_variables`' error at its name, before its `header`'s check:
+/// the name's own key comes first in plan order.
 pub(super) fn extract_names(
     extract: &[Extraction],
     past_max: Option<&Extraction>,
@@ -306,13 +307,13 @@ pub(super) fn extract_names(
         if let Some(kind) = name_problem(name, true) {
             push(errors, &name_at, kind);
         }
+        if past_max.is_some_and(|past| std::ptr::eq(past, extraction)) {
+            push(errors, &name_at, PlanErrorKind::TooManyVariables);
+        }
         if let ExtractSource::Header(header) = &extraction.source
             && let Some(kind) = values::header_name_problem(header)
         {
             push(errors, &name_at.key("header"), kind);
-        }
-        if past_max.is_some_and(|past| std::ptr::eq(past, extraction)) {
-            push(errors, &name_at, PlanErrorKind::TooManyVariables);
         }
     }
 }
