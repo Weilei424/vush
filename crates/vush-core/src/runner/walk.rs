@@ -403,7 +403,7 @@ fn limit_ended(frames: &[Frame<'_>], now: Instant) -> IterationEnd {
 }
 
 /// A future that wakes its own waker and returns `Pending` once, so the
-/// runtime can run other tasks before the walk goes on. Core has no Tokio,
+/// runtime can run other tasks before its caller goes on. Core has no Tokio,
 /// so it is written with std only.
 #[derive(Default)]
 pub(super) struct Yield {
