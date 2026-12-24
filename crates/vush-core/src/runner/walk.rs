@@ -406,7 +406,7 @@ fn limit_ended(frames: &[Frame<'_>], now: Instant) -> IterationEnd {
 /// runtime can run other tasks before the walk goes on. Core has no Tokio,
 /// so it is written with std only.
 #[derive(Default)]
-struct Yield {
+pub(super) struct Yield {
     yielded: bool,
 }
 
