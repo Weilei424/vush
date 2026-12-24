@@ -703,7 +703,7 @@
 
 ## Phase 4 Execution Checklist — Stateful VUs and closed scheduling
 
-- [ ] P4.1 Implement VU lifecycle/ownership; one iteration at a time; persistent state by default. (design approved 2026-12-23)
+- [x] P4.1 Implement VU lifecycle/ownership; one iteration at a time; persistent state by default. (design approved 2026-12-23, finished 2026-12-24)
   - From P3.1: each user gets one `UserState` and one `Vu`, and a loop that calls `ScenarioRunner::run_iteration`. Decide whether user numbers are unique per scenario or per run, whether a retired user's number comes back, and what `vu.iteration` is in `vu_setup` and `vu_teardown`. Decided below.
   - Decisions: user numbers are unique across the run, in blocks by scenario order (each block holds its scenario's peak user count), and a retired number is reused, the lowest free first. `vu.iteration` is 0 in `vu_setup`, and in `vu_teardown` the number of iterations the user started. `iterations: N` counts every iteration the user starts, failed or cancelled ones too. A user lives in core with no runtime, and P4.1 runs `persist` only.
   - [x] `vush_core::runner::User`: owns its number, its count of started iterations and its `UserState`. `run_iteration` counts an iteration as it starts (the count stops at `u64::MAX`), and `&mut self` means one iteration at a time. `Shared` carries the runner, executor, timer and scopes a scenario's users share.
@@ -713,7 +713,7 @@
   - [x] The shop flow on the real executor runs each user through `UserNumbers` and `User::run_closed`, with every expectation unchanged.
   - [x] Schema doc: user numbers, `vu.iteration` in the user hooks, the new check, and what `iterations` counts. `ARCHITECTURE_NOTES.md` §4.4: users and their numbering.
   - [x] Fix from Codex's review (2026-12-24, on `61cf5cd`): `UserNumbers::new` added up the peaks of every scenario before its own, so building one table per scenario took quadratic time: Codex measured 24,000 scenarios at 439 ms. `WorkloadPlan::new` now works out each block's first number once, and a table reads its own: 24,000 scenarios take 154 µs (420 ms before, on the same machine). A test pins the first numbers of four load kinds.
-  - [ ] CI green on all four runners after the user pushes.
+  - [x] CI green on all four runners after the user pushes. Run 51625657664 on `56c0673`, 2026-12-24, covering every fix through Codex's review.
 - [ ] P4.2 Implement fixed and ramping VU schedules; avoid one OS thread per VU.
   - Decide a ceiling on VU counts from measurements. P1.3 sets none.
   - From P4.1: spawn users with `User::run_closed`, take their numbers from each scenario's `UserNumbers`, and build each user's `Stop` from the schedule. Decide what a duration stop does to an iteration that is running: P4.1's loop lets it finish, and only dropping its future cuts it short. At most a block's size of users may hold numbers at once, and a stopping user keeps its number until its `vu_teardown` ends (P4.4). A ramp that rises while users are still stopping must count them toward its level, reuse a stopping user, or wait for a number: it never starts a user without one, and `take` giving `None` is never an error for a file `vush validate` accepts. Consider retiring the highest numbers first, so the numbers in use stay `1..=k` and `${vu.id}` is the same on every run.
