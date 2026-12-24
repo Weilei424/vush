@@ -1,0 +1,748 @@
+//! The closed load scheduler, on the simulated runtime: when users start
+//! and stop, which numbers they hold, and how a run ends.
+
+use std::collections::BTreeSet;
+use std::sync::PoisonError;
+
+use vush_core::plan::{QueuePolicy, RateSchedule, Scalar, Stage};
+use vush_core::runner::{ClosedEnd, ClosedLoad, IterationSink, StepSink, Team, UserSinks};
+
+use super::sim::{Dropping, Sim};
+use super::*;
+
+fn ms(millis: u64) -> Duration {
+    Duration::from_millis(millis)
+}
+
+fn secs(secs: u64) -> Duration {
+    Duration::from_secs(secs)
+}
+
+fn n(number: u32) -> NonZeroU32 {
+    NonZeroU32::new(number).unwrap()
+}
+
+/// A fixed load of `vus` users that each run `iterations`.
+fn counted(vus: u32, iterations: u64) -> ClosedVusLoad {
+    ClosedVusLoad::Fixed {
+        vus: n(vus),
+        stop: ClosedStop::IterationsPerVu(NonZeroU64::new(iterations).unwrap()),
+    }
+}
+
+/// A fixed load of `vus` users for `duration`.
+fn timed(vus: u32, duration: Duration) -> ClosedVusLoad {
+    ClosedVusLoad::Fixed {
+        vus: n(vus),
+        stop: ClosedStop::Duration(duration),
+    }
+}
+
+/// A ramp from `start` through `stages`, each a `to` and an `over`.
+fn ramp(start: u32, stages: &[(u32, Duration)]) -> ClosedVusLoad {
+    ClosedVusLoad::Ramping {
+        start,
+        stages: stages
+            .iter()
+            .map(|&(to, over)| Stage { to, over })
+            .collect(),
+    }
+}
+
+/// A scenario named `name` with `load` and `steps`.
+fn closed(name: &str, load: ClosedVusLoad, steps: Vec<Step>) -> Scenario {
+    Scenario {
+        name: name.to_owned(),
+        load: LoadModel::ClosedVus(load),
+        ..scenario(steps)
+    }
+}
+
+/// Steps that wait `then` for user `id`, and `otherwise` for every other.
+fn by_user(id: i64, then: Vec<Step>, otherwise: Vec<Step>) -> Vec<Step> {
+    vec![Step::If(IfStep {
+        when: Condition::Compare {
+            var: VarRef::VuId,
+            op: Comparison::Equals(Scalar::Number(JsonNumber::Int(id))),
+        },
+        then,
+        otherwise,
+    })]
+}
+
+/// What a team on `sim` shares for scenario `index` of a plan of
+/// `scenarios`, with the scripted executor and empty values.
+fn team(scenarios: Vec<Scenario>, index: usize, sim: &Sim) -> Team<Fake, Sim> {
+    Team {
+        runner: Arc::new(ScenarioRunner::new(plan(None, scenarios), index).unwrap()),
+        executor: Arc::new(Fake::new(vec![])),
+        timer: Arc::new(sim.clone()),
+        env: Arc::default(),
+        global: Arc::default(),
+        scenario: Arc::default(),
+    }
+}
+
+/// What the log saw of one user number.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Seen {
+    /// A user started: its sinks were made.
+    Start,
+    /// The user's iteration with this count completed.
+    Iteration(u64),
+    /// The user's iteration with this count failed.
+    Failed(u64),
+    /// The user's task ended: its iteration sink dropped.
+    End,
+}
+
+/// Each sighting: the time since zero, the user number and what was seen.
+type Sightings = Vec<(Duration, u32, Seen)>;
+
+/// A recording [`UserSinks`], with the simulated time of each sighting. It
+/// can be told to panic as one user's first iteration ends.
+#[derive(Clone)]
+struct Log {
+    sim: Sim,
+    seen: Arc<Mutex<Sightings>>,
+    panic_on: Option<u32>,
+}
+
+impl Log {
+    fn new(sim: &Sim) -> Log {
+        Log {
+            sim: sim.clone(),
+            seen: Arc::default(),
+            panic_on: None,
+        }
+    }
+
+    fn push(&self, id: u32, seen: Seen) {
+        let at = self.sim.elapsed();
+        self.seen
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((at, id, seen));
+    }
+
+    fn seen(&self) -> Sightings {
+        self.seen
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+}
+
+/// Drops every step report.
+struct Ignore;
+
+impl StepSink for Ignore {
+    fn report(&mut self, _: StepReport) {}
+}
+
+/// One user's iteration sink: it logs each ending, and the user's end as it
+/// drops.
+struct Ends {
+    id: u32,
+    log: Log,
+}
+
+impl IterationSink for Ends {
+    fn ended(&mut self, vu: Vu, end: IterationEnd) {
+        assert_eq!(vu.id.get(), self.id);
+        if self.log.panic_on == Some(self.id) && vu.iteration == 0 {
+            panic!("user {} panics as its first iteration ends", self.id);
+        }
+        let seen = match end {
+            IterationEnd::Completed => Seen::Iteration(vu.iteration),
+            IterationEnd::Failed { .. } => Seen::Failed(vu.iteration),
+        };
+        self.log.push(self.id, seen);
+    }
+}
+
+impl Drop for Ends {
+    fn drop(&mut self) {
+        self.log.push(self.id, Seen::End);
+    }
+}
+
+impl UserSinks for Log {
+    type Steps = Ignore;
+    type Ends = Ends;
+
+    fn sinks(&self, id: NonZeroU32) -> (Ignore, Ends) {
+        self.push(id.get(), Seen::Start);
+        let log = self.clone();
+        (Ignore, Ends { id: id.get(), log })
+    }
+}
+
+/// Checks that no two live users share a number, and that every number is
+/// in the block of `size` numbers from `first`, so holders never pass it.
+fn check_numbers(seen: &Sightings, first: u32, size: u32) {
+    let mut live = BTreeSet::new();
+    for &(at, id, what) in seen {
+        match what {
+            Seen::Start => {
+                assert!(
+                    (first..first + size).contains(&id),
+                    "user {id} at {at:?} is outside the block"
+                );
+                assert!(live.insert(id), "two live users hold {id} at {at:?}");
+            }
+            Seen::End => assert!(live.remove(&id), "user {id} ended twice at {at:?}"),
+            Seen::Iteration(_) | Seen::Failed(_) => {
+                assert!(live.contains(&id), "user {id} isn't live at {at:?}");
+            }
+        }
+    }
+}
+
+/// What a run left: how it ended, when `run` returned, and the sightings.
+struct Ran {
+    end: ClosedEnd,
+    at: Duration,
+    seen: Sightings,
+}
+
+/// Runs scenario `index` of `scenarios` on `sim`, with users logged into
+/// `log`, then checks the numbers against the block of `first` and `size`
+/// and that no task panicked unless `log` was told to make one.
+fn run_with(sim: &Sim, log: Log, scenarios: Vec<Scenario>, index: usize, block: (u32, u32)) -> Ran {
+    let load = ClosedLoad::new(team(scenarios, index, sim)).unwrap();
+    let panics = usize::from(log.panic_on.is_some());
+    let end = sim.run(load.run(sim, Arc::new(log.clone())));
+    let ran = Ran {
+        end,
+        at: sim.elapsed(),
+        seen: log.seen(),
+    };
+    check_numbers(&ran.seen, block.0, block.1);
+    assert_eq!(sim.panics(), panics);
+    ran
+}
+
+/// Runs the only scenario, of `load` and `steps`, on `sim`.
+fn run_on(sim: &Sim, load: ClosedVusLoad, steps: Vec<Step>) -> Ran {
+    let size = LoadModel::ClosedVus(load.clone()).peak_users();
+    let log = Log::new(sim);
+    run_with(sim, log, vec![closed("s0", load, steps)], 0, (1, size))
+}
+
+/// The same, on a new plain runtime.
+fn run_one(load: ClosedVusLoad, steps: Vec<Step>) -> Ran {
+    run_on(&Sim::new(), load, steps)
+}
+
+/// Every user start, as the time and the number.
+fn starts(seen: &Sightings) -> Vec<(Duration, u32)> {
+    seen.iter()
+        .filter(|(_, _, what)| *what == Seen::Start)
+        .map(|&(at, id, _)| (at, id))
+        .collect()
+}
+
+/// What was seen of number `id`, in order.
+fn of(seen: &Sightings, id: u32) -> Vec<(Duration, Seen)> {
+    seen.iter()
+        .filter(|(_, number, _)| *number == id)
+        .map(|&(at, _, what)| (at, what))
+        .collect()
+}
+
+/// A user's life: its start at `start`, an iteration ending at each of
+/// `ends`, and its end with the last.
+fn life(start: Duration, ends: &[Duration]) -> Vec<(Duration, Seen)> {
+    let mut seen = vec![(start, Seen::Start)];
+    for (count, &end) in (0..).zip(ends) {
+        seen.push((end, Seen::Iteration(count)));
+    }
+    seen.push((*ends.last().unwrap(), Seen::End));
+    seen
+}
+
+/// The numbers held at `at`: started by then and not yet ended.
+fn held_at(seen: &Sightings, at: Duration) -> BTreeSet<u32> {
+    let mut held = BTreeSet::new();
+    for &(_, id, what) in seen.iter().filter(|(when, ..)| *when <= at) {
+        match what {
+            Seen::Start => {
+                held.insert(id);
+            }
+            Seen::End => {
+                held.remove(&id);
+            }
+            Seen::Iteration(_) | Seen::Failed(_) => {}
+        }
+    }
+    held
+}
+
+#[test]
+fn fixed_iterations_run_each_user_n_times() {
+    let ran = run_one(counted(3, 2), vec![wait(secs(1))]);
+    assert_eq!(ran.end, ClosedEnd { unfinished: 0 });
+    assert_eq!(ran.at, secs(2));
+    assert_eq!(
+        starts(&ran.seen),
+        [
+            (Duration::ZERO, 1),
+            (Duration::ZERO, 2),
+            (Duration::ZERO, 3)
+        ]
+    );
+    for id in 1..=3 {
+        assert_eq!(
+            of(&ran.seen, id),
+            life(Duration::ZERO, &[secs(1), secs(2)]),
+            "user {id}"
+        );
+    }
+}
+
+#[test]
+fn fixed_duration_lets_the_last_iteration_finish() {
+    let ran = run_one(timed(2, secs(10)), vec![wait(secs(3))]);
+    assert_eq!(ran.end, ClosedEnd { unfinished: 0 });
+    assert_eq!(ran.at, secs(12));
+    assert_eq!(
+        starts(&ran.seen),
+        [(Duration::ZERO, 1), (Duration::ZERO, 2)]
+    );
+    for id in 1..=2 {
+        assert_eq!(
+            of(&ran.seen, id),
+            life(Duration::ZERO, &[secs(3), secs(6), secs(9), secs(12)]),
+            "user {id}"
+        );
+    }
+}
+
+#[test]
+fn an_iteration_ending_at_the_end_is_the_last() {
+    let ran = run_one(timed(2, secs(10)), vec![wait(secs(5))]);
+    assert_eq!(ran.end, ClosedEnd { unfinished: 0 });
+    assert_eq!(ran.at, secs(10));
+    for id in 1..=2 {
+        assert_eq!(
+            of(&ran.seen, id),
+            life(Duration::ZERO, &[secs(5), secs(10)]),
+            "user {id}"
+        );
+    }
+}
+
+#[test]
+fn a_ramp_follows_its_stages() {
+    // No iteration of users 1 to 10 ends on a level change: `26 - 2k`
+    // seconds is never a multiple of 650 ms.
+    let stages = [(10, secs(10)), (10, secs(5)), (0, secs(10))];
+    let ran = run_one(ramp(0, &stages), vec![wait(ms(650))]);
+    assert_eq!(ran.end, ClosedEnd { unfinished: 0 });
+    let expected: Vec<_> = (1..=10).map(|k| (secs(u64::from(k)), k)).collect();
+    assert_eq!(starts(&ran.seen), expected);
+    let mut last = Duration::ZERO;
+    for k in 1..=10_u64 {
+        // User `k` starts at `k` s and is told to stop at `26 - k` s, user
+        // 1 by the ramp's end at 25 s. Its last iteration is the first to
+        // end after that.
+        let start = 1_000 * k;
+        let stop = 1_000 * (26 - k);
+        let count = (stop - start) / 650 + 1;
+        let ends: Vec<_> = (1..=count).map(|i| ms(start + 650 * i)).collect();
+        assert_eq!(
+            of(&ran.seen, u32::try_from(k).unwrap()),
+            life(ms(start), &ends),
+            "user {k}"
+        );
+        last = last.max(*ends.last().unwrap());
+    }
+    assert_eq!(last, ms(25_050));
+    assert_eq!(ran.at, last);
+}
+
+#[test]
+fn a_zero_length_stage_jumps_at_once() {
+    let stages = [(1, secs(2)), (3, Duration::ZERO), (3, secs(5))];
+    let ran = run_one(ramp(1, &stages), vec![wait(ms(700))]);
+    assert_eq!(ran.end, ClosedEnd { unfinished: 0 });
+    assert_eq!(
+        starts(&ran.seen),
+        [(Duration::ZERO, 1), (secs(2), 2), (secs(2), 3)]
+    );
+    // The ramp ends at 7 s: user 1's tenth iteration ends right then, and
+    // users 2 and 3 finish their eighth at 7.6 s.
+    let first: Vec<_> = (1..=10).map(|i| ms(700 * i)).collect();
+    assert_eq!(of(&ran.seen, 1), life(Duration::ZERO, &first));
+    assert_eq!(ran.at, ms(7_600));
+}
+
+#[test]
+fn a_level_held_for_no_time_starts_no_user() {
+    let stages = [
+        (1, secs(2)),
+        (3, Duration::ZERO),
+        (1, Duration::ZERO),
+        (1, secs(3)),
+    ];
+    let ran = run_one(ramp(1, &stages), vec![wait(ms(700))]);
+    assert_eq!(ran.end, ClosedEnd { unfinished: 0 });
+    assert_eq!(starts(&ran.seen), [(Duration::ZERO, 1)]);
+    assert_eq!(ran.at, ms(5_600));
+}
+
+#[test]
+fn start_users_begin_at_time_zero() {
+    let ran = run_one(ramp(3, &[(3, secs(5))]), vec![wait(secs(2))]);
+    assert_eq!(ran.end, ClosedEnd { unfinished: 0 });
+    assert_eq!(
+        starts(&ran.seen),
+        [
+            (Duration::ZERO, 1),
+            (Duration::ZERO, 2),
+            (Duration::ZERO, 3)
+        ]
+    );
+    for id in 1..=3 {
+        assert_eq!(
+            of(&ran.seen, id),
+            life(Duration::ZERO, &[secs(2), secs(4), secs(6)]),
+            "user {id}"
+        );
+    }
+}
+
+#[test]
+fn the_end_starts_no_user_at_or_after_it() {
+    let ran = run_one(ramp(0, &[(10, secs(10))]), vec![wait(ms(700))]);
+    assert_eq!(ran.end, ClosedEnd { unfinished: 0 });
+    let expected: Vec<_> = (1..=9).map(|k| (secs(u64::from(k)), k)).collect();
+    assert_eq!(starts(&ran.seen), expected);
+    assert!(of(&ran.seen, 10).is_empty());
+}
+
+#[test]
+fn a_rise_while_users_stop_waits_for_their_places() {
+    let stages = [
+        (5, secs(2)),
+        (2, Duration::ZERO),
+        (2, secs(1)),
+        (5, Duration::ZERO),
+        (5, secs(10)),
+    ];
+    let ran = run_one(ramp(5, &stages), vec![wait(secs(4))]);
+    assert_eq!(ran.end, ClosedEnd { unfinished: 0 });
+    let zero = Duration::ZERO;
+    assert_eq!(
+        starts(&ran.seen),
+        [
+            (zero, 1),
+            (zero, 2),
+            (zero, 3),
+            (zero, 4),
+            (zero, 5),
+            (secs(4), 3),
+            (secs(4), 4),
+            (secs(4), 5),
+        ]
+    );
+    // Users 3, 4 and 5 are told to stop at 2 s and end at 4 s. Their places
+    // start new users then, which run to the ramp's end at 13 s.
+    let again = [secs(8), secs(12), secs(16)];
+    for id in 3..=5 {
+        let mut expected = life(zero, &[secs(4)]);
+        expected.extend(life(secs(4), &again));
+        assert_eq!(of(&ran.seen, id), expected, "user {id}");
+    }
+    for id in 1..=2 {
+        let ends = [secs(4), secs(8), secs(12), secs(16)];
+        assert_eq!(of(&ran.seen, id), life(zero, &ends), "user {id}");
+    }
+    assert_eq!(ran.at, secs(16));
+}
+
+#[test]
+fn a_free_place_starts_while_a_higher_user_stops() {
+    // At 1 s the level falls to 1, so users 3 and 2 are told to stop. User
+    // 2 ends at 1.5 s, and as the level rises to 2 at 2 s its place starts
+    // a new user, though user 3 still holds its place until 3 s: a stopping
+    // user past the level doesn't hold back a free place within it.
+    let stages = [
+        (3, secs(1)),
+        (1, Duration::ZERO),
+        (1, secs(1)),
+        (2, Duration::ZERO),
+        (2, secs(10)),
+    ];
+    let steps = by_user(2, vec![wait(ms(1_500))], vec![wait(secs(3))]);
+    let ran = run_one(ramp(3, &stages), steps);
+    assert_eq!(ran.end, ClosedEnd { unfinished: 0 });
+    let zero = Duration::ZERO;
+    assert_eq!(
+        starts(&ran.seen),
+        [(zero, 1), (zero, 2), (zero, 3), (secs(2), 2)]
+    );
+    assert_eq!(of(&ran.seen, 3), life(zero, &[secs(3)]));
+    // The new user 2 runs to the ramp's end at 12 s.
+    let mut expected = life(zero, &[ms(1_500)]);
+    let again: Vec<_> = (1..=7).map(|i| ms(2_000 + 1_500 * i)).collect();
+    expected.extend(life(secs(2), &again));
+    assert_eq!(of(&ran.seen, 2), expected);
+    assert_eq!(ran.at, ms(12_500));
+}
+
+#[test]
+fn numbers_dont_follow_the_order_users_end_in() {
+    let stages = [
+        (5, ms(500)),
+        (2, Duration::ZERO),
+        (2, ms(100)),
+        (5, Duration::ZERO),
+        (5, ms(1_900)),
+        (3, Duration::ZERO),
+        (3, secs(10)),
+    ];
+    // In run A user 4 ends first among the stopping users, and in run B
+    // user 3 does.
+    for first in [4, 3] {
+        let steps = by_user(first, vec![wait(secs(1))], vec![wait(secs(3))]);
+        let ran = run_one(ramp(5, &stages), steps);
+        assert_eq!(ran.end, ClosedEnd { unfinished: 0 });
+        assert_eq!(
+            held_at(&ran.seen, secs(5)),
+            BTreeSet::from([1, 2, 3]),
+            "user {first} ending first"
+        );
+    }
+}
+
+#[test]
+fn an_end_and_a_level_change_in_one_wake() {
+    // User 3 is told to stop at 1 s, and its loop ends at 2 s, as the level
+    // changes. On the plain runtime the scheduler's own sleep wakes it at
+    // 2 s first, and user 3's end wakes it again. On the lagging one its
+    // sleeps wake 500 ms late, and user 3's iteration is a 1.5 s `wait`
+    // that wakes at 2 s, so user 3's end wakes the scheduler at 2 s and it
+    // sees both in one wake. Users 1 and 2 take another time, so none of
+    // their iterations ends as the level changes.
+    struct Order {
+        lag: Duration,
+        own: Duration,
+        others: Duration,
+        /// When user 2's iterations end.
+        second: [Duration; 2],
+    }
+    let orders = [
+        Order {
+            lag: Duration::ZERO,
+            own: secs(2),
+            others: ms(1_500),
+            second: [ms(1_500), secs(3)],
+        },
+        Order {
+            lag: ms(500),
+            own: ms(1_500),
+            others: ms(1_200),
+            second: [ms(1_700), ms(3_400)],
+        },
+    ];
+    let start = [(3, secs(1)), (2, Duration::ZERO), (2, secs(1))];
+    let zero = Duration::ZERO;
+    for order in orders {
+        let steps = by_user(3, vec![wait(order.own)], vec![wait(order.others)]);
+
+        let mut falling = start.to_vec();
+        falling.extend([(1, Duration::ZERO), (1, secs(5))]);
+        let ran = run_on(&Sim::lagging(order.lag), ramp(3, &falling), steps.clone());
+        assert_eq!(ran.end, ClosedEnd { unfinished: 0 });
+        assert_eq!(starts(&ran.seen), [(zero, 1), (zero, 2), (zero, 3)]);
+        assert_eq!(of(&ran.seen, 3), life(zero, &[secs(2)]));
+        // User 2 is told to stop at 2 s, and finishes the iteration it is in.
+        assert_eq!(of(&ran.seen, 2), life(zero, &order.second));
+
+        let mut rising = start.to_vec();
+        rising.extend([(3, Duration::ZERO), (3, secs(5))]);
+        let ran = run_on(&Sim::lagging(order.lag), ramp(3, &rising), steps);
+        assert_eq!(ran.end, ClosedEnd { unfinished: 0 });
+        assert_eq!(
+            starts(&ran.seen),
+            [(zero, 1), (zero, 2), (zero, 3), (secs(2), 3)]
+        );
+        // The new user 3 runs to the ramp's end at 7 s.
+        let mut expected = life(zero, &[secs(2)]);
+        expected.extend(life(secs(2), &[secs(4), secs(6), secs(8)]));
+        assert_eq!(of(&ran.seen, 3), expected);
+    }
+}
+
+#[test]
+fn a_ramp_through_zero_starts_from_the_first_number() {
+    let stages = [
+        (2, secs(1)),
+        (0, Duration::ZERO),
+        (0, secs(1)),
+        (2, Duration::ZERO),
+        (2, secs(5)),
+    ];
+    let ran = run_one(ramp(2, &stages), vec![wait(ms(300))]);
+    assert_eq!(ran.end, ClosedEnd { unfinished: 0 });
+    let zero = Duration::ZERO;
+    assert_eq!(
+        starts(&ran.seen),
+        [(zero, 1), (zero, 2), (secs(2), 1), (secs(2), 2)]
+    );
+    let first = [ms(300), ms(600), ms(900), ms(1_200)];
+    let again: Vec<_> = (1..=17).map(|i| ms(2_000 + 300 * i)).collect();
+    for id in 1..=2 {
+        let mut expected = life(zero, &first);
+        expected.extend(life(secs(2), &again));
+        assert_eq!(of(&ran.seen, id), expected, "user {id}");
+    }
+}
+
+#[test]
+fn a_later_scenarios_ramp_uses_its_own_block() {
+    let stages = [(2, secs(1)), (1, Duration::ZERO), (1, secs(5))];
+    let scenarios = vec![
+        closed("s0", counted(2, 1), vec![wait(ms(300))]),
+        closed("s1", ramp(2, &stages), vec![wait(ms(300))]),
+    ];
+    let sim = Sim::new();
+    let ran = run_with(&sim, Log::new(&sim), scenarios, 1, (3, 2));
+    assert_eq!(ran.end, ClosedEnd { unfinished: 0 });
+    let zero = Duration::ZERO;
+    assert_eq!(starts(&ran.seen), [(zero, 3), (zero, 4)]);
+    // User 4, in place 2, is told to stop at 1 s. User 3 runs to the end
+    // at 6 s, where its twentieth iteration ends.
+    let first = [ms(300), ms(600), ms(900), ms(1_200)];
+    assert_eq!(of(&ran.seen, 4), life(zero, &first));
+    let ends: Vec<_> = (1..=20).map(|i| ms(300 * i)).collect();
+    assert_eq!(of(&ran.seen, 3), life(zero, &ends));
+}
+
+#[test]
+fn a_load_that_isnt_closed_is_refused() {
+    let schedule = RateSchedule::Fixed {
+        rate: "1/s".parse().unwrap(),
+        duration: secs(1),
+    };
+    let loads = [
+        LoadModel::IterationRate {
+            schedule: schedule.clone(),
+            max_vus: n(2),
+            queue: QueuePolicy::default(),
+        },
+        LoadModel::RequestRate {
+            schedule,
+            vus: n(2),
+        },
+    ];
+    let sim = Sim::new();
+    for load in loads {
+        let found = Scenario {
+            load,
+            ..scenario(vec![wait(secs(1))])
+        };
+        let refused = ClosedLoad::new(team(vec![found], 0, &sim)).err();
+        assert_eq!(refused, Some(RunnerError::NotClosed));
+    }
+    assert_eq!(
+        RunnerError::NotClosed.to_string(),
+        "the scenario's load isn't closed_vus"
+    );
+}
+
+#[test]
+fn a_panicking_user_is_not_replaced() {
+    let sim = Sim::new();
+    let log = Log {
+        panic_on: Some(2),
+        ..Log::new(&sim)
+    };
+    let load = ramp(2, &[(2, secs(5))]);
+    let ran = run_with(
+        &sim,
+        log,
+        vec![closed("s0", load, vec![wait(secs(1))])],
+        0,
+        (1, 2),
+    );
+    assert_eq!(ran.end, ClosedEnd { unfinished: 1 });
+    assert_eq!(ran.at, secs(5));
+    let zero = Duration::ZERO;
+    assert_eq!(starts(&ran.seen), [(zero, 1), (zero, 2)]);
+    assert_eq!(
+        of(&ran.seen, 2),
+        [(zero, Seen::Start), (secs(1), Seen::End)]
+    );
+    let ends: Vec<_> = (1..=5).map(secs).collect();
+    assert_eq!(of(&ran.seen, 1), life(zero, &ends));
+}
+
+#[test]
+fn a_dropped_user_counts_as_unfinished() {
+    let sim = Sim::new();
+    let log = Log::new(&sim);
+    let scenarios = vec![closed("s0", counted(3, 1), vec![wait(secs(1))])];
+    let load = ClosedLoad::new(team(scenarios, 0, &sim)).unwrap();
+    let end = sim.run(load.run(&Dropping, Arc::new(log.clone())));
+    assert_eq!(end, ClosedEnd { unfinished: 3 });
+    assert_eq!(sim.elapsed(), Duration::ZERO);
+    let seen = log.seen();
+    check_numbers(&seen, 1, 3);
+    assert!(
+        seen.iter()
+            .all(|(_, _, what)| matches!(what, Seen::Start | Seen::End)),
+        "{seen:?}"
+    );
+}
+
+#[test]
+fn users_that_end_after_the_scheduler_is_dropped() {
+    let sim = Sim::new();
+    let log = Log::new(&sim);
+    let scenarios = vec![closed("s0", timed(2, secs(60)), vec![wait(secs(3))])];
+    let load = ClosedLoad::new(team(scenarios, 0, &sim)).unwrap();
+    let end = sim.run_until(load.run(&sim, Arc::new(log.clone())), secs(5));
+    assert_eq!(end, None);
+    assert_eq!(sim.panics(), 0);
+    assert_eq!(sim.elapsed(), secs(6));
+    let seen = log.seen();
+    check_numbers(&seen, 1, 2);
+    assert_eq!(starts(&seen), [(Duration::ZERO, 1), (Duration::ZERO, 2)]);
+    for id in 1..=2 {
+        assert_eq!(
+            of(&seen, id),
+            life(Duration::ZERO, &[secs(3), secs(6)]),
+            "user {id}"
+        );
+    }
+}
+
+#[test]
+fn a_late_wake_catches_up_in_one_step() {
+    let sim = Sim::lagging(ms(500));
+    let log = Log::new(&sim);
+    let load = ramp(0, &[(10_000, secs(1)), (10_000, secs(10))]);
+    let scenarios = vec![closed("s0", load, vec![wait(secs(60))])];
+    let load = ClosedLoad::new(team(scenarios, 0, &sim)).unwrap();
+    let end = sim.run_until(load.run(&sim, Arc::new(log.clone())), secs(2));
+    assert_eq!(end, None);
+    let seen = log.seen();
+    check_numbers(&seen, 1, 10_000);
+    let started = starts(&seen);
+    assert_eq!(started.len(), 10_000);
+    assert!(started.iter().all(|&(at, _)| at <= secs(2)));
+    assert!(sim.main_sleeps() <= 4, "{} sleeps", sim.main_sleeps());
+}
+
+#[test]
+fn the_load_future_is_send() {
+    fn is_send<F: Future + Send>(_: &F) {}
+    let sim = Sim::new();
+    let scenarios = vec![closed("s0", counted(1, 1), vec![wait(secs(1))])];
+    let load = ClosedLoad::new(team(scenarios, 0, &sim)).unwrap();
+    let future = load.run(&sim, Arc::new(Log::new(&sim)));
+    is_send(&future);
+}
