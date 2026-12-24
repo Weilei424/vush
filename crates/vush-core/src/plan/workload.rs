@@ -85,6 +85,8 @@ pub enum StatePolicy {
 #[derive(Debug, PartialEq)]
 pub struct WorkloadPlan {
     draft: PlanDraft,
+    /// The first user number of each scenario's block, in scenario order.
+    first_numbers: Vec<u32>,
 }
 
 const _: () = {
@@ -122,7 +124,11 @@ impl WorkloadPlan {
     pub fn new(draft: PlanDraft) -> Result<WorkloadPlan, Vec<PlanError>> {
         let errors = check::check(&draft);
         if errors.is_empty() {
-            Ok(WorkloadPlan { draft })
+            let first_numbers = first_numbers(&draft.scenarios);
+            Ok(WorkloadPlan {
+                draft,
+                first_numbers,
+            })
         } else {
             Err(errors)
         }
@@ -164,11 +170,38 @@ impl WorkloadPlan {
     pub fn scenarios(&self) -> &[Scenario] {
         &self.draft.scenarios
     }
+
+    /// The first number of the block of the scenario at index `scenario`, or
+    /// `None` when there is no such scenario.
+    pub(crate) fn first_user_number(&self, scenario: usize) -> Option<u32> {
+        self.first_numbers.get(scenario).copied()
+    }
+}
+
+/// Each scenario's first user number: one more than the peak user counts of
+/// the scenarios before it. Only for scenarios that passed the checks.
+fn first_numbers(scenarios: &[Scenario]) -> Vec<u32> {
+    let mut before = 0_u64;
+    scenarios
+        .iter()
+        .map(|scenario| {
+            let first = u32::try_from(1 + before).expect(
+                "WorkloadPlan::new keeps the peaks' sum within u32::MAX, \
+                 and every peak is at least 1",
+            );
+            before += u64::from(scenario.load.peak_users());
+            first
+        })
+        .collect()
 }
 
 #[cfg(test)]
 mod tests {
+    use std::num::NonZeroU32;
+    use std::time::Duration;
+
     use super::super::check::testing::{draft, scenario};
+    use super::super::load::{ClosedStop, ClosedVusLoad, QueuePolicy, RateSchedule, Stage};
     use super::*;
 
     #[test]
@@ -177,5 +210,45 @@ mod tests {
         assert_eq!(plan.name(), "test");
         assert_eq!(plan.scenarios()[1].name, "b");
         assert_eq!(plan.http(), &HttpSettings::default());
+    }
+
+    #[test]
+    fn first_user_numbers_follow_the_blocks() {
+        let non_zero = |n| NonZeroU32::new(n).unwrap();
+        let second = Duration::from_secs(1);
+        let schedule = RateSchedule::Fixed {
+            rate: "1/s".parse().unwrap(),
+            duration: second,
+        };
+        let loads = [
+            LoadModel::ClosedVus(ClosedVusLoad::Fixed {
+                vus: non_zero(2),
+                stop: ClosedStop::Duration(second),
+            }),
+            LoadModel::ClosedVus(ClosedVusLoad::Ramping {
+                start: 1,
+                stages: [5, 0].map(|to| Stage { to, over: second }).to_vec(),
+            }),
+            LoadModel::IterationRate {
+                schedule: schedule.clone(),
+                max_vus: non_zero(3),
+                queue: QueuePolicy::default(),
+            },
+            LoadModel::RequestRate {
+                schedule,
+                vus: non_zero(4),
+            },
+        ];
+        let scenarios = loads
+            .into_iter()
+            .enumerate()
+            .map(|(i, load)| Scenario {
+                load,
+                ..scenario(&format!("s{i}"))
+            })
+            .collect();
+        let plan = WorkloadPlan::new(draft(scenarios)).unwrap();
+        let firsts: Vec<_> = (0..=4).map(|i| plan.first_user_number(i)).collect();
+        assert_eq!(firsts, [Some(1), Some(3), Some(8), Some(11), None]);
     }
 }
