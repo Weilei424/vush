@@ -3,6 +3,7 @@
 //!
 //! One test crate, so every fixture in `common` is used by some test.
 
+mod closed;
 mod common;
 mod compression;
 mod contract;
