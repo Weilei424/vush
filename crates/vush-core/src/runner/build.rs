@@ -9,12 +9,15 @@ use crate::plan::{PathSegment, Step};
 pub enum RunnerError {
     /// The plan has no scenario at the index.
     NoScenario,
+    /// The scenario's load isn't `closed_vus`, so a closed load can't run it.
+    NotClosed,
 }
 
 impl fmt::Display for RunnerError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NoScenario => f.write_str("the plan has no scenario at that index"),
+            Self::NotClosed => f.write_str("the scenario's load isn't closed_vus"),
         }
     }
 }
