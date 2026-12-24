@@ -320,6 +320,16 @@ load:
     - { to: 0, over: 1m }
 ```
 
+**Users and numbers.** The scenario's users run at once. A level of `k` users means the scenario's first `k` user numbers (`vu.id`). A user that starts on a number an earlier user has left is a new user: it keeps none of that user's cookies or variables, and its `vu.iteration` starts at 0 again.
+
+**A fixed load** starts all `vus` users at time zero, in number order, and starts no user after that. With `iterations`, each user runs that many and ends, and is never replaced. With `duration`, every user is stopped once that time has passed.
+
+**A ramp** has `start` users at time zero. Each stage moves the level along a straight line, and one user starts, or is told to stop, each time the line reaches a whole number: `{ to: 10, over: 10s }` from `0` starts one user at 1s, 2s and so on up to 10s. A stage with `over: 0s` jumps to its `to` at once. A level held for no time starts no user. Every user is stopped at the end of the last stage, even if its `to` is above zero.
+
+**Stopping.** A user that is stopped starts no new iteration and finishes the one it is running. So a run can end up to one iteration after `duration` or the last stage. No user and no iteration starts at or after that time.
+
+When the level falls to `k`, the users numbered past the first `k` stop, the highest first. A number held by a stopping user starts a new user only once that user has ended, and only if the level still covers it. So a ramp that rises while users are stopping can, for up to one iteration, run fewer users than its level. The same file numbers its users the same way on every run.
+
 ### `iteration_rate`
 
 - `max_vus` (1 or more) is required. It is the most users that can run iterations at once.
