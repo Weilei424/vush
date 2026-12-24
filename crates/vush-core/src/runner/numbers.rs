@@ -67,6 +67,11 @@ impl UserNumbers {
 
     /// Frees `id` for a later [`take`](Self::take). A number this table hasn't
     /// handed out, or that is free already, changes nothing.
+    ///
+    /// Only the user that holds a number gives it back, once, after that user
+    /// is gone. The table can't tell a late give-back from a right one: giving
+    /// back a number that has since been handed out again frees it for a second
+    /// user.
     pub fn give_back(&mut self, id: NonZeroU32) {
         let id = id.get();
         if id >= self.first && u64::from(id) < self.next {
