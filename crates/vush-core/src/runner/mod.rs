@@ -29,4 +29,4 @@ pub use numbers::UserNumbers;
 pub use report::{HookEnd, IterationEnd, StepId, StepReport, StepSink};
 pub use scenario::ScenarioRunner;
 pub use step::{StepPolicy, StepResult, Timer, run_step};
-pub use user::{Shared, User};
+pub use user::{IterationSink, LoopEnd, Shared, Stop, User};
