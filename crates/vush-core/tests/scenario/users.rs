@@ -151,3 +151,276 @@ fn a_users_debug_shows_its_number_and_count_only() {
     assert_eq!(user.state().variables.get("token"), Some(&s("CANARY-7f3a")));
     assert_eq!(format!("{user:?}"), "User { id: 1, iterations: 1 }");
 }
+
+/// An ending as the loop tests keep it: the user's number, the iteration and
+/// the failed step, if any.
+type Ended = (u32, u64, Option<(usize, StepFailure)>);
+
+/// Runs `user`'s closed loop, ignores its step reports, and gives how it
+/// ended and the iterations that did.
+fn looped(
+    user: &mut User<()>,
+    shared: &Shared<'_, Fake, FakeTimer>,
+    limit: Option<u64>,
+    stop: &impl Stop,
+) -> (LoopEnd, Vec<Ended>) {
+    let mut ended = Vec::new();
+    let end = block_on(user.run_closed(
+        shared,
+        limit.map(|limit| NonZeroU64::new(limit).unwrap()),
+        stop,
+        &mut |_: StepReport| {},
+        &mut |vu: Vu, end| ended.push((vu.id.get(), vu.iteration, ending(end))),
+    ));
+    (end, ended)
+}
+
+#[test]
+fn the_loop_runs_until_its_limit() {
+    let runner = runner(vec![get("/u${vu.id}/i${vu.iteration}")]);
+    let fake = Fake::new((0..3).map(|_| ok(200, Duration::ZERO)).collect());
+    let timer = fake.timer();
+    let empty = Variables::new();
+    let shared = shared(&runner, &fake, &timer, &empty);
+    let mut user = User::new(n(1), ());
+    let (end, ended) = looped(&mut user, &shared, Some(3), &AtomicBool::new(false));
+    assert_eq!(end, LoopEnd::Limit);
+    assert_eq!(fake.paths(), ["/u1/i0", "/u1/i1", "/u1/i2"]);
+    assert_eq!(ended, [(1, 0, None), (1, 1, None), (1, 2, None)]);
+}
+
+#[test]
+fn failed_iterations_count_toward_the_limit() {
+    let runner = runner(vec![get("/i${vu.iteration}")]);
+    let fake = Fake::new(vec![ok(500, Duration::ZERO), ok(200, Duration::ZERO)]);
+    let timer = fake.timer();
+    let empty = Variables::new();
+    let shared = shared(&runner, &fake, &timer, &empty);
+    let mut user = User::new(n(1), ());
+    let (end, ended) = looped(&mut user, &shared, Some(2), &AtomicBool::new(false));
+    assert_eq!(end, LoopEnd::Limit);
+    assert_eq!(
+        ended,
+        [(1, 0, Some((0, StepFailure::Status))), (1, 1, None)]
+    );
+}
+
+#[test]
+fn a_stop_before_the_start_runs_nothing() {
+    let runner = runner(vec![get("/a")]);
+    let fake = Fake::new(vec![]);
+    let timer = fake.timer();
+    let empty = Variables::new();
+    let shared = shared(&runner, &fake, &timer, &empty);
+    let mut user = User::new(n(1), ());
+    let (end, ended) = looped(&mut user, &shared, None, &AtomicBool::new(true));
+    assert_eq!(end, LoopEnd::Stopped);
+    assert!(fake.paths().is_empty() && ended.is_empty());
+    assert_eq!(user.iterations(), 0);
+    // A closure is a stop too.
+    let (end, ended) = looped(&mut user, &shared, None, &|| true);
+    assert_eq!(end, LoopEnd::Stopped);
+    assert!(fake.paths().is_empty() && ended.is_empty());
+}
+
+#[test]
+fn a_stop_during_an_iteration_lets_it_finish() {
+    let runner = runner(vec![get("/a${vu.iteration}"), get("/b${vu.iteration}")]);
+    let fake = Fake::new((0..4).map(|_| ok(200, Duration::ZERO)).collect());
+    let timer = fake.timer();
+    let empty = Variables::new();
+    let shared = shared(&runner, &fake, &timer, &empty);
+    let mut user = User::new(n(1), ());
+    let stop = AtomicBool::new(false);
+    let mut reports = 0;
+    let mut ended = Vec::new();
+    let end = block_on(user.run_closed(
+        &shared,
+        None,
+        &stop,
+        &mut |_: StepReport| {
+            reports += 1;
+            // Iteration 1's first step.
+            if reports == 3 {
+                stop.store(true, Ordering::Release);
+            }
+        },
+        &mut |_: Vu, end| ended.push(end),
+    ));
+    assert_eq!(end, LoopEnd::Stopped);
+    assert_eq!(fake.paths(), ["/a0", "/b0", "/a1", "/b1"]);
+    assert_eq!(ended.len(), 2);
+}
+
+#[test]
+fn a_stop_set_by_ends_stops_before_the_next_iteration() {
+    let runner = runner(vec![get("/a")]);
+    let fake = Fake::new(vec![ok(200, Duration::ZERO)]);
+    let timer = fake.timer();
+    let empty = Variables::new();
+    let shared = shared(&runner, &fake, &timer, &empty);
+    let mut user = User::new(n(1), ());
+    let stop = AtomicBool::new(false);
+    let mut ended = Vec::new();
+    let end = block_on(user.run_closed(
+        &shared,
+        None,
+        &stop,
+        &mut |_: StepReport| {},
+        &mut |_: Vu, end| {
+            ended.push(end);
+            stop.store(true, Ordering::Release);
+        },
+    ));
+    assert_eq!(end, LoopEnd::Stopped);
+    assert_eq!(ended.len(), 1);
+}
+
+#[test]
+fn the_limit_wins_over_a_stop_at_the_same_check() {
+    let runner = runner(vec![get("/a")]);
+    let fake = Fake::new(vec![ok(200, Duration::ZERO)]);
+    let timer = fake.timer();
+    let empty = Variables::new();
+    let shared = shared(&runner, &fake, &timer, &empty);
+    let mut user = User::new(n(1), ());
+    let stop = AtomicBool::new(false);
+    let end = block_on(user.run_closed(
+        &shared,
+        Some(NonZeroU64::MIN),
+        &stop,
+        &mut |_: StepReport| {},
+        &mut |_: Vu, _| stop.store(true, Ordering::Release),
+    ));
+    assert_eq!(end, LoopEnd::Limit);
+}
+
+#[test]
+fn the_limit_counts_iterations_run_before_the_loop() {
+    let runner = runner(vec![get("/a")]);
+    let fake = Fake::new((0..2).map(|_| ok(200, Duration::ZERO)).collect());
+    let timer = fake.timer();
+    let empty = Variables::new();
+    let shared = shared(&runner, &fake, &timer, &empty);
+    let mut user = User::new(n(1), ());
+    once(&mut user, &shared);
+    once(&mut user, &shared);
+    let (end, ended) = looped(&mut user, &shared, Some(2), &AtomicBool::new(false));
+    assert_eq!(end, LoopEnd::Limit);
+    assert_eq!(fake.paths().len(), 2);
+    assert!(ended.is_empty());
+}
+
+#[test]
+fn dropping_the_loop_mid_iteration_reports_no_ending() {
+    let runner = runner(vec![get("/i${vu.iteration}")]);
+    let fake = Fake::new(vec![Reply::Stall]);
+    let timer = fake.timer();
+    let empty = Variables::new();
+    let shared = shared(&runner, &fake, &timer, &empty);
+    let mut user = User::new(n(1), ());
+    let stop = AtomicBool::new(false);
+    let mut sink = |_: StepReport| {};
+    let mut ended = Vec::new();
+    let mut ends = |_: Vu, end| ended.push(end);
+    let mut future = Box::pin(user.run_closed(&shared, None, &stop, &mut sink, &mut ends));
+    let poll = future
+        .as_mut()
+        .poll(&mut Context::from_waker(Waker::noop()));
+    assert!(poll.is_pending());
+    drop(future);
+    assert_eq!(user.iterations(), 1);
+    assert!(ended.is_empty());
+}
+
+#[test]
+fn dropping_the_loop_at_its_yield_starts_nothing() {
+    let runner = runner(vec![get("/i${vu.iteration}")]);
+    let fake = Fake::new(vec![ok(200, Duration::ZERO)]);
+    let timer = fake.timer();
+    let empty = Variables::new();
+    let shared = shared(&runner, &fake, &timer, &empty);
+    let mut user = User::new(n(1), ());
+    let stop = AtomicBool::new(false);
+    let mut sink = |_: StepReport| {};
+    let mut ended = Vec::new();
+    let mut ends = |_: Vu, end| ended.push(end);
+    let mut future = Box::pin(user.run_closed(&shared, None, &stop, &mut sink, &mut ends));
+    let poll = future
+        .as_mut()
+        .poll(&mut Context::from_waker(Waker::noop()));
+    assert!(poll.is_pending());
+    drop(future);
+    assert_eq!(user.iterations(), 1);
+    assert_eq!(ended.len(), 1);
+    assert_eq!(fake.paths(), ["/i0"]);
+}
+
+#[test]
+fn each_poll_runs_at_most_one_iteration_that_never_waits() {
+    // The first step needs a token that only the second extracts, so every
+    // iteration fails at once and sends nothing.
+    let runner = runner(vec![
+        get("/${token}"),
+        takes(get("/login"), "token", "X-Token"),
+    ]);
+    let fake = Fake::new(vec![]);
+    let timer = fake.timer();
+    let empty = Variables::new();
+    let shared = shared(&runner, &fake, &timer, &empty);
+    let stop = AtomicBool::new(false);
+    let mut context = Context::from_waker(Waker::noop());
+    let mut sink = |_: StepReport| {};
+
+    let mut user = User::new(n(1), ());
+    let mut ends = |_: Vu, end| {
+        assert_eq!(ending(end), Some((0, StepFailure::UnsetVariable)));
+    };
+    let mut future =
+        pin!(user.run_closed(&shared, NonZeroU64::new(1000), &stop, &mut sink, &mut ends));
+    let mut pending = 0;
+    while future.as_mut().poll(&mut context).is_pending() {
+        pending += 1;
+        assert!(pending <= 1000);
+    }
+    assert_eq!(pending, 1000);
+
+    let mut user = User::new(n(2), ());
+    let ended = AtomicUsize::new(0);
+    let mut sink = |_: StepReport| {};
+    let mut ends = |_: Vu, _| {
+        ended.fetch_add(1, Ordering::Relaxed);
+    };
+    {
+        let mut future = pin!(user.run_closed(&shared, None, &stop, &mut sink, &mut ends));
+        for polls in 1..=3 {
+            assert!(future.as_mut().poll(&mut context).is_pending());
+            assert_eq!(ended.load(Ordering::Relaxed), polls);
+        }
+        stop.store(true, Ordering::Release);
+        assert_eq!(
+            future.as_mut().poll(&mut context),
+            Poll::Ready(LoopEnd::Stopped)
+        );
+    }
+    assert_eq!(user.iterations(), 3);
+    assert_eq!(ended.load(Ordering::Relaxed), 3);
+    assert!(fake.paths().is_empty());
+}
+
+#[test]
+fn the_loop_future_is_send() {
+    fn assert_send<T: Send>(_: &T) {}
+
+    let runner = runner(vec![get("/a")]);
+    let fake = Fake::new(vec![]);
+    let timer = fake.timer();
+    let empty = Variables::new();
+    let shared = shared(&runner, &fake, &timer, &empty);
+    let mut user = User::new(n(1), ());
+    let stop = AtomicBool::new(false);
+    let mut sink = |_: StepReport| {};
+    let mut ends = |_: Vu, _| {};
+    let future = user.run_closed(&shared, None, &stop, &mut sink, &mut ends);
+    assert_send(&future);
+}
