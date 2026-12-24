@@ -111,11 +111,16 @@ scenarios:
 type Check = (String, String);
 
 /// Answers `/set?vu=<id>` by setting the cookie `vu=<id>`. It holds each
-/// `/check?vu=<id>` until eight have arrived, records it, and answers `200`
-/// when its `Cookie` is exactly `vu=<id>`, else `409`.
+/// `/gate` until eight have arrived, and records each `/check?vu=<id>`,
+/// answering `200` when its `Cookie` is exactly `vu=<id>`, else `409`.
+///
+/// A request's `Cookie` is chosen before it is sent, so holding `/check`
+/// itself would be too late. The gate comes first: every user's cookie of a
+/// round is stored before any user of that round chooses its `/check`
+/// cookie, so users that shared a jar would carry each other's.
 async fn cookie_shop(
     request: Request<Incoming>,
-    round: Arc<Barrier>,
+    gate: Arc<Barrier>,
     checks: Arc<Mutex<Vec<Check>>>,
 ) -> Reply {
     let user = request
@@ -125,15 +130,19 @@ async fn cookie_shop(
         .expect("every request names its user")
         .to_owned();
     let own = format!("vu={user}");
-    if request.uri().path() == "/set" {
-        return reply(200, &[("set-cookie", &own)], "");
+    match request.uri().path() {
+        "/set" => return reply(200, &[("set-cookie", &own)], ""),
+        "/gate" => {
+            gate.wait().await;
+            return reply(200, &[], "");
+        }
+        _ => {}
     }
     let cookie = request
         .headers()
         .get("cookie")
         .map(|value| value.to_str().unwrap().to_owned())
         .unwrap_or_default();
-    round.wait().await;
     let status = if cookie == own { 200 } else { 409 };
     checks.lock().unwrap().push((user, cookie));
     reply(status, &[], "")
@@ -143,10 +152,10 @@ async fn cookie_shop(
 /// Every check carries its own user's cookie and no other.
 #[tokio::test(flavor = "multi_thread")]
 async fn closed_users_keep_their_own_cookies() {
-    let round = Arc::new(Barrier::new(8));
+    let gate = Arc::new(Barrier::new(8));
     let checks = Arc::new(Mutex::new(Vec::new()));
     let seen = checks.clone();
-    let addr = spawn_h1(move |request| cookie_shop(request, round.clone(), seen.clone())).await;
+    let addr = spawn_h1(move |request| cookie_shop(request, gate.clone(), seen.clone())).await;
     let yaml = format!(
         r#"
 schema_version: 1
@@ -163,6 +172,11 @@ scenarios:
       - request:
           method: GET
           url: "http://{addr}/set?vu=${{vu.id}}"
+          expect:
+            status: 200
+      - request:
+          method: GET
+          url: "http://{addr}/gate?vu=${{vu.id}}"
           expect:
             status: 200
       - request:
