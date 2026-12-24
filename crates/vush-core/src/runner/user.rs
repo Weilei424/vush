@@ -1,12 +1,14 @@
 //! A user: its number, its count of iterations and its own state.
 
 use std::fmt;
-use std::num::NonZeroU32;
+use std::num::{NonZeroU32, NonZeroU64};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::inputs::{Iteration, Scopes, UserState, Vu};
 use super::report::{IterationEnd, StepSink};
 use super::scenario::ScenarioRunner;
 use super::step::Timer;
+use super::walk::Yield;
 use crate::protocol::http::HttpExecutor;
 
 /// What the users of one scenario share. `executor`, the users' sessions and
@@ -21,6 +23,55 @@ pub struct Shared<'a, E: HttpExecutor, T: Timer> {
     pub timer: &'a T,
     /// The values shared between users.
     pub scopes: Scopes<'a>,
+}
+
+/// Tells a user's loop whether to stop. [`User::run_closed`] asks before each
+/// iteration.
+pub trait Stop {
+    /// Whether the loop must start no further iteration.
+    fn stopped(&self) -> bool;
+}
+
+/// A flag stops the loop once it is `true`.
+impl Stop for AtomicBool {
+    fn stopped(&self) -> bool {
+        self.load(Ordering::Acquire)
+    }
+}
+
+/// A closure is a stop.
+impl<F: Fn() -> bool> Stop for F {
+    fn stopped(&self) -> bool {
+        self()
+    }
+}
+
+/// Where a user's loop tells how each iteration ended.
+///
+/// The loop calls it synchronously, once for each iteration that ended, before
+/// the next one starts. A sink must not wait or block: it aggregates in
+/// memory, or hands endings on without waiting. It returns nothing, so it
+/// changes the run only through what it shares with the caller, such as a
+/// [`Stop`].
+pub trait IterationSink {
+    /// Takes the ending of the iteration that ran as `vu`.
+    fn ended(&mut self, vu: Vu, end: IterationEnd);
+}
+
+/// A closure is a sink.
+impl<F: FnMut(Vu, IterationEnd)> IterationSink for F {
+    fn ended(&mut self, vu: Vu, end: IterationEnd) {
+        self(vu, end);
+    }
+}
+
+/// Why a user's loop ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoopEnd {
+    /// The user has started as many iterations as its limit.
+    Limit,
+    /// The stop told the loop to start no more.
+    Stopped,
 }
 
 /// One virtual user: its number (`vu.id`), how many iterations it has started
@@ -71,6 +122,57 @@ impl<S> User<S> {
     ) -> IterationEnd {
         let vu = self.start_iteration();
         self.run_numbered(vu, shared, sink).await
+    }
+
+    /// Runs the user's iterations one at a time, as
+    /// [`run_iteration`](Self::run_iteration) does, until the user reaches
+    /// `limit` or `stop` says to stop. `ends` gets each iteration's numbers
+    /// and ending.
+    ///
+    /// - **Checks.** Before each iteration, in order: a count that has reached
+    ///   `limit` gives [`LoopEnd::Limit`], then a `stop` that is stopped gives
+    ///   [`LoopEnd::Stopped`]. `limit` counts every iteration the user has
+    ///   started, also outside this loop.
+    /// - **Yields.** The loop yields once after every iteration and not before
+    ///   the first, so one poll runs at most one iteration that never waits,
+    ///   and a `stop` set between polls is seen.
+    /// - **Stopping.** A stop during an iteration lets it finish.
+    /// - **Cancelling.** Only dropping the future cuts an iteration short, and
+    ///   `ends` gets nothing for it. The iteration still counts.
+    /// - **Threads.** The future is `Send` when the executor's and the timer's
+    ///   futures are, the session, both sinks and `ends` are `Send`, and
+    ///   `stop` is `Sync`.
+    pub async fn run_closed<E, T, P, K, N>(
+        &mut self,
+        shared: &Shared<'_, E, T>,
+        limit: Option<NonZeroU64>,
+        stop: &P,
+        sink: &mut K,
+        ends: &mut N,
+    ) -> LoopEnd
+    where
+        E: HttpExecutor<Session = S>,
+        T: Timer,
+        P: Stop,
+        K: StepSink,
+        N: IterationSink,
+    {
+        let mut first = true;
+        loop {
+            if !first {
+                Yield::default().await;
+            }
+            first = false;
+            if limit.is_some_and(|limit| self.iterations >= limit.get()) {
+                return LoopEnd::Limit;
+            }
+            if stop.stopped() {
+                return LoopEnd::Stopped;
+            }
+            let vu = self.start_iteration();
+            let end = self.run_numbered(vu, shared, sink).await;
+            ends.ended(vu, end);
+        }
     }
 
     /// Counts an iteration as started, and gives the numbers it runs as.
