@@ -20,11 +20,11 @@ pub struct Iteration<'a, S> {
 /// Who runs an iteration, as `vu.id` and `vu.iteration` read it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Vu {
-    /// `vu.id`: the user's number, from 1. Phase 4 fills it.
+    /// `vu.id`: the user's number, from 1. [`User`](super::User) fills it.
     pub id: NonZeroU32,
     /// `vu.iteration`: how many iterations this user started before this
-    /// one, so 0 in its first, counting iterations that ended early. Phase 4
-    /// fills it.
+    /// one, so 0 in its first, counting iterations that ended early.
+    /// [`User`](super::User) fills it.
     pub iteration: u64,
 }
 
@@ -32,7 +32,7 @@ pub struct Vu {
 #[derive(Clone)]
 pub struct UserState<S> {
     /// The executor's session: cookies, and the user's own pool under
-    /// `pool: vu`. Phase 4 fills it, one per user, from
+    /// `pool: vu`. [`User`](super::User) fills it, one per user, from
     /// `HttpExecutor::new_session`.
     pub session: S,
     /// The user's own variables, which `${x}` reads: the names that
