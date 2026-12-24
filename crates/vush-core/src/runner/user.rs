@@ -114,7 +114,9 @@ impl<S> User<S> {
     /// The count goes up as the iteration starts, so failed and cancelled
     /// iterations count. It stops at `u64::MAX`. `&mut self` means a user
     /// runs one iteration at a time, and nothing between iterations touches
-    /// its state (`persist`). Cancelling follows the runner's rule.
+    /// its state (`persist`). The scenario's `state` isn't applied here: a
+    /// user keeps its variables and session whatever `state` says, until P4.3
+    /// adds `reset_each_iteration`. Cancelling follows the runner's rule.
     pub async fn run_iteration<E: HttpExecutor<Session = S>, T: Timer, K: StepSink>(
         &mut self,
         shared: &Shared<'_, E, T>,
@@ -139,9 +141,8 @@ impl<S> User<S> {
     /// - **Stopping.** A stop during an iteration lets it finish.
     /// - **Cancelling.** Only dropping the future cuts an iteration short, and
     ///   `ends` gets nothing for it. The iteration still counts.
-    /// - **Threads.** The future is `Send` when the executor's and the timer's
-    ///   futures are, the session, both sinks and `ends` are `Send`, and
-    ///   `stop` is `Sync`.
+    /// - **Threads.** The future is `Send` when `sink` and `ends` are `Send`
+    ///   and `stop` is `Sync`.
     pub async fn run_closed<E, T, P, K, N>(
         &mut self,
         shared: &Shared<'_, E, T>,
