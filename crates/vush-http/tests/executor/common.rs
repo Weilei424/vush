@@ -883,7 +883,15 @@ pub fn redirecting(
 /// Holds each request until two have arrived, then echoes it. Two hops
 /// can both be answered only if the client has them in flight together.
 pub fn after_two_arrivals() -> impl Fn(Request<Incoming>) -> ReplyFuture + Send + Sync + 'static {
-    let barrier = Arc::new(Barrier::new(2));
+    after_arrivals(2)
+}
+
+/// Holds each request until `n` have arrived, then echoes it. `n` hops can
+/// all be answered only if the client has them in flight together.
+pub fn after_arrivals(
+    n: usize,
+) -> impl Fn(Request<Incoming>) -> ReplyFuture + Send + Sync + 'static {
+    let barrier = Arc::new(Barrier::new(n));
     move |request| {
         let barrier = barrier.clone();
         Box::pin(async move {
