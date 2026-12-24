@@ -712,6 +712,7 @@
   - [x] `vush validate` refuses a file whose peak user counts add up past 4,294,967,295, at the first scenario's `load` that passes it (`TooManyUsers`), with a golden CLI fixture.
   - [x] The shop flow on the real executor runs each user through `UserNumbers` and `User::run_closed`, with every expectation unchanged.
   - [x] Schema doc: user numbers, `vu.iteration` in the user hooks, the new check, and what `iterations` counts. `ARCHITECTURE_NOTES.md` §4.4: users and their numbering.
+  - [x] Fix from Codex's review (2026-12-24, on `61cf5cd`): `UserNumbers::new` added up the peaks of every scenario before its own, so building one table per scenario took quadratic time: Codex measured 24,000 scenarios at 439 ms. `WorkloadPlan::new` now works out each block's first number once, and a table reads its own: 24,000 scenarios take 154 µs (420 ms before, on the same machine). A test pins the first numbers of four load kinds.
   - [ ] CI green on all four runners after the user pushes.
 - [ ] P4.2 Implement fixed and ramping VU schedules; avoid one OS thread per VU.
   - Decide a ceiling on VU counts from measurements. P1.3 sets none.
