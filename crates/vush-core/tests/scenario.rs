@@ -3,7 +3,7 @@
 use std::collections::VecDeque;
 use std::num::{NonZeroU32, NonZeroU64};
 use std::pin::pin;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Wake, Waker};
 use std::time::{Duration, Instant};
@@ -21,8 +21,8 @@ use vush_core::protocol::{
     BodySizes, Failure, FailureKind, FailureStage, HopTiming, JsonValue, Outcome,
 };
 use vush_core::runner::{
-    FileRunner, HookEnd, Iteration, IterationEnd, RunnerError, ScenarioRunner, Scopes, Shared,
-    StepFailure, StepReport, Timer, User, UserNumbers, UserState, Variables, Vu,
+    FileRunner, HookEnd, Iteration, IterationEnd, LoopEnd, RunnerError, ScenarioRunner, Scopes,
+    Shared, StepFailure, StepReport, Stop, Timer, User, UserNumbers, UserState, Variables, Vu,
 };
 
 #[path = "scenario/bounds.rs"]
