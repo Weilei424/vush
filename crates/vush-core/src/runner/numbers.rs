@@ -27,18 +27,17 @@ pub struct UserNumbers {
 
 impl UserNumbers {
     /// The table of the scenario at index `scenario` of `plan`, with every
-    /// number of its block free.
+    /// number of its block free. The block's first number was worked out when
+    /// the plan was built, so building a table doesn't look at the scenarios
+    /// before it.
     pub fn new(plan: &WorkloadPlan, scenario: usize) -> Result<Self, RunnerError> {
-        let scenarios = plan.scenarios();
-        let own = scenarios.get(scenario).ok_or(RunnerError::NoScenario)?;
-        let before: u64 = scenarios[..scenario]
-            .iter()
-            .map(|earlier| u64::from(earlier.load.peak_users()))
-            .sum();
-        let first = u32::try_from(1 + before).expect(
-            "WorkloadPlan::new keeps the peaks' sum within u32::MAX, \
-             and every peak is at least 1",
-        );
+        let own = plan
+            .scenarios()
+            .get(scenario)
+            .ok_or(RunnerError::NoScenario)?;
+        let first = plan
+            .first_user_number(scenario)
+            .ok_or(RunnerError::NoScenario)?;
         Ok(Self {
             first,
             size: own.load.peak_users(),
