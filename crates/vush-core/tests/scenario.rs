@@ -21,8 +21,8 @@ use vush_core::protocol::{
     BodySizes, Failure, FailureKind, FailureStage, HopTiming, JsonValue, Outcome,
 };
 use vush_core::runner::{
-    FileRunner, HookEnd, Iteration, IterationEnd, RunnerError, ScenarioRunner, Scopes, StepFailure,
-    StepReport, Timer, UserNumbers, UserState, Variables, Vu,
+    FileRunner, HookEnd, Iteration, IterationEnd, RunnerError, ScenarioRunner, Scopes, Shared,
+    StepFailure, StepReport, Timer, User, UserNumbers, UserState, Variables, Vu,
 };
 
 #[path = "scenario/bounds.rs"]
@@ -37,6 +37,8 @@ mod extraction;
 mod hooks;
 #[path = "scenario/numbers.rs"]
 mod numbers;
+#[path = "scenario/users.rs"]
+mod users;
 #[path = "scenario/variables.rs"]
 mod variables;
 
