@@ -49,9 +49,27 @@ impl UserNumbers {
     /// Hands out the lowest free number of the block, or `None` when every
     /// number is taken.
     pub fn take(&mut self) -> Option<NonZeroU32> {
-        let number = match self.free.pop_first() {
-            Some(number) => number,
-            None if self.next < self.end() => {
+        self.take_first(self.size)
+    }
+
+    /// Hands out the lowest free number among the block's first `count`, or
+    /// `None` when those are all taken. A `count` past the block's size acts as
+    /// the size.
+    ///
+    /// The bound is on which numbers can be handed out, not on how many are
+    /// held: a number held past it doesn't count against it. It costs O(log n)
+    /// as [`take`](Self::take) does, and the table's memory still follows the
+    /// users that existed.
+    pub fn take_first(&mut self, count: u32) -> Option<NonZeroU32> {
+        let bound = u64::from(self.first) + u64::from(count.min(self.size));
+        // Every number given back is below `next`, so the first of them, if
+        // there is one, is the lowest free number.
+        let number = match self.free.first() {
+            Some(&number) if u64::from(number) < bound => {
+                self.free.pop_first();
+                number
+            }
+            None if self.next < bound => {
                 let number = u32::try_from(self.next).expect(
                     "WorkloadPlan::new keeps every block's last number \
                      within u32::MAX",
@@ -59,7 +77,7 @@ impl UserNumbers {
                 self.next += 1;
                 number
             }
-            None => return None,
+            _ => return None,
         };
         Some(NonZeroU32::new(number).expect("a block starts at 1 or later"))
     }
@@ -76,10 +94,5 @@ impl UserNumbers {
         if id >= self.first && u64::from(id) < self.next {
             self.free.insert(id);
         }
-    }
-
-    /// The number after the block's last.
-    fn end(&self) -> u64 {
-        u64::from(self.first) + u64::from(self.size)
     }
 }
