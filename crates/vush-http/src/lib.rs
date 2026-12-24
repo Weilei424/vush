@@ -47,6 +47,10 @@
 //! another executor, as `invalid_request` in `prepare`, before sending
 //! anything.
 //!
+//! [`Tokio`] is core's clock and task spawner on tokio, for its runner and
+//! schedulers. [`Executors::shared_scenario`] hands a scenario's executor to
+//! the tasks that share it.
+//!
 //! ```no_run
 //! use std::path::Path;
 //! use std::time::Duration;
@@ -100,9 +104,11 @@ mod json;
 mod lookup;
 mod pool;
 mod prepare;
+mod runtime;
 mod stage;
 mod text;
 mod tls;
 
 pub use executor::{BuildError, CaFileProblem, Executor, Scope, Session};
 pub use executors::Executors;
+pub use runtime::Tokio;
