@@ -59,6 +59,11 @@ impl ScenarioRunner {
             .expect("`new` checked that the plan has this scenario")
     }
 
+    /// The index of the scenario this runner runs, in its plan.
+    pub(crate) fn index(&self) -> usize {
+        self.index
+    }
+
     /// The step numbered `id`, for a request's `name` and for diagnostics.
     /// A number past the last gives `None`.
     pub fn step(&self, id: StepId) -> Option<&Step> {
