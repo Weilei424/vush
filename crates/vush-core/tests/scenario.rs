@@ -29,6 +29,8 @@ use vush_core::runner::{
 mod bounds;
 #[path = "scenario/checks.rs"]
 mod checks;
+#[path = "scenario/closed.rs"]
+mod closed;
 #[path = "scenario/conditions.rs"]
 mod conditions;
 #[path = "scenario/extraction.rs"]
@@ -37,6 +39,8 @@ mod extraction;
 mod hooks;
 #[path = "scenario/numbers.rs"]
 mod numbers;
+#[path = "scenario/sim.rs"]
+mod sim;
 #[path = "scenario/users.rs"]
 mod users;
 #[path = "scenario/variables.rs"]
