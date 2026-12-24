@@ -17,6 +17,7 @@ mod report;
 mod request;
 mod scenario;
 mod step;
+mod user;
 mod walk;
 
 pub use attempt::{AttemptResult, run_attempt};
@@ -28,3 +29,4 @@ pub use numbers::UserNumbers;
 pub use report::{HookEnd, IterationEnd, StepId, StepReport, StepSink};
 pub use scenario::ScenarioRunner;
 pub use step::{StepPolicy, StepResult, Timer, run_step};
+pub use user::{Shared, User};
