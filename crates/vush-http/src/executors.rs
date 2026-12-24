@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 use rustls::RootCertStore;
@@ -37,8 +38,8 @@ use crate::tls::{Trust, Verification, add_ca_file, client_config, system_roots};
 ///
 /// Building needs no runtime, but `send` must run inside a Tokio runtime.
 pub struct Executors {
-    file: Executor,
-    scenarios: Vec<Executor>,
+    file: Arc<Executor>,
+    scenarios: Vec<Arc<Executor>>,
 }
 
 impl Executors {
@@ -70,7 +71,9 @@ impl Executors {
         test_dir: &Path,
         system: SystemRoots,
     ) -> Result<Self, BuildError> {
-        let mut executors = build(&scopes(plan), test_dir, system)?.into_iter();
+        let mut executors = build(&scopes(plan), test_dir, system)?
+            .into_iter()
+            .map(Arc::new);
         let file = executors.next().expect("the file level is the first scope");
         Ok(Self {
             file,
@@ -86,7 +89,13 @@ impl Executors {
     /// The executor for the scenario at `index`, in plan order: its steps
     /// and hooks.
     pub fn scenario(&self, index: usize) -> Option<&Executor> {
-        self.scenarios.get(index)
+        self.scenarios.get(index).map(Arc::as_ref)
+    }
+
+    /// Like [`Executors::scenario`], for tasks that share the executor, such
+    /// as the users a scheduler runs at once.
+    pub fn shared_scenario(&self, index: usize) -> Option<Arc<Executor>> {
+        self.scenarios.get(index).cloned()
     }
 }
 
