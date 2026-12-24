@@ -149,3 +149,28 @@ fn a_missing_scenario_has_no_numbers() {
         Err(RunnerError::NoScenario)
     ));
 }
+
+#[test]
+fn take_first_keeps_to_the_blocks_first_numbers() {
+    let plan = loads(vec![fixed(2), fixed(5)]);
+    let mut numbers = table(&plan, 1);
+    assert_eq!(numbers.take_first(2), Some(n(3)));
+    assert_eq!(numbers.take_first(2), Some(n(4)));
+    assert_eq!(numbers.take_first(2), None);
+    numbers.give_back(n(3));
+    assert_eq!(numbers.take_first(1), Some(n(3)));
+    assert_eq!(numbers.take_first(0), None);
+    let rest: Vec<_> = (0..4).map(|_| numbers.take_first(100)).collect();
+    assert_eq!(rest, [Some(n(5)), Some(n(6)), Some(n(7)), None]);
+}
+
+#[test]
+fn take_first_skips_a_held_number_below_its_bound() {
+    let plan = loads(vec![fixed(2), fixed(5)]);
+    let mut numbers = table(&plan, 1);
+    let first: Vec<_> = (0..3).map(|_| numbers.take_first(3)).collect();
+    assert_eq!(first, [Some(n(3)), Some(n(4)), Some(n(5))]);
+    numbers.give_back(n(4));
+    assert_eq!(numbers.take_first(1), None);
+    assert_eq!(numbers.take_first(2), Some(n(4)));
+}
