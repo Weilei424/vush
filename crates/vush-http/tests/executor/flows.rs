@@ -2,7 +2,6 @@
 //! process: the file and scenario hooks, login, a cart, and what each kind of
 //! failure stops.
 
-use std::num::NonZeroU32;
 use std::path::Path;
 use std::pin::pin;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -11,11 +10,12 @@ use std::time::{Duration, Instant};
 
 use http_body_util::BodyExt;
 use rustls::RootCertStore;
+use vush_core::plan::{ClosedStop, ClosedVusLoad, LoadModel};
 use vush_core::protocol::JsonValue;
 use vush_core::protocol::http::HttpExecutor;
 use vush_core::runner::{
-    FileRunner, HookEnd, Iteration, IterationEnd, ScenarioRunner, Scopes, StepFailure, StepReport,
-    Timer, UserState, Variables, Vu,
+    FileRunner, HookEnd, IterationEnd, LoopEnd, ScenarioRunner, Scopes, Shared, StepFailure,
+    StepReport, Timer, User, UserNumbers, Variables, Vu,
 };
 use vush_http::Executors;
 
@@ -264,6 +264,14 @@ async fn drive(
     env: &Variables,
     clock: &Recorder,
 ) -> (Vec<HookEnd>, Vec<(u32, u64, IterationEnd)>) {
+    let LoadModel::ClosedVus(ClosedVusLoad::Fixed {
+        vus,
+        stop: ClosedStop::IterationsPerVu(limit),
+    }) = plan.scenarios()[0].load
+    else {
+        panic!("the shop example runs 2 iterations per user");
+    };
+    let mut numbers = UserNumbers::new(&plan, 0).unwrap();
     let file = FileRunner::new(plan.clone());
     let runner = ScenarioRunner::new(plan, 0).unwrap();
     let own = executors.scenario(0).unwrap();
@@ -286,24 +294,27 @@ async fn drive(
         let ready = setup == HookEnd::Completed;
         hooks.push(setup);
         if ready {
-            for id in [1, 2] {
-                let mut user = UserState::new(own.new_session());
-                for number in [0, 1] {
-                    let iteration = Iteration {
-                        vu: Vu {
-                            id: NonZeroU32::new(id).unwrap(),
-                            iteration: number,
-                        },
-                        user: &mut user,
-                        scopes: Scopes {
-                            env,
-                            global: &global,
-                            scenario: &scenario,
-                        },
-                    };
-                    let end = runner.run_iteration(own, clock, iteration, &mut sink).await;
-                    iterations.push((id, number, end));
-                }
+            let shared = Shared {
+                runner: &runner,
+                executor: own,
+                timer: clock,
+                scopes: Scopes {
+                    env,
+                    global: &global,
+                    scenario: &scenario,
+                },
+            };
+            let stop = AtomicBool::new(false);
+            let mut ends = |vu: Vu, end: IterationEnd| {
+                iterations.push((vu.id.get(), vu.iteration, end));
+            };
+            for _ in 0..vus.get() {
+                let id = numbers.take().expect("the block holds every user");
+                let mut user = User::new(id, own.new_session());
+                let ended = user
+                    .run_closed(&shared, Some(limit), &stop, &mut sink, &mut ends)
+                    .await;
+                assert_eq!(ended, LoopEnd::Limit);
             }
         }
         hooks.push(
