@@ -40,6 +40,8 @@ A string can contain `${...}` references to variables. Vush splits each string i
 | `${env.NAME}` | an environment variable, read once when the run starts | the environment |
 | `${vu.id}`, `${vu.iteration}` | the user's number, counted from 1, and how many iterations the user started before this one, counted from 0 | Vush |
 
+User numbers: `${vu.id}` numbers a run's users across the whole file, in blocks by scenario order. Each block holds its scenario's peak user count: `vus` for a fixed `closed_vus` and for `request_rate`, the largest of `start` and every stage's `to` for a ramping `closed_vus`, and `max_vus` for `iteration_rate`. A new user takes the lowest free number in its scenario's block, so a number a user left behind is used again, and two users that run at once never share one. For example, scenarios of 2 users, a ramp peaking at 5, and `max_vus: 3` number their users 1–2, 3–7 and 8–10. `${vu.iteration}` is 0 in `vu_setup`, and in `vu_teardown` it is the number of iterations the user started.
+
 Rules:
 
 - `$${` is a literal `${`. A `$` that is not followed by `{` is a literal `$`.
@@ -294,7 +296,7 @@ Each model is either fixed or ramping. A fixed load uses the fixed keys below. A
 
 ### `closed_vus`
 
-- Fixed: `vus` (1 or more) and exactly one of `duration` (longer than zero) or `iterations` (1 or more, counted per user).
+- Fixed: `vus` (1 or more) and exactly one of `duration` (longer than zero) or `iterations` (1 or more, counted per user). `iterations` counts every iteration a user starts, failed ones included.
 - Ramping: `stages` (a non-empty list of `{ to: <integer, 0 or more>, over: <duration> }`) and an optional `start` (an integer, default `0`). It can't be combined with `vus`, `duration` or `iterations`.
 
 ```yaml
@@ -727,6 +729,8 @@ A test file holds one YAML or JSON document. These rules apply however the file 
 | Text | At most 64 MiB of keys and strings, counting copies made by YAML anchors and aliases |
 
 The request rules above (header names and values, the URL scheme, credentials in a URL, a URL with no host, a query in `base_url`, and `CONNECT`) and the number of header names a request sets (at most 256, counted ignoring case; every name in a file is literal, so this check is complete) are checked here only where the text is literal. The rules for a `TRACE` request (no `Authorization`, `Proxy-Authorization` or `Cookie`, and no body) are checked here too, and they are complete, because header names and whether there is a body are always literal. A literal `Expect` value that holds `100-continue` is checked here when the request has no body, an empty `body` or a `form` with no fields. An empty `url` or `base_url` is literal, so it fails here. They are checked again when the request is sent, for values that come from variables.
+
+`vush validate` also refuses a file whose scenarios' peak user counts (see [Variables](#variables)) add up to more than 4294967295.
 
 Most errors give a key path, a line and a column. Syntax errors give a line and a column, and errors about the whole file, such as its size, give neither. Some rules are checked only after the file has no other errors, so fixing one round of errors can reveal more. An error never quotes a value from the file, so a token in a test file can't reach a log through an error message. Key names can appear, escaped and cut to 64 characters, so don't put secrets in key names.
 
