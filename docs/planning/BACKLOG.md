@@ -721,7 +721,7 @@
   - [x] `UserNumbers::take_first`: the lowest free number among a block's first `count`.
   - [x] `vush_core::runner::ClosedLoad`, with `Spawn`, `Team`, `UserSinks`, `ClosedEnd` and `RunnerError::NotClosed`: fixed and ramping `closed_vus` loads, the level function, numbers that don't follow the order users end in, the exact end, and panicking, dropped and late-ending users, tested on a simulated runtime in core's tests.
   - [x] `vush_http::Tokio` and `Executors::shared_scenario`. On the wire, users run at once and keep their own cookies.
-  - [ ] Memory and start-up time for 10,000 and 100,000 waiting users, measured once outside the repo and recorded in `ARCHITECTURE_NOTES.md`. Schema doc `closed_vus`: how loads start, ramp, stop and number their users.
+  - [x] Memory and start-up time for 10,000 and 100,000 waiting users, measured once outside the repo and recorded in `ARCHITECTURE_NOTES.md`. Schema doc `closed_vus`: how loads start, ramp, stop and number their users.
   - [ ] CI green on all four runners after the user pushes.
 - [ ] P4.3 Add configurable per-iteration state reset and shared/scenario/VU connection scope.
   - From P2.4: `reset_each_iteration` restores a clone of the session taken after `vu_setup`. A clone has its own cookie jar.
