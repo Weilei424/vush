@@ -314,7 +314,7 @@ fn the_limit_counts_iterations_run_before_the_loop() {
 #[test]
 fn dropping_the_loop_mid_iteration_reports_no_ending() {
     let runner = runner(vec![get("/i${vu.iteration}")]);
-    let fake = Fake::new(vec![Reply::Stall]);
+    let fake = Fake::new(vec![Reply::Stall, ok(200, Duration::ZERO)]);
     let timer = fake.timer();
     let empty = Variables::new();
     let shared = shared(&runner, &fake, &timer, &empty);
@@ -331,6 +331,9 @@ fn dropping_the_loop_mid_iteration_reports_no_ending() {
     drop(future);
     assert_eq!(user.iterations(), 1);
     assert!(ended.is_empty());
+    // The next iteration runs as the one after the cancelled one.
+    assert_eq!(once(&mut user, &shared), IterationEnd::Completed);
+    assert_eq!(fake.paths(), ["/i0", "/i1"]);
 }
 
 #[test]
@@ -376,14 +379,21 @@ fn each_poll_runs_at_most_one_iteration_that_never_waits() {
     let mut ends = |_: Vu, end| {
         assert_eq!(ending(end), Some((0, StepFailure::UnsetVariable)));
     };
-    let mut future =
-        pin!(user.run_closed(&shared, NonZeroU64::new(1000), &stop, &mut sink, &mut ends));
     let mut pending = 0;
-    while future.as_mut().poll(&mut context).is_pending() {
-        pending += 1;
-        assert!(pending <= 1000);
+    {
+        let mut future =
+            pin!(user.run_closed(&shared, NonZeroU64::new(1000), &stop, &mut sink, &mut ends));
+        let end = loop {
+            match future.as_mut().poll(&mut context) {
+                Poll::Ready(end) => break end,
+                Poll::Pending => pending += 1,
+            }
+            assert!(pending <= 1000);
+        };
+        assert_eq!(end, LoopEnd::Limit);
     }
     assert_eq!(pending, 1000);
+    assert_eq!(user.iterations(), 1000);
 
     let mut user = User::new(n(2), ());
     let ended = AtomicUsize::new(0);
