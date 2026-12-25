@@ -107,6 +107,10 @@ pub struct ClosedEnd {
 ///   just before the end runs no iteration if the end has come by the time
 ///   its own stop reads the clock. An end too far to add to the clock is
 ///   never reached.
+/// - **A level change during a batch.** A batch of starts also stops once the
+///   scheduler's clock reads the next level change, by the same check before
+///   each start. The scheduler then takes the new level at once, before it
+///   starts or stops anyone else.
 /// - **Users.** Each user is a new [`User`] with a new session from the
 ///   executor and no variables, even one that takes a number another user
 ///   left. Its sinks come from [`UserSinks`]. A user gives its number back
@@ -166,8 +170,11 @@ impl<E: HttpExecutor, T: Timer> ClosedLoad<E, T> {
     /// or a user's end, whichever is first. Each wake takes its level from
     /// one reading of the clock, made after it has taken the users that
     /// ended, so a late wake catches up in one step. It also reads the clock
-    /// before each user it starts. It returns once the end has passed, or at
-    /// once for `iterations`, and every user it started has ended.
+    /// once before each user it starts, and starts none once that reading
+    /// reaches the end or the next level change; the new level is then taken
+    /// by a wake at once, before anyone else starts or stops. It returns once
+    /// the end has passed, or at once for `iterations`, and every user it
+    /// started has ended.
     ///
     /// Dropping the future tells every user to stop: each finishes the
     /// iteration it is in on its own task, and ends. The future is `Send`.
@@ -204,9 +211,12 @@ impl<E: HttpExecutor, T: Timer> ClosedLoad<E, T> {
             let now = team.timer.now();
             let level = levels.at(now.saturating_duration_since(zero));
             roster.stop_from(u64::from(first) + u64::from(level.users));
+            let next = level.next.and_then(|next| zero.checked_add(next));
             if ramp || first_wake {
-                // A long batch of starts can reach the end partway.
-                while end.is_none_or(|end| team.timer.now() < end)
+                // A long batch of starts can reach the end, or the next level
+                // change, partway.
+                let until = next.into_iter().chain(end).min();
+                while until.is_none_or(|until| team.timer.now() < until)
                     && let Some(id) = numbers.take_first(level.users)
                 {
                     let (steps, ends) = sinks.sinks(id);
@@ -233,7 +243,8 @@ impl<E: HttpExecutor, T: Timer> ClosedLoad<E, T> {
                     unfinished: roster.unfinished,
                 };
             }
-            let next = level.next.and_then(|next| zero.checked_add(next));
+            // A batch cut short by `next` leaves it in the past, so this
+            // wait completes at once and the new level is taken.
             let wake = next.into_iter().chain(end.filter(|&end| now < end)).min();
             wait(&signals, wake.map(|at| team.timer.sleep_until(at))).await;
         }
