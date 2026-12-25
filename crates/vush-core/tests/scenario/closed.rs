@@ -2,6 +2,7 @@
 //! and stop, which numbers they hold, and how a run ends.
 
 use std::collections::BTreeSet;
+use std::ops::RangeInclusive;
 use std::sync::PoisonError;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
@@ -103,7 +104,7 @@ type Sightings = Vec<(Duration, u32, Seen)>;
 
 /// A recording [`UserSinks`], with the simulated time of each sighting. It
 /// can be told to panic as one user's first iteration ends, or as one user's
-/// first iteration sink drops, or to take a time to start one user.
+/// first iteration sink drops, or to take a time to start some users.
 #[derive(Clone)]
 struct Log {
     sim: Sim,
@@ -112,9 +113,9 @@ struct Log {
     drop_panic_on: Option<u32>,
     /// Whether the sink's drop has panicked, which it does once.
     drop_panicked: Arc<AtomicBool>,
-    /// A user whose start takes this long on the clock, after its `Start`
-    /// sighting.
-    slow_start: Option<(u32, Duration)>,
+    /// Users whose starts each take this long on the clock, after their
+    /// `Start` sightings.
+    slow_starts: Option<(RangeInclusive<u32>, Duration)>,
 }
 
 impl Log {
@@ -125,7 +126,7 @@ impl Log {
             panic_on: None,
             drop_panic_on: None,
             drop_panicked: Arc::default(),
-            slow_start: None,
+            slow_starts: None,
         }
     }
 
@@ -192,10 +193,10 @@ impl UserSinks for Log {
 
     fn sinks(&self, id: NonZeroU32) -> (Ignore, Ends) {
         self.push(id.get(), Seen::Start);
-        if let Some((slow, by)) = self.slow_start
-            && slow == id.get()
+        if let Some((slow, by)) = &self.slow_starts
+            && slow.contains(&id.get())
         {
-            self.sim.advance(by);
+            self.sim.advance(*by);
         }
         let log = self.clone();
         (Ignore, Ends { id: id.get(), log })
@@ -826,7 +827,7 @@ fn run_slow_start(by: Duration, load: ClosedVusLoad, steps: Vec<Step>) -> Ran {
     let size = LoadModel::ClosedVus(load.clone()).peak_users();
     let sim = Sim::new();
     let log = Log {
-        slow_start: Some((1, by)),
+        slow_starts: Some((1..=1, by)),
         ..Log::new(&sim)
     };
     run_with(&sim, log, vec![closed("s0", load, steps)], 0, (1, size))
@@ -888,6 +889,33 @@ fn a_batch_stops_as_the_clock_reaches_the_next_level_change() {
         life(Duration::ZERO, &[ms(9), ms(13), ms(17)])
     );
     assert_eq!(ran.at, ms(17));
+}
+
+#[test]
+fn a_batch_takes_each_level_change_it_crosses_as_it_starts_users() {
+    // The level rises by one user each ms up to 5, then holds. Each start
+    // takes 2 ms, so the changes come faster than the users start.
+    let load = ramp(0, &[(5, ms(5)), (5, ms(20))]);
+    let sim = Sim::new();
+    let log = Log {
+        slow_starts: Some((1..=5, ms(2))),
+        ..Log::new(&sim)
+    };
+    let scenarios = vec![closed("s0", load, vec![wait(ms(40))])];
+    let ran = run_with(&sim, log, scenarios, 0, (1, 5));
+    assert_eq!(ran.end, ClosedEnd { unfinished: 0 });
+    // One batch, from the wake at 1 ms: at 3 ms the level is 3, and at 5 ms
+    // and later it is 5.
+    let expected = [(ms(1), 1), (ms(3), 2), (ms(5), 3), (ms(7), 4), (ms(9), 5)];
+    assert_eq!(starts(&ran.seen), expected);
+    // The run slept only before the batch, until 1 ms, and after it, until
+    // the end at 25 ms: not once between two starts.
+    assert_eq!(sim.main_sleeps(), 2);
+    // The users' tasks first run once the batch is done, at 11 ms.
+    for (start, id) in expected {
+        assert_eq!(of(&ran.seen, id), life(start, &[ms(51)]), "user {id}");
+    }
+    assert_eq!(ran.at, ms(51));
 }
 
 #[test]
