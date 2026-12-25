@@ -103,7 +103,7 @@ type Sightings = Vec<(Duration, u32, Seen)>;
 
 /// A recording [`UserSinks`], with the simulated time of each sighting. It
 /// can be told to panic as one user's first iteration ends, or as one user's
-/// first iteration sink drops.
+/// first iteration sink drops, or to take a time to start one user.
 #[derive(Clone)]
 struct Log {
     sim: Sim,
@@ -112,6 +112,9 @@ struct Log {
     drop_panic_on: Option<u32>,
     /// Whether the sink's drop has panicked, which it does once.
     drop_panicked: Arc<AtomicBool>,
+    /// A user whose start takes this long on the clock, after its `Start`
+    /// sighting.
+    slow_start: Option<(u32, Duration)>,
 }
 
 impl Log {
@@ -122,6 +125,7 @@ impl Log {
             panic_on: None,
             drop_panic_on: None,
             drop_panicked: Arc::default(),
+            slow_start: None,
         }
     }
 
@@ -188,6 +192,11 @@ impl UserSinks for Log {
 
     fn sinks(&self, id: NonZeroU32) -> (Ignore, Ends) {
         self.push(id.get(), Seen::Start);
+        if let Some((slow, by)) = self.slow_start
+            && slow == id.get()
+        {
+            self.sim.advance(by);
+        }
         let log = self.clone();
         (Ignore, Ends { id: id.get(), log })
     }
@@ -809,6 +818,76 @@ fn a_late_wake_catches_up_in_one_step() {
     assert_eq!(started.len(), 10_000);
     assert!(started.iter().all(|&(at, _)| at <= secs(2)));
     assert!(sim.main_sleeps() <= 4, "{} sleeps", sim.main_sleeps());
+}
+
+/// Runs the only scenario, of `load` and `steps`, where starting user 1 takes
+/// `by` on the clock.
+fn run_slow_start(by: Duration, load: ClosedVusLoad, steps: Vec<Step>) -> Ran {
+    let size = LoadModel::ClosedVus(load.clone()).peak_users();
+    let sim = Sim::new();
+    let log = Log {
+        slow_start: Some((1, by)),
+        ..Log::new(&sim)
+    };
+    run_with(&sim, log, vec![closed("s0", load, steps)], 0, (1, size))
+}
+
+#[test]
+fn a_batch_stops_when_the_level_falls_partway() {
+    // The level jumps to 3 at 1 s, holds for 1 ms and falls to 0 for 2 s.
+    // Starting user 1 takes 5 ms, past the fall.
+    let stages = [
+        (0, secs(1)),
+        (3, Duration::ZERO),
+        (3, ms(1)),
+        (0, Duration::ZERO),
+        (0, secs(2)),
+    ];
+    let ran = run_slow_start(ms(5), ramp(0, &stages), vec![wait(ms(100))]);
+    assert_eq!(ran.end, ClosedEnd { unfinished: 0 });
+    assert_eq!(starts(&ran.seen), [(secs(1), 1)]);
+    // User 1 is told to stop before its task first runs, so no iteration
+    // starts while the level is 0.
+    assert_eq!(
+        of(&ran.seen, 1),
+        [(secs(1), Seen::Start), (ms(1_005), Seen::End)]
+    );
+    assert_eq!(ran.seen.len(), 2, "{:?}", ran.seen);
+    assert_eq!(ran.at, ms(3_001));
+}
+
+#[test]
+fn a_batch_cut_by_a_rise_starts_the_new_level_at_once() {
+    // 2 users, then 4 from 1 ms on. Starting user 1 takes 5 ms.
+    let stages = [(2, ms(1)), (4, Duration::ZERO), (4, ms(10))];
+    let ran = run_slow_start(ms(5), ramp(2, &stages), vec![wait(ms(10))]);
+    assert_eq!(ran.end, ClosedEnd { unfinished: 0 });
+    assert_eq!(
+        starts(&ran.seen),
+        [(Duration::ZERO, 1), (ms(5), 2), (ms(5), 3), (ms(5), 4)]
+    );
+    // The ramp ends at 11 ms, so each user runs one iteration.
+    assert_eq!(of(&ran.seen, 1), life(Duration::ZERO, &[ms(15)]));
+    for id in 2..=4 {
+        assert_eq!(of(&ran.seen, id), life(ms(5), &[ms(15)]), "user {id}");
+    }
+    assert_eq!(ran.at, ms(15));
+}
+
+#[test]
+fn a_batch_stops_as_the_clock_reaches_the_next_level_change() {
+    // The level falls from 3 to 1 at 5 ms, and starting user 1 takes exactly
+    // 5 ms.
+    let stages = [(3, ms(5)), (1, Duration::ZERO), (1, ms(10))];
+    let ran = run_slow_start(ms(5), ramp(3, &stages), vec![wait(ms(4))]);
+    assert_eq!(ran.end, ClosedEnd { unfinished: 0 });
+    assert_eq!(starts(&ran.seen), [(Duration::ZERO, 1)]);
+    // User 1 is within the new level, and runs to the ramp's end at 15 ms.
+    assert_eq!(
+        of(&ran.seen, 1),
+        life(Duration::ZERO, &[ms(9), ms(13), ms(17)])
+    );
+    assert_eq!(ran.at, ms(17));
 }
 
 #[test]
