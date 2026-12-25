@@ -16,8 +16,8 @@ use hyper::body::Incoming;
 use tokio::sync::Barrier;
 use vush_config::Format;
 use vush_core::runner::{
-    ClosedLoad, IterationEnd, IterationSink, ScenarioRunner, StepReport, Team, UserSinks,
-    Variables, Vu,
+    ClosedLoad, IterationEnd, IterationSink, ScenarioRunner, StepFailure, StepReport, Team,
+    UserSinks, Variables, Vu,
 };
 use vush_http::{Executors, Tokio};
 
@@ -199,4 +199,59 @@ scenarios:
         .flat_map(|user| vec![(user.to_string(), format!("vu={user}")); 2])
         .collect();
     assert_eq!(checks, expected);
+}
+
+/// A plan of one user's one iteration: a `repeat` of `steps` with a `2ms`
+/// `deadline`.
+fn waits(steps: &str) -> String {
+    format!(
+        r#"
+schema_version: 1
+name: waits
+scenarios:
+  - name: waiting
+    load:
+      model: closed_vus
+      vus: 1
+      iterations: 1
+    steps:
+      - repeat:
+          count: 1
+          deadline: 2ms
+          steps: {steps}
+"#
+    )
+}
+
+/// On a paused clock a wait that costs any time moves it, so waits of no time
+/// that each cost a timer tick would run into the `repeat`'s deadline. The
+/// clock starts between two ticks, where a deadline rounded up to the next one
+/// is still ahead.
+#[tokio::test(start_paused = true)]
+async fn zero_waits_keep_within_a_repeat_deadline() {
+    tokio::time::advance(Duration::from_micros(500)).await;
+    let yaml = waits("[{wait: 0s}, {wait: 0s}, {wait: 0s}, {wait: 0s}]");
+
+    assert_eq!(run(&yaml).await, all_completed(1, 1));
+}
+
+/// The same path, with a wait that does run into the deadline.
+#[tokio::test(start_paused = true)]
+async fn a_wait_past_a_repeat_deadline_ends_the_iteration() {
+    let endings = run(&waits("[{wait: 5ms}]")).await;
+
+    assert!(
+        matches!(
+            endings[..],
+            [(
+                1,
+                0,
+                IterationEnd::Failed {
+                    failure: StepFailure::Deadline,
+                    ..
+                }
+            )]
+        ),
+        "{endings:?}"
+    );
 }
