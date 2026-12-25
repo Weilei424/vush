@@ -9,6 +9,7 @@ use std::pin::pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Poll, Waker};
+use std::thread;
 use std::time::Instant;
 
 use super::build::RunnerError;
@@ -68,10 +69,10 @@ pub trait UserSinks: Send + Sync + 'static {
 /// How a closed load's run ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ClosedEnd {
-    /// How many users ended without their loop returning: their task
-    /// panicked, or the spawner dropped it. Only a bug can do this. Such a
-    /// user isn't replaced, and its number isn't handed out again in the
-    /// run.
+    /// How many users didn't end cleanly: their task panicked, also as the
+    /// user's session or sinks dropped after its loop returned, or the
+    /// spawner dropped it. Only a bug can do this. Such a user isn't
+    /// replaced, and its number isn't handed out again in the run.
     pub unfinished: u64,
 }
 
@@ -156,8 +157,8 @@ impl<E: HttpExecutor, T: Timer> ClosedLoad<E, T> {
     }
 
     /// Runs the scenario's users, starting each user's task with `spawn` and
-    /// giving it its sinks from `sinks`, and gives how many users ended
-    /// without their loop returning.
+    /// giving it its sinks from `sinks`, and gives how many users didn't end
+    /// cleanly (see [`ClosedEnd::unfinished`]).
     ///
     /// Time zero is the timer's time as the run is first polled. The run
     /// sleeps on the timer until the next level change, the scenario's end
@@ -271,7 +272,7 @@ struct Roster {
     running: BTreeMap<NonZeroU32, Arc<AtomicBool>>,
     /// How many users were told to stop and haven't ended.
     stopping: u64,
-    /// How many users ended without their loop returning.
+    /// How many users ended without returning, as [`Guard`] tells it.
     unfinished: u64,
 }
 
@@ -293,9 +294,9 @@ impl Roster {
         }
     }
 
-    /// Takes the end of user `id`. A user whose loop returned gives its
-    /// number back. Any other keeps it taken for the rest of the run, and
-    /// counts as unfinished.
+    /// Takes the end of user `id`. A user that returned, as [`Guard`] tells
+    /// it, gives its number back. Any other keeps it taken for the rest of
+    /// the run, and counts as unfinished.
     fn ended(&mut self, id: NonZeroU32, returned: bool, numbers: &mut UserNumbers) {
         if self.running.remove(&id).is_none() {
             self.stopping = self
@@ -322,7 +323,7 @@ struct Signals {
 
 #[derive(Default)]
 struct Ended {
-    /// Each ended user's number, with whether its loop returned.
+    /// Each ended user's number, with whether it returned.
     users: Vec<(NonZeroU32, bool)>,
     /// The waker of the run's latest poll, while it waits.
     waker: Option<Waker>,
@@ -348,10 +349,13 @@ impl Drop for Closing<'_> {
 }
 
 /// Tells the run that a user's task ended, as it drops, whether the task
-/// returned, panicked or was dropped.
+/// returned, panicked or was dropped. The user returned only if its loop did
+/// and the guard doesn't drop in an unwind, which after the loop can only come
+/// from the user's session or sinks panicking as they drop.
 struct Guard {
     id: NonZeroU32,
-    /// Whether the user's loop returned.
+    /// Whether the user's loop returned. The user's session and sinks drop
+    /// after it is set.
     returned: bool,
     signals: Arc<Signals>,
 }
@@ -360,7 +364,8 @@ impl Drop for Guard {
     fn drop(&mut self) {
         let waker = {
             let mut ended = self.signals.ended();
-            ended.users.push((self.id, self.returned));
+            let returned = self.returned && !thread::panicking();
+            ended.users.push((self.id, returned));
             ended.waker.take()
         };
         if let Some(waker) = waker {
