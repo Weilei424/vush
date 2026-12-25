@@ -109,8 +109,9 @@ pub struct ClosedEnd {
 ///   never reached.
 /// - **Users.** Each user is a new [`User`] with a new session from the
 ///   executor and no variables, even one that takes a number another user
-///   left. Its sinks come from [`UserSinks`]. A user whose loop ended gives
-///   its number back for a later user.
+///   left. Its sinks come from [`UserSinks`]. A user gives its number back
+///   for a later user once its loop has returned and its session and sinks
+///   have dropped without a panic.
 pub struct ClosedLoad<E: HttpExecutor, T: Timer> {
     team: Arc<Team<E, T>>,
     numbers: UserNumbers,
