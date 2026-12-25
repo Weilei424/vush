@@ -1,6 +1,7 @@
 //! A simulated runtime for the scheduler's tests, on std only: a spawner
 //! that runs its tasks first in, first out, and a clock that moves only when
-//! nothing can run. It runs the same way every time and never really sleeps.
+//! nothing can run, or when a test moves it on as slow work would. It runs the
+//! same way every time and never really sleeps.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -92,6 +93,19 @@ impl Sim {
     /// The time on the clock since zero.
     pub(super) fn elapsed(&self) -> Duration {
         self.state().now
+    }
+
+    /// Moves the clock on by `by` from inside a poll, as slow work would.
+    /// A sleep whose deadline this passes is ready at its next poll, and is
+    /// woken the next time nothing can run.
+    pub(super) fn advance(&self, by: Duration) {
+        let mut state = self.state();
+        let now = state.now.saturating_add(by);
+        assert!(now <= LONGEST, "the simulation ran past an hour");
+        if now > state.now {
+            state.polls_now = 0;
+        }
+        state.now = now;
     }
 
     /// How many sleeps the main future registered: polled once, ready or
