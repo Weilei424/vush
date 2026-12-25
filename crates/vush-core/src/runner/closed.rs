@@ -92,15 +92,20 @@ pub struct ClosedEnd {
 ///   user whose place is past `k` is told to stop, the highest first. While
 ///   a place among the first `k` is free, a user starts in the lowest. A
 ///   place a stopping user holds isn't free until that user ends, so a ramp
-///   that rises while users stop can run fewer users than its level for up
-///   to an iteration, and the users running at level `k` are the first `k`
-///   numbers once the stopping ones have ended, whichever ended first.
+///   that rises while users stop adds no user beside a stopping one on the
+///   same number: the new user starts when that one ends. Until then fewer
+///   users than the level will start another iteration, while the stopping
+///   ones finish their last. The users running at level `k` are the first
+///   `k` numbers once the stopping ones have ended, whichever ended first.
 /// - **Stopping.** A user told to stop starts no new iteration and finishes
 ///   the one it is in. A user also stops once the clock reaches the
 ///   scenario's end: time zero plus `duration`, or the end of the ramp's
 ///   last stage. So no iteration starts at or after the end, and the run can
-///   end up to an iteration after it. No user starts at or after the end,
-///   and an end too far to add to the clock is never reached.
+///   end up to an iteration after it. The scheduler starts no user once its
+///   clock reads the end (it checks before each start), and a user spawned
+///   just before the end runs no iteration if the end has come by the time
+///   its own stop reads the clock. An end too far to add to the clock is
+///   never reached.
 /// - **Users.** Each user is a new [`User`] with a new session from the
 ///   executor and no variables, even one that takes a number another user
 ///   left. Its sinks come from [`UserSinks`]. A user whose loop ended gives
@@ -156,10 +161,11 @@ impl<E: HttpExecutor, T: Timer> ClosedLoad<E, T> {
     ///
     /// Time zero is the timer's time as the run is first polled. The run
     /// sleeps on the timer until the next level change, the scenario's end
-    /// or a user's end, whichever is first. Each wake reads the clock once,
-    /// so a late wake catches up in one step. It returns once the end has
-    /// passed, or at once for `iterations`, and every user it started has
-    /// ended.
+    /// or a user's end, whichever is first. Each wake takes its level from
+    /// one reading of the clock, made after it has taken the users that
+    /// ended, so a late wake catches up in one step. It also reads the clock
+    /// before each user it starts. It returns once the end has passed, or at
+    /// once for `iterations`, and every user it started has ended.
     ///
     /// Dropping the future tells every user to stop: each finishes the
     /// iteration it is in on its own task, and ends. The future is `Send`.
@@ -186,16 +192,21 @@ impl<E: HttpExecutor, T: Timer> ClosedLoad<E, T> {
         let mut ended = Vec::new();
         let mut first_wake = true;
         loop {
-            let now = team.timer.now();
             mem::swap(&mut ended, &mut signals.ended().users);
             for (id, returned) in ended.drain(..) {
                 roster.ended(id, returned, &mut numbers);
             }
+            // Read after the users that ended are taken, so each of them
+            // ended before `now`, and none that ended at the end or later
+            // frees its number to a new user.
+            let now = team.timer.now();
             let level = levels.at(now.saturating_duration_since(zero));
             roster.stop_from(u64::from(first) + u64::from(level.users));
-            let open = end.is_none_or(|end| now < end);
-            if open && (ramp || first_wake) {
-                while let Some(id) = numbers.take_first(level.users) {
+            if ramp || first_wake {
+                // A long batch of starts can reach the end partway.
+                while end.is_none_or(|end| team.timer.now() < end)
+                    && let Some(id) = numbers.take_first(level.users)
+                {
                     let (steps, ends) = sinks.sinks(id);
                     let stop = Arc::new(AtomicBool::new(false));
                     roster.running.insert(id, Arc::clone(&stop));
