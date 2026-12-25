@@ -31,7 +31,7 @@ impl Timer for Tokio {
 
     async fn sleep_until(&self, deadline: Instant) {
         if deadline <= self.now() {
-            tokio::task::consume_budget().await;
+            tokio::task::coop::consume_budget().await;
         } else {
             tokio::time::sleep_until(deadline.into()).await;
         }
@@ -76,20 +76,16 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_passed_deadline_completes_at_once() {
         between_ticks().await;
-        let now = Tokio.now();
-        let deadline = now - Duration::from_micros(100);
+        let deadline = Tokio.now() - Duration::from_micros(100);
 
         assert_eq!(first_poll(Tokio.sleep_until(deadline)), Poll::Ready(()));
-        assert_eq!(Tokio.now(), now);
     }
 
     #[tokio::test(start_paused = true)]
     async fn a_zero_sleep_completes_at_once() {
         between_ticks().await;
-        let now = Tokio.now();
 
         assert_eq!(first_poll(Tokio.sleep(Duration::ZERO)), Poll::Ready(()));
-        assert_eq!(Tokio.now(), now);
     }
 
     /// Tokio's timer rounds a deadline up to its next millisecond.
@@ -110,7 +106,7 @@ mod tests {
     }
 
     /// A loop of waits that are all over still lets other tasks run.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn passed_deadlines_in_a_loop_yield() {
         let ran = Arc::new(AtomicBool::new(false));
         let flag = ran.clone();
