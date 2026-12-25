@@ -3,6 +3,8 @@
 
 use std::collections::BTreeSet;
 use std::sync::PoisonError;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
 
 use vush_core::plan::{QueuePolicy, RateSchedule, Scalar, Stage};
 use vush_core::runner::{ClosedEnd, ClosedLoad, IterationSink, StepSink, Team, UserSinks};
@@ -100,12 +102,16 @@ enum Seen {
 type Sightings = Vec<(Duration, u32, Seen)>;
 
 /// A recording [`UserSinks`], with the simulated time of each sighting. It
-/// can be told to panic as one user's first iteration ends.
+/// can be told to panic as one user's first iteration ends, or as one user's
+/// first iteration sink drops.
 #[derive(Clone)]
 struct Log {
     sim: Sim,
     seen: Arc<Mutex<Sightings>>,
     panic_on: Option<u32>,
+    drop_panic_on: Option<u32>,
+    /// Whether the sink's drop has panicked, which it does once.
+    drop_panicked: Arc<AtomicBool>,
 }
 
 impl Log {
@@ -114,6 +120,8 @@ impl Log {
             sim: sim.clone(),
             seen: Arc::default(),
             panic_on: None,
+            drop_panic_on: None,
+            drop_panicked: Arc::default(),
         }
     }
 
@@ -164,6 +172,13 @@ impl IterationSink for Ends {
 impl Drop for Ends {
     fn drop(&mut self) {
         self.log.push(self.id, Seen::End);
+        // Not while unwinding, where a second panic would abort.
+        if self.log.drop_panic_on == Some(self.id)
+            && !thread::panicking()
+            && !self.log.drop_panicked.swap(true, Ordering::SeqCst)
+        {
+            panic!("user {}'s sink panics as it drops", self.id);
+        }
     }
 }
 
@@ -199,25 +214,39 @@ fn check_numbers(seen: &Sightings, first: u32, size: u32) {
     }
 }
 
-/// What a run left: how it ended, when `run` returned, and the sightings.
+/// What a run left: how it ended, when `run` returned, and the sightings it
+/// had by then.
 struct Ran {
     end: ClosedEnd,
     at: Duration,
     seen: Sightings,
 }
 
+/// Drives `run` on `sim`, and gives its output with the time and the sightings
+/// as it returned. [`Sim::run`] runs the tasks on after that, so this checks
+/// that they left the clock and the log as they were: no user ran after `run`
+/// returned.
+fn run_to_return(sim: &Sim, log: &Log, run: impl Future<Output = ClosedEnd>) -> Ran {
+    let ran = sim.run(async {
+        let end = run.await;
+        Ran {
+            end,
+            at: sim.elapsed(),
+            seen: log.seen(),
+        }
+    });
+    assert_eq!(sim.elapsed(), ran.at, "users ran after the run returned");
+    assert_eq!(log.seen(), ran.seen, "users ran after the run returned");
+    ran
+}
+
 /// Runs scenario `index` of `scenarios` on `sim`, with users logged into
 /// `log`, then checks the numbers against the block of `first` and `size`
-/// and that no task panicked unless `log` was told to make one.
+/// and that no task panicked but the ones `log` was told to make.
 fn run_with(sim: &Sim, log: Log, scenarios: Vec<Scenario>, index: usize, block: (u32, u32)) -> Ran {
     let load = ClosedLoad::new(team(scenarios, index, sim)).unwrap();
-    let panics = usize::from(log.panic_on.is_some());
-    let end = sim.run(load.run(sim, Arc::new(log.clone())));
-    let ran = Ran {
-        end,
-        at: sim.elapsed(),
-        seen: log.seen(),
-    };
+    let panics = usize::from(log.panic_on.is_some()) + usize::from(log.drop_panic_on.is_some());
+    let ran = run_to_return(sim, &log, load.run(sim, Arc::new(log.clone())));
     check_numbers(&ran.seen, block.0, block.1);
     assert_eq!(sim.panics(), panics);
     ran
@@ -681,15 +710,60 @@ fn a_panicking_user_is_not_replaced() {
 }
 
 #[test]
+fn a_user_that_panics_as_it_drops_is_not_replaced() {
+    // The level falls to 0 at 1 s, so user 1 is told to stop, and its sink
+    // panics as it drops at 2 s. The level rises to 1 again at 3 s, where
+    // user 1 still holds the only place.
+    let stages = [
+        (1, secs(1)),
+        (0, Duration::ZERO),
+        (0, secs(2)),
+        (1, Duration::ZERO),
+        (1, secs(5)),
+    ];
+    let sim = Sim::new();
+    let log = Log {
+        drop_panic_on: Some(1),
+        ..Log::new(&sim)
+    };
+    let scenarios = vec![closed("s0", ramp(1, &stages), vec![wait(secs(2))])];
+    let ran = run_with(&sim, log, scenarios, 0, (1, 1));
+    assert_eq!(ran.end, ClosedEnd { unfinished: 1 });
+    assert_eq!(starts(&ran.seen), [(Duration::ZERO, 1)]);
+    assert_eq!(of(&ran.seen, 1), life(Duration::ZERO, &[secs(2)]));
+    assert_eq!(ran.at, secs(8));
+}
+
+#[test]
+fn a_fixed_user_that_panics_as_it_drops_counts_as_unfinished() {
+    let sim = Sim::new();
+    let log = Log {
+        drop_panic_on: Some(2),
+        ..Log::new(&sim)
+    };
+    let scenarios = vec![closed("s0", counted(3, 2), vec![wait(secs(1))])];
+    let ran = run_with(&sim, log, scenarios, 0, (1, 3));
+    assert_eq!(ran.end, ClosedEnd { unfinished: 1 });
+    assert_eq!(ran.at, secs(2));
+    for id in 1..=3 {
+        assert_eq!(
+            of(&ran.seen, id),
+            life(Duration::ZERO, &[secs(1), secs(2)]),
+            "user {id}"
+        );
+    }
+}
+
+#[test]
 fn a_dropped_user_counts_as_unfinished() {
     let sim = Sim::new();
     let log = Log::new(&sim);
     let scenarios = vec![closed("s0", counted(3, 1), vec![wait(secs(1))])];
     let load = ClosedLoad::new(team(scenarios, 0, &sim)).unwrap();
-    let end = sim.run(load.run(&Dropping, Arc::new(log.clone())));
+    let run = load.run(&Dropping, Arc::new(log.clone()));
+    let Ran { end, at, seen } = run_to_return(&sim, &log, run);
     assert_eq!(end, ClosedEnd { unfinished: 3 });
-    assert_eq!(sim.elapsed(), Duration::ZERO);
-    let seen = log.seen();
+    assert_eq!(at, Duration::ZERO);
     check_numbers(&seen, 1, 3);
     assert!(
         seen.iter()
