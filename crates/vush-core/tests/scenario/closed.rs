@@ -909,7 +909,9 @@ fn a_batch_takes_each_level_change_it_crosses_as_it_starts_users() {
     let expected = [(ms(1), 1), (ms(3), 2), (ms(5), 3), (ms(7), 4), (ms(9), 5)];
     assert_eq!(starts(&ran.seen), expected);
     // The run slept only before the batch, until 1 ms, and after it, until
-    // the end at 25 ms: not once between two starts.
+    // the end at 25 ms: not once between two starts. This is the check that
+    // pins the level change inside the batch: the start times are the same
+    // when a batch stops at each change and a wake takes the new level.
     assert_eq!(sim.main_sleeps(), 2);
     // The users' tasks first run once the batch is done, at 11 ms.
     for (start, id) in expected {
