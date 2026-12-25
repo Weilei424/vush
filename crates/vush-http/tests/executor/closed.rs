@@ -3,10 +3,13 @@
 //!
 //! Both fixtures hold requests until all eight users' have arrived. Users
 //! that didn't run at once would leave them held until the hop's `timeout`,
-//! which guards against a hang, and their iterations would fail.
+//! and their iterations would fail. That timeout ends a user's hop, not the
+//! scheduler, so each run also has a limit of its own: a run that never
+//! returns, as after a lost wakeup, fails its test instead of hanging it.
 
 use std::num::NonZeroU32;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use http::Request;
 use hyper::body::Incoming;
@@ -60,10 +63,11 @@ async fn run(yaml: &str) -> Vec<Ending> {
     };
     let endings = Endings::default();
 
-    let end = ClosedLoad::new(team)
-        .unwrap()
-        .run(&Tokio, Arc::new(endings.clone()))
-        .await;
+    let load = ClosedLoad::new(team).unwrap();
+    let run = load.run(&Tokio, Arc::new(endings.clone()));
+    let end = tokio::time::timeout(Duration::from_secs(30), run)
+        .await
+        .expect("the scheduler returns within 30s of real time");
 
     assert_eq!(end.unfinished, 0);
     let mut endings = endings.0.lock().unwrap().clone();
