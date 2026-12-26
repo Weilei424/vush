@@ -384,16 +384,32 @@ async fn the_shop_flow_runs_for_two_users() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_bad_login_retires_only_that_user() {
     let run = run_shop(Case::BadLogin).await;
-    let [file, scenario, first @ .., setup, teardown, coupon, reset] = run.hooks.as_slice() else {
-        panic!("expected eight hooks, got {:?}", run.hooks);
+    assert_eq!(run.hooks.len(), 8, "{:?}", run.hooks);
+    let [
+        file_setup,
+        scenario_setup,
+        user_1_setup,
+        user_1_teardown,
+        user_2_setup,
+        user_2_teardown,
+        scenario_teardown,
+        file_teardown,
+    ] = run.hooks.as_slice()
+    else {
+        unreachable!("the length is checked above");
     };
-    for end in [file, scenario, teardown, coupon, reset]
-        .into_iter()
-        .chain(first)
-    {
+    for end in [
+        file_setup,
+        scenario_setup,
+        user_1_setup,
+        user_1_teardown,
+        user_2_teardown,
+        scenario_teardown,
+        file_teardown,
+    ] {
         assert_eq!(*end, HookEnd::Completed, "{:?}", run.hooks);
     }
-    let HookEnd::Failed { step, failure } = setup else {
+    let HookEnd::Failed { step, failure } = user_2_setup else {
         panic!("expected user 2's vu_setup to fail, got {:?}", run.hooks);
     };
     assert_eq!((step.index(), *failure), (6, StepFailure::Status));
