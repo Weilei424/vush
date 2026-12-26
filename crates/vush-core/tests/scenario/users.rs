@@ -508,6 +508,11 @@ fn under_reset_a_value_from_one_iteration_is_gone_in_the_next() {
         assert_eq!(once(&mut user, &shared), IterationEnd::Completed);
     }
     assert_eq!(fake.paths(), ["/login", "/login", "/login"]);
+    // What the last iteration left is still there after it.
+    assert_eq!(
+        user.state().variables.get("token"),
+        Some(&JsonValue::String("t3".to_owned()))
+    );
 }
 
 #[test]
@@ -552,9 +557,9 @@ fn under_persist_a_required_read_of_an_old_value_is_sent() {
     assert_eq!(fake.paths(), ["/login", "/use/abc"]);
 }
 
-/// The sessions three iterations of two requests find, from a user whose
-/// session starts at 5.
-fn sessions_under(state: StatePolicy) -> Vec<u32> {
+/// The sessions three iterations of two requests find, and the session they
+/// leave, from a user whose session starts at 5.
+fn sessions_under(state: StatePolicy) -> (Vec<u32>, u32) {
     let runner = runner_with(vec![get("/a"), get("/b")], state);
     let counting = Counting::new((0..6).map(|_| ok(200, Duration::ZERO)).collect());
     let timer = counting.fake.timer();
@@ -564,16 +569,18 @@ fn sessions_under(state: StatePolicy) -> Vec<u32> {
     for _ in 0..3 {
         assert_eq!(once(&mut user, &shared), IterationEnd::Completed);
     }
-    counting.seen()
+    (counting.seen(), user.state().session)
 }
 
 #[test]
 fn under_reset_each_iteration_starts_with_the_same_session() {
-    assert_eq!(
-        sessions_under(StatePolicy::ResetEachIteration),
-        [5, 6, 5, 6, 5, 6]
-    );
-    assert_eq!(sessions_under(StatePolicy::Persist), [5, 6, 7, 8, 9, 10]);
+    let (seen, left) = sessions_under(StatePolicy::ResetEachIteration);
+    assert_eq!(seen, [5, 6, 5, 6, 5, 6]);
+    // The last iteration's two sends, not undone after it.
+    assert_eq!(left, 7);
+    let (seen, left) = sessions_under(StatePolicy::Persist);
+    assert_eq!(seen, [5, 6, 7, 8, 9, 10]);
+    assert_eq!(left, 11);
 }
 
 #[test]
