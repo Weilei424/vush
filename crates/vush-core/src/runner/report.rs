@@ -35,7 +35,7 @@ impl StepId {
 /// The report of one request step, of an iteration or of a hook run. It
 /// doesn't say which. A caller that runs one kind of run knows by the run it
 /// called, and one whose sink gets several kinds, as `ClosedLoad`'s user
-/// sinks will, tells them apart by the step number
+/// sinks do, tells them apart by the step number
 /// ([`ScenarioRunner::path`](super::ScenarioRunner::path)).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StepReport {
