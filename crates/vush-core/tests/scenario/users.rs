@@ -642,12 +642,20 @@ fn vu_iteration_counts_on_under_reset() {
     assert_eq!(fake.paths(), ["/i0", "/i1", "/i2"]);
 }
 
+/// Both scenarios are in one plan, so a runner that read another scenario's
+/// `state` than its own would give both users the same one.
 #[test]
 fn each_user_follows_its_own_scenarios_state() {
-    let persisting = runner_with(token_steps("/login/${vu.id}"), StatePolicy::Persist);
-    let resetting = runner_with(
-        token_steps("/login/${vu.id}"),
-        StatePolicy::ResetEachIteration,
+    let persist = scenario(token_steps("/login/${vu.id}"));
+    let mut reset = scenario(token_steps("/login/${vu.id}"));
+    reset.name = "s1".to_owned();
+    reset.state = StatePolicy::ResetEachIteration;
+    let plan = plan(None, vec![persist, reset]);
+    let persisting = ScenarioRunner::new(Arc::clone(&plan), 0).unwrap();
+    let resetting = ScenarioRunner::new(plan, 1).unwrap();
+    assert_eq!(
+        (persisting.state(), resetting.state()),
+        (StatePolicy::Persist, StatePolicy::ResetEachIteration)
     );
     let fake = Fake::new(vec![
         login("one"),
