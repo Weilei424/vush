@@ -56,8 +56,8 @@ pub(super) struct List<'p> {
 /// Whose run it is, and so which scope its store is.
 #[derive(Clone, Copy)]
 pub(super) enum Own {
-    /// A user's iteration, with its numbers: the store is the user's own
-    /// variables.
+    /// A user's iteration, `vu_setup` or `vu_teardown`, with its numbers:
+    /// the store is the user's own variables.
     User(Vu),
     /// A file-level hook: the store is the `global.` values.
     Global,
@@ -80,11 +80,11 @@ pub(super) struct State<'a, S> {
 }
 
 impl<S> State<'_, S> {
-    /// The values the run's references read. An iteration reads `store` as
-    /// the user's own names, and `scopes` for the rest. A hook reads its own
-    /// scope from `store`, and has no value for a user's own names,
-    /// `vu.id` or `vu.iteration`. A file hook has none for `scenario.` names
-    /// either.
+    /// The values the run's references read. A user's run (an iteration,
+    /// `vu_setup` or `vu_teardown`) reads `store` as the user's own names,
+    /// and `scopes` for the rest. A file or scenario hook reads its own scope
+    /// from `store`, and has no value for a user's own names, `vu.id` or
+    /// `vu.iteration`. A file hook has none for `scenario.` names either.
     pub(super) fn values(&self) -> Values<'_> {
         values(self.own, self.store, self.scopes)
     }
@@ -732,9 +732,9 @@ mod tests {
         store
     }
 
-    /// A hook's values read its own store for its own scope, and give no
-    /// value for the user's names, `vu.id`, `vu.iteration`, or a scope the
-    /// hook can't read.
+    /// A file or scenario hook's values read its own store for its own scope,
+    /// and give no value for the user's names, `vu.id`, `vu.iteration`, or a
+    /// scope the hook can't read.
     #[test]
     fn a_hooks_values_read_its_own_store() {
         let string = |text: &str| Ok(JsonValue::String(text.to_owned()));
