@@ -754,8 +754,8 @@ impl State {
     }
 
     /// The sweep's task has ended, or dropped with its runtime, so the next
-    /// connection stored on a runtime starts another. The stop sender stays:
-    /// it may be a newer sweep's.
+    /// connection stored on a runtime starts another. The stop sender stays
+    /// until the next sweep replaces it or the pool drops.
     pub(super) fn sweep_ended(&mut self) {
         self.sweeping = false;
     }
