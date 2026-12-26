@@ -27,6 +27,7 @@ use std::time::Instant;
 use http::Uri;
 use http::uri::{Authority, Scheme};
 use tokio::runtime::Handle;
+use tokio::sync::oneshot;
 use vush_core::protocol::{Failure, FailureStage};
 
 use super::gate::{Gate, Take};
@@ -54,6 +55,9 @@ pub(super) struct State {
     /// that older runtime then ends and nothing more is stored, nothing sweeps
     /// the newer runtime's idle connections. Vush's CLI runs one runtime.
     sweeping: bool,
+    /// The sender that stops the newest sweep's task. Nothing is sent on it:
+    /// the task ends when it drops, which it does with the pool.
+    sweep_stop: Option<oneshot::Sender<()>>,
 }
 
 #[derive(Default)]
@@ -740,8 +744,18 @@ impl State {
         start
     }
 
+    /// Keeps `stop`, which ends a new sweep's task when it drops, and returns
+    /// any earlier sweep's, for the caller to drop outside the lock.
+    pub(super) fn keep_sweep_stop(
+        &mut self,
+        stop: oneshot::Sender<()>,
+    ) -> Option<oneshot::Sender<()>> {
+        self.sweep_stop.replace(stop)
+    }
+
     /// The sweep's task has ended, or dropped with its runtime, so the next
-    /// connection stored on a runtime starts another.
+    /// connection stored on a runtime starts another. The stop sender stays:
+    /// it may be a newer sweep's.
     pub(super) fn sweep_ended(&mut self) {
         self.sweeping = false;
     }
