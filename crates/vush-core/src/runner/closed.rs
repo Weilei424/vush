@@ -96,7 +96,8 @@ pub struct ClosedEnd {
 ///   retired stays empty, so the level then runs fewer than `k` users.
 /// - **A fixed load** starts its `vus` users at time zero, in number order,
 ///   and starts no user after. With `iterations`, each user runs that many
-///   and ends. With `duration`, users have no limit and stop at its end.
+///   and ends, except that one whose `vu_setup` fails runs none. With
+///   `duration`, users have no limit and stop at its end.
 /// - **A ramp** follows `start` and `stages`: within a stage, the level
 ///   moves by one user each time the straight line from where the stage
 ///   starts to its `to` reaches a whole number, in whole nanoseconds, and a
