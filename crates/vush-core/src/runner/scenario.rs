@@ -4,7 +4,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use super::build::{RunnerError, StepTable, Within, build, scenario_path};
-use super::hook::run_hook;
+use super::hook::{run_hook, run_user_hook};
 use super::inputs::{Iteration, NONE, Scopes, Variables};
 use super::report::{HookEnd, IterationEnd, StepId, StepSink};
 use super::step::Timer;
@@ -18,6 +18,10 @@ const STEPS: usize = 0;
 const SETUP: usize = 1;
 /// The index of the scenario's `teardown` among its top-level lists.
 const TEARDOWN: usize = 2;
+/// The index of the scenario's `vu_setup` among its top-level lists.
+const VU_SETUP: usize = 3;
+/// The index of the scenario's `vu_teardown` among its top-level lists.
+const VU_TEARDOWN: usize = 4;
 
 /// One scenario of a plan, with its steps and hooks numbered, ready to run.
 /// It is read-only, so many users can share it.
@@ -30,16 +34,22 @@ pub struct ScenarioRunner {
 
 impl ScenarioRunner {
     /// Builds a runner for scenario `scenario` of `plan`, numbering its
-    /// steps: first its `steps`, then its `setup`, then its `teardown`, each
-    /// at any depth, from 0 in pre-order. Every step a plan holds can run,
-    /// `if` included, so the only error is a plan with no scenario at that
-    /// index.
+    /// steps: first its `steps`, then its `setup`, its `teardown`, its
+    /// `vu_setup` and its `vu_teardown`, each at any depth, from 0 in
+    /// pre-order. Every step a plan holds can run, `if` included, so the only
+    /// error is a plan with no scenario at that index.
     pub fn new(plan: Arc<WorkloadPlan>, scenario: usize) -> Result<Self, RunnerError> {
         let found = plan
             .scenarios()
             .get(scenario)
             .ok_or(RunnerError::NoScenario)?;
-        let table = build(&[&found.steps, &found.setup, &found.teardown]);
+        let table = build(&[
+            &found.steps,
+            &found.setup,
+            &found.teardown,
+            &found.vu_setup,
+            &found.vu_teardown,
+        ]);
         let state = found.state;
         Ok(Self {
             plan,
@@ -79,10 +89,17 @@ impl ScenarioRunner {
         self.table.find(&self.roots(), id.index(), |_, _| {})
     }
 
-    /// The scenario's `steps`, `setup` and `teardown`, in numbering order.
-    fn roots(&self) -> [&[Step]; 3] {
+    /// The scenario's `steps`, `setup`, `teardown`, `vu_setup` and
+    /// `vu_teardown`, in numbering order.
+    fn roots(&self) -> [&[Step]; 5] {
         let scenario = self.scenario();
-        [&scenario.steps, &scenario.setup, &scenario.teardown]
+        [
+            &scenario.steps,
+            &scenario.setup,
+            &scenario.teardown,
+            &scenario.vu_setup,
+            &scenario.vu_teardown,
+        ]
     }
 
     /// The place of the step numbered `id` in its list, without the step's
@@ -90,9 +107,9 @@ impl ScenarioRunner {
     /// `scenarios[0].steps[1].repeat.steps[0]`, and an `if`'s branches as
     /// `scenarios[0].steps[2].if.then[0]` and
     /// `scenarios[0].steps[2].if.else[1]`. A hook's steps are spelled the
-    /// same way under `setup` and `teardown`: `scenarios[0].setup[1]` and
-    /// `scenarios[0].teardown[0].repeat.steps[0]`. A number past the last
-    /// gives `None`.
+    /// same way under `setup`, `teardown`, `vu_setup` and `vu_teardown`:
+    /// `scenarios[0].setup[1]`, `scenarios[0].teardown[0].repeat.steps[0]` and
+    /// `scenarios[0].vu_setup[0]`. A number past the last gives `None`.
     pub fn path(&self, id: StepId) -> Option<PlanPath> {
         let mut segments = Vec::new();
         self.table
@@ -101,7 +118,7 @@ impl ScenarioRunner {
                 // start the path.
                 let keys: &[&str] = match within {
                     Within::Root(root) => {
-                        let key = ["steps", "setup", "teardown"][root];
+                        let key = ["steps", "setup", "teardown", "vu_setup", "vu_teardown"][root];
                         segments.extend(scenario_path(self.index, key));
                         &[]
                     }
@@ -348,9 +365,35 @@ impl ScenarioRunner {
         .await
     }
 
-    /// What the walk runs for top-level list `root`, `STEPS`, `SETUP` or
-    /// `TEARDOWN`, with the plan's `base_url` and the scenario's merged
-    /// settings.
+    /// Runs the `vu_setup` of the user in `iteration` once, on its session
+    /// and variables. [`User::run_vu_setup`](super::User::run_vu_setup) gives
+    /// the rules.
+    pub(super) async fn run_vu_setup<E: HttpExecutor, T: Timer, S: StepSink>(
+        &self,
+        executor: &E,
+        timer: &T,
+        iteration: Iteration<'_, E::Session>,
+        sink: &mut S,
+    ) -> HookEnd {
+        let list = self.list(VU_SETUP);
+        run_on_user(&list, executor, timer, iteration, sink).await
+    }
+
+    /// The same for the user's `vu_teardown`.
+    pub(super) async fn run_vu_teardown<E: HttpExecutor, T: Timer, S: StepSink>(
+        &self,
+        executor: &E,
+        timer: &T,
+        iteration: Iteration<'_, E::Session>,
+        sink: &mut S,
+    ) -> HookEnd {
+        let list = self.list(VU_TEARDOWN);
+        run_on_user(&list, executor, timer, iteration, sink).await
+    }
+
+    /// What the walk runs for top-level list `root`, one of `STEPS`, `SETUP`,
+    /// `TEARDOWN`, `VU_SETUP` and `VU_TEARDOWN`, with the plan's `base_url`
+    /// and the scenario's merged settings.
     pub(super) fn list(&self, root: usize) -> List<'_> {
         let scenario = self.scenario();
         List {
@@ -365,6 +408,24 @@ impl ScenarioRunner {
             },
         }
     }
+}
+
+/// Runs the hook `list` on the user's state in `iteration`.
+async fn run_on_user<E: HttpExecutor, T: Timer, S: StepSink>(
+    list: &List<'_>,
+    executor: &E,
+    timer: &T,
+    iteration: Iteration<'_, E::Session>,
+    sink: &mut S,
+) -> HookEnd {
+    let Iteration { vu, user, scopes } = iteration;
+    let mut state = State {
+        session: &mut user.session,
+        own: Own::User(vu),
+        store: &mut user.variables,
+        scopes,
+    };
+    run_user_hook(list, executor, timer, &mut state, sink).await
 }
 
 impl fmt::Debug for ScenarioRunner {
