@@ -152,7 +152,7 @@ impl<S> User<S> {
     ///   the count of iterations it has started. The hook leaves that count
     ///   unchanged. `shared.scopes` gives the values shared between users.
     /// - **Limits.** The scenario's merged `limits.hook_timeout`, counted from
-    ///   the run's start, is a hard limit on the whole run, by the rules
+    ///   the hook's start, is a hard limit on the whole hook, by the rules
     ///   [`ScenarioRunner::run_setup`] gives.
     /// - **Endings.** `Completed` when the list ran to the end, even if
     ///   optional steps failed. `Failed` at its first failed required step,
@@ -164,6 +164,7 @@ impl<S> User<S> {
     /// - **Cancelling.** As for a scenario hook: dropping the future drops the
     ///   step in progress without a report and changes no value, and the
     ///   user's session stays usable.
+    /// - **Threads.** The future is `Send` when `sink` is `Send`.
     pub async fn run_vu_setup<E: HttpExecutor<Session = S>, T: Timer, K: StepSink>(
         &mut self,
         shared: &Shared<'_, E, T>,
@@ -185,6 +186,8 @@ impl<S> User<S> {
     /// its own. It reads the session and variables as they are, so what the
     /// last iteration left, also under `reset_each_iteration`, and
     /// `${vu.iteration}` is the count of iterations the user started.
+    ///
+    /// - **Threads.** The future is `Send` when `sink` is `Send`.
     pub async fn run_vu_teardown<E: HttpExecutor<Session = S>, T: Timer, K: StepSink>(
         &mut self,
         shared: &Shared<'_, E, T>,
