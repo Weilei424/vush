@@ -1,5 +1,7 @@
 //! A user: its number, its count of iterations and its own values.
 
+use vush_core::plan::Scalar;
+
 use super::*;
 
 fn n(number: u32) -> NonZeroU32 {
@@ -7,15 +9,15 @@ fn n(number: u32) -> NonZeroU32 {
 }
 
 /// What a scenario's users share, with every scope `empty`.
-fn shared<'a>(
+fn shared<'a, E: HttpExecutor>(
     runner: &'a ScenarioRunner,
-    fake: &'a Fake,
+    executor: &'a E,
     timer: &'a FakeTimer,
     empty: &'a Variables,
-) -> Shared<'a, Fake, FakeTimer> {
+) -> Shared<'a, E, FakeTimer> {
     Shared {
         runner,
-        executor: fake,
+        executor,
         timer,
         scopes: Scopes {
             env: empty,
@@ -26,7 +28,10 @@ fn shared<'a>(
 }
 
 /// Runs one iteration of `user`, and ignores its reports.
-fn once(user: &mut User<()>, shared: &Shared<'_, Fake, FakeTimer>) -> IterationEnd {
+fn once<E: HttpExecutor>(
+    user: &mut User<E::Session>,
+    shared: &Shared<'_, E, FakeTimer>,
+) -> IterationEnd {
     block_on(user.run_iteration(shared, &mut |_: StepReport| {}))
 }
 
@@ -433,4 +438,229 @@ fn the_loop_future_is_send() {
     let mut ends = |_: Vu, _| {};
     let future = user.run_closed(&shared, None, &stop, &mut sink, &mut ends);
     assert_send(&future);
+}
+
+/// An executor whose session is a counter. Each `send` records the value it
+/// finds, adds 1 to it, and is answered by `fake`.
+struct Counting {
+    fake: Fake,
+    seen: Mutex<Vec<u32>>,
+}
+
+impl Counting {
+    fn new(replies: Vec<Reply>) -> Self {
+        Self {
+            fake: Fake::new(replies),
+            seen: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// The session each `send` found, in order.
+    fn seen(&self) -> Vec<u32> {
+        self.seen.lock().unwrap().clone()
+    }
+}
+
+impl HttpExecutor for Counting {
+    type Session = u32;
+
+    fn new_session(&self) -> u32 {
+        0
+    }
+
+    async fn send(&self, session: &mut u32, request: &HttpRequest, deadline: Instant) -> HttpHop {
+        self.seen.lock().unwrap().push(*session);
+        *session += 1;
+        self.fake.send(&mut (), request, deadline).await
+    }
+
+    fn follow(
+        &self,
+        request: &HttpRequest,
+        response: &HttpResponse,
+    ) -> Result<Option<HttpRequest>, Failure> {
+        self.fake.follow(request, response)
+    }
+}
+
+/// The first iteration logs in and extracts a token. Each later one needs
+/// that token for a required request.
+fn login_once_steps() -> Vec<Step> {
+    vec![Step::If(IfStep {
+        when: Condition::Compare {
+            var: VarRef::VuIteration,
+            op: Comparison::Equals(Scalar::Number(JsonNumber::Int(0))),
+        },
+        then: vec![takes(get("/login"), "token", "X-Token")],
+        otherwise: vec![get("/use/${token}")],
+    })]
+}
+
+#[test]
+fn under_reset_a_value_from_one_iteration_is_gone_in_the_next() {
+    let runner = runner_with(token_steps("/login"), StatePolicy::ResetEachIteration);
+    let fake = Fake::new(vec![login("t1"), login("t2"), login("t3")]);
+    let timer = fake.timer();
+    let empty = Variables::new();
+    let shared = shared(&runner, &fake, &timer, &empty);
+    let mut user = User::new(n(1), ());
+    for _ in 0..3 {
+        assert_eq!(once(&mut user, &shared), IterationEnd::Completed);
+    }
+    assert_eq!(fake.paths(), ["/login", "/login", "/login"]);
+}
+
+#[test]
+fn under_reset_the_closed_loop_resets_too() {
+    let runner = runner_with(token_steps("/login"), StatePolicy::ResetEachIteration);
+    let fake = Fake::new(vec![login("t1"), login("t2")]);
+    let timer = fake.timer();
+    let empty = Variables::new();
+    let shared = shared(&runner, &fake, &timer, &empty);
+    let mut user = User::new(n(1), ());
+    let (end, _) = looped(&mut user, &shared, Some(2), &AtomicBool::new(false));
+    assert_eq!(end, LoopEnd::Limit);
+    assert_eq!(fake.paths(), ["/login", "/login"]);
+}
+
+#[test]
+fn under_reset_a_required_read_of_an_old_value_fails() {
+    let runner = runner_with(login_once_steps(), StatePolicy::ResetEachIteration);
+    let fake = Fake::new(vec![login("abc")]);
+    let timer = fake.timer();
+    let empty = Variables::new();
+    let shared = shared(&runner, &fake, &timer, &empty);
+    let mut user = User::new(n(1), ());
+    assert_eq!(once(&mut user, &shared), IterationEnd::Completed);
+    assert_eq!(
+        ending(once(&mut user, &shared)),
+        Some((2, StepFailure::UnsetVariable))
+    );
+    assert_eq!(fake.paths(), ["/login"]);
+}
+
+#[test]
+fn under_persist_a_required_read_of_an_old_value_is_sent() {
+    let runner = runner_with(login_once_steps(), StatePolicy::Persist);
+    let fake = Fake::new(vec![login("abc"), ok(200, Duration::ZERO)]);
+    let timer = fake.timer();
+    let empty = Variables::new();
+    let shared = shared(&runner, &fake, &timer, &empty);
+    let mut user = User::new(n(1), ());
+    assert_eq!(once(&mut user, &shared), IterationEnd::Completed);
+    assert_eq!(once(&mut user, &shared), IterationEnd::Completed);
+    assert_eq!(fake.paths(), ["/login", "/use/abc"]);
+}
+
+/// The sessions three iterations of two requests find, from a user whose
+/// session starts at 5.
+fn sessions_under(state: StatePolicy) -> Vec<u32> {
+    let runner = runner_with(vec![get("/a"), get("/b")], state);
+    let counting = Counting::new((0..6).map(|_| ok(200, Duration::ZERO)).collect());
+    let timer = counting.fake.timer();
+    let empty = Variables::new();
+    let shared = shared(&runner, &counting, &timer, &empty);
+    let mut user = User::new(n(1), 5);
+    for _ in 0..3 {
+        assert_eq!(once(&mut user, &shared), IterationEnd::Completed);
+    }
+    counting.seen()
+}
+
+#[test]
+fn under_reset_each_iteration_starts_with_the_same_session() {
+    assert_eq!(
+        sessions_under(StatePolicy::ResetEachIteration),
+        [5, 6, 5, 6, 5, 6]
+    );
+    assert_eq!(sessions_under(StatePolicy::Persist), [5, 6, 7, 8, 9, 10]);
+}
+
+#[test]
+fn under_reset_a_failed_iterations_changes_are_gone() {
+    let mut steps = token_steps("/login");
+    steps.push(get("/then"));
+    let runner = runner_with(steps, StatePolicy::ResetEachIteration);
+    let fake = Fake::new(vec![
+        login("t1"),
+        ok(500, Duration::ZERO),
+        login("t2"),
+        ok(200, Duration::ZERO),
+    ]);
+    let timer = fake.timer();
+    let empty = Variables::new();
+    let shared = shared(&runner, &fake, &timer, &empty);
+    let mut user = User::new(n(1), ());
+    assert_eq!(
+        ending(once(&mut user, &shared)),
+        Some((2, StepFailure::Status))
+    );
+    assert_eq!(once(&mut user, &shared), IterationEnd::Completed);
+    assert_eq!(fake.paths(), ["/login", "/then", "/login", "/then"]);
+}
+
+#[test]
+fn under_reset_a_cancelled_iterations_changes_are_gone() {
+    let runner = runner_with(vec![get("/a")], StatePolicy::ResetEachIteration);
+    let counting = Counting::new(vec![Reply::Stall, ok(200, Duration::ZERO)]);
+    let timer = counting.fake.timer();
+    let empty = Variables::new();
+    let shared = shared(&runner, &counting, &timer, &empty);
+    let mut user = User::new(n(1), 5);
+    let mut sink = |_: StepReport| {};
+    let mut future = Box::pin(user.run_iteration(&shared, &mut sink));
+    let poll = future
+        .as_mut()
+        .poll(&mut Context::from_waker(Waker::noop()));
+    assert!(poll.is_pending());
+    drop(future);
+    assert_eq!(once(&mut user, &shared), IterationEnd::Completed);
+    assert_eq!(counting.seen(), [5, 5]);
+}
+
+#[test]
+fn vu_iteration_counts_on_under_reset() {
+    let runner = runner_with(
+        vec![get("/i${vu.iteration}")],
+        StatePolicy::ResetEachIteration,
+    );
+    let fake = Fake::new((0..3).map(|_| ok(200, Duration::ZERO)).collect());
+    let timer = fake.timer();
+    let empty = Variables::new();
+    let shared = shared(&runner, &fake, &timer, &empty);
+    let mut user = User::new(n(1), ());
+    for _ in 0..3 {
+        assert_eq!(once(&mut user, &shared), IterationEnd::Completed);
+    }
+    assert_eq!(fake.paths(), ["/i0", "/i1", "/i2"]);
+}
+
+#[test]
+fn each_user_follows_its_own_scenarios_state() {
+    let persisting = runner_with(token_steps("/login/${vu.id}"), StatePolicy::Persist);
+    let resetting = runner_with(
+        token_steps("/login/${vu.id}"),
+        StatePolicy::ResetEachIteration,
+    );
+    let fake = Fake::new(vec![
+        login("one"),
+        login("two"),
+        ok(200, Duration::ZERO),
+        login("one"),
+        login("two"),
+    ]);
+    let timer = fake.timer();
+    let empty = Variables::new();
+    let persisting = shared(&persisting, &fake, &timer, &empty);
+    let resetting = shared(&resetting, &fake, &timer, &empty);
+    let mut first = User::new(n(1), ());
+    let mut second = User::new(n(2), ());
+    for _ in 0..2 {
+        once(&mut first, &persisting);
+        once(&mut second, &resetting);
+    }
+    assert_eq!(
+        fake.paths(),
+        ["/login/1", "/login/2", "/use/one", "/login/1", "/login/2"]
+    );
 }
