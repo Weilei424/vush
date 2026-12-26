@@ -321,7 +321,14 @@ fn held_at(seen: &Sightings, at: Duration) -> BTreeSet<u32> {
 #[test]
 fn fixed_iterations_run_each_user_n_times() {
     let ran = run_one(counted(3, 2), vec![wait(secs(1))]);
-    assert_eq!(ran.end, ClosedEnd { unfinished: 0 });
+    assert_eq!(
+        ran.end,
+        ClosedEnd {
+            unfinished: 0,
+            failed_setups: 0,
+            failed_teardowns: 0
+        }
+    );
     assert_eq!(ran.at, secs(2));
     assert_eq!(
         starts(&ran.seen),
@@ -343,7 +350,14 @@ fn fixed_iterations_run_each_user_n_times() {
 #[test]
 fn fixed_duration_lets_the_last_iteration_finish() {
     let ran = run_one(timed(2, secs(10)), vec![wait(secs(3))]);
-    assert_eq!(ran.end, ClosedEnd { unfinished: 0 });
+    assert_eq!(
+        ran.end,
+        ClosedEnd {
+            unfinished: 0,
+            failed_setups: 0,
+            failed_teardowns: 0
+        }
+    );
     assert_eq!(ran.at, secs(12));
     assert_eq!(
         starts(&ran.seen),
@@ -361,7 +375,14 @@ fn fixed_duration_lets_the_last_iteration_finish() {
 #[test]
 fn an_iteration_ending_at_the_end_is_the_last() {
     let ran = run_one(timed(2, secs(10)), vec![wait(secs(5))]);
-    assert_eq!(ran.end, ClosedEnd { unfinished: 0 });
+    assert_eq!(
+        ran.end,
+        ClosedEnd {
+            unfinished: 0,
+            failed_setups: 0,
+            failed_teardowns: 0
+        }
+    );
     assert_eq!(ran.at, secs(10));
     for id in 1..=2 {
         assert_eq!(
@@ -378,7 +399,14 @@ fn a_ramp_follows_its_stages() {
     // seconds is never a multiple of 650 ms.
     let stages = [(10, secs(10)), (10, secs(5)), (0, secs(10))];
     let ran = run_one(ramp(0, &stages), vec![wait(ms(650))]);
-    assert_eq!(ran.end, ClosedEnd { unfinished: 0 });
+    assert_eq!(
+        ran.end,
+        ClosedEnd {
+            unfinished: 0,
+            failed_setups: 0,
+            failed_teardowns: 0
+        }
+    );
     let expected: Vec<_> = (1..=10).map(|k| (secs(u64::from(k)), k)).collect();
     assert_eq!(starts(&ran.seen), expected);
     let mut last = Duration::ZERO;
@@ -405,7 +433,14 @@ fn a_ramp_follows_its_stages() {
 fn a_zero_length_stage_jumps_at_once() {
     let stages = [(1, secs(2)), (3, Duration::ZERO), (3, secs(5))];
     let ran = run_one(ramp(1, &stages), vec![wait(ms(700))]);
-    assert_eq!(ran.end, ClosedEnd { unfinished: 0 });
+    assert_eq!(
+        ran.end,
+        ClosedEnd {
+            unfinished: 0,
+            failed_setups: 0,
+            failed_teardowns: 0
+        }
+    );
     assert_eq!(
         starts(&ran.seen),
         [(Duration::ZERO, 1), (secs(2), 2), (secs(2), 3)]
@@ -426,7 +461,14 @@ fn a_level_held_for_no_time_starts_no_user() {
         (1, secs(3)),
     ];
     let ran = run_one(ramp(1, &stages), vec![wait(ms(700))]);
-    assert_eq!(ran.end, ClosedEnd { unfinished: 0 });
+    assert_eq!(
+        ran.end,
+        ClosedEnd {
+            unfinished: 0,
+            failed_setups: 0,
+            failed_teardowns: 0
+        }
+    );
     assert_eq!(starts(&ran.seen), [(Duration::ZERO, 1)]);
     assert_eq!(ran.at, ms(5_600));
 }
@@ -434,7 +476,14 @@ fn a_level_held_for_no_time_starts_no_user() {
 #[test]
 fn start_users_begin_at_time_zero() {
     let ran = run_one(ramp(3, &[(3, secs(5))]), vec![wait(secs(2))]);
-    assert_eq!(ran.end, ClosedEnd { unfinished: 0 });
+    assert_eq!(
+        ran.end,
+        ClosedEnd {
+            unfinished: 0,
+            failed_setups: 0,
+            failed_teardowns: 0
+        }
+    );
     assert_eq!(
         starts(&ran.seen),
         [
@@ -455,7 +504,14 @@ fn start_users_begin_at_time_zero() {
 #[test]
 fn the_end_starts_no_user_at_or_after_it() {
     let ran = run_one(ramp(0, &[(10, secs(10))]), vec![wait(ms(700))]);
-    assert_eq!(ran.end, ClosedEnd { unfinished: 0 });
+    assert_eq!(
+        ran.end,
+        ClosedEnd {
+            unfinished: 0,
+            failed_setups: 0,
+            failed_teardowns: 0
+        }
+    );
     let expected: Vec<_> = (1..=9).map(|k| (secs(u64::from(k)), k)).collect();
     assert_eq!(starts(&ran.seen), expected);
     assert!(of(&ran.seen, 10).is_empty());
@@ -471,7 +527,14 @@ fn a_rise_while_users_stop_waits_for_their_places() {
         (5, secs(10)),
     ];
     let ran = run_one(ramp(5, &stages), vec![wait(secs(4))]);
-    assert_eq!(ran.end, ClosedEnd { unfinished: 0 });
+    assert_eq!(
+        ran.end,
+        ClosedEnd {
+            unfinished: 0,
+            failed_setups: 0,
+            failed_teardowns: 0
+        }
+    );
     let zero = Duration::ZERO;
     assert_eq!(
         starts(&ran.seen),
@@ -516,7 +579,14 @@ fn a_free_place_starts_while_a_higher_user_stops() {
     ];
     let steps = by_user(2, vec![wait(ms(1_500))], vec![wait(secs(3))]);
     let ran = run_one(ramp(3, &stages), steps);
-    assert_eq!(ran.end, ClosedEnd { unfinished: 0 });
+    assert_eq!(
+        ran.end,
+        ClosedEnd {
+            unfinished: 0,
+            failed_setups: 0,
+            failed_teardowns: 0
+        }
+    );
     let zero = Duration::ZERO;
     assert_eq!(
         starts(&ran.seen),
@@ -547,7 +617,14 @@ fn numbers_dont_follow_the_order_users_end_in() {
     for first in [4, 3] {
         let steps = by_user(first, vec![wait(secs(1))], vec![wait(secs(3))]);
         let ran = run_one(ramp(5, &stages), steps);
-        assert_eq!(ran.end, ClosedEnd { unfinished: 0 });
+        assert_eq!(
+            ran.end,
+            ClosedEnd {
+                unfinished: 0,
+                failed_setups: 0,
+                failed_teardowns: 0
+            }
+        );
         assert_eq!(
             held_at(&ran.seen, secs(5)),
             BTreeSet::from([1, 2, 3]),
@@ -594,7 +671,14 @@ fn an_end_and_a_level_change_in_one_wake() {
         let mut falling = start.to_vec();
         falling.extend([(1, Duration::ZERO), (1, secs(5))]);
         let ran = run_on(&Sim::lagging(order.lag), ramp(3, &falling), steps.clone());
-        assert_eq!(ran.end, ClosedEnd { unfinished: 0 });
+        assert_eq!(
+            ran.end,
+            ClosedEnd {
+                unfinished: 0,
+                failed_setups: 0,
+                failed_teardowns: 0
+            }
+        );
         assert_eq!(starts(&ran.seen), [(zero, 1), (zero, 2), (zero, 3)]);
         assert_eq!(of(&ran.seen, 3), life(zero, &[secs(2)]));
         // User 2 is told to stop at 2 s, and finishes the iteration it is in.
@@ -603,7 +687,14 @@ fn an_end_and_a_level_change_in_one_wake() {
         let mut rising = start.to_vec();
         rising.extend([(3, Duration::ZERO), (3, secs(5))]);
         let ran = run_on(&Sim::lagging(order.lag), ramp(3, &rising), steps);
-        assert_eq!(ran.end, ClosedEnd { unfinished: 0 });
+        assert_eq!(
+            ran.end,
+            ClosedEnd {
+                unfinished: 0,
+                failed_setups: 0,
+                failed_teardowns: 0
+            }
+        );
         assert_eq!(
             starts(&ran.seen),
             [(zero, 1), (zero, 2), (zero, 3), (secs(2), 3)]
@@ -625,7 +716,14 @@ fn a_ramp_through_zero_starts_from_the_first_number() {
         (2, secs(5)),
     ];
     let ran = run_one(ramp(2, &stages), vec![wait(ms(300))]);
-    assert_eq!(ran.end, ClosedEnd { unfinished: 0 });
+    assert_eq!(
+        ran.end,
+        ClosedEnd {
+            unfinished: 0,
+            failed_setups: 0,
+            failed_teardowns: 0
+        }
+    );
     let zero = Duration::ZERO;
     assert_eq!(
         starts(&ran.seen),
@@ -649,7 +747,14 @@ fn a_later_scenarios_ramp_uses_its_own_block() {
     ];
     let sim = Sim::new();
     let ran = run_with(&sim, Log::new(&sim), scenarios, 1, (3, 2));
-    assert_eq!(ran.end, ClosedEnd { unfinished: 0 });
+    assert_eq!(
+        ran.end,
+        ClosedEnd {
+            unfinished: 0,
+            failed_setups: 0,
+            failed_teardowns: 0
+        }
+    );
     let zero = Duration::ZERO;
     assert_eq!(starts(&ran.seen), [(zero, 3), (zero, 4)]);
     // User 4, in place 2, is told to stop at 1 s. User 3 runs to the end
@@ -707,7 +812,14 @@ fn a_panicking_user_is_not_replaced() {
         0,
         (1, 2),
     );
-    assert_eq!(ran.end, ClosedEnd { unfinished: 1 });
+    assert_eq!(
+        ran.end,
+        ClosedEnd {
+            unfinished: 1,
+            failed_setups: 0,
+            failed_teardowns: 0
+        }
+    );
     assert_eq!(ran.at, secs(5));
     let zero = Duration::ZERO;
     assert_eq!(starts(&ran.seen), [(zero, 1), (zero, 2)]);
@@ -738,7 +850,14 @@ fn a_user_that_panics_as_it_drops_is_not_replaced() {
     };
     let scenarios = vec![closed("s0", ramp(1, &stages), vec![wait(secs(2))])];
     let ran = run_with(&sim, log, scenarios, 0, (1, 1));
-    assert_eq!(ran.end, ClosedEnd { unfinished: 1 });
+    assert_eq!(
+        ran.end,
+        ClosedEnd {
+            unfinished: 1,
+            failed_setups: 0,
+            failed_teardowns: 0
+        }
+    );
     assert_eq!(starts(&ran.seen), [(Duration::ZERO, 1)]);
     assert_eq!(of(&ran.seen, 1), life(Duration::ZERO, &[secs(2)]));
     assert_eq!(ran.at, secs(8));
@@ -753,7 +872,14 @@ fn a_fixed_user_that_panics_as_it_drops_counts_as_unfinished() {
     };
     let scenarios = vec![closed("s0", counted(3, 2), vec![wait(secs(1))])];
     let ran = run_with(&sim, log, scenarios, 0, (1, 3));
-    assert_eq!(ran.end, ClosedEnd { unfinished: 1 });
+    assert_eq!(
+        ran.end,
+        ClosedEnd {
+            unfinished: 1,
+            failed_setups: 0,
+            failed_teardowns: 0
+        }
+    );
     assert_eq!(ran.at, secs(2));
     for id in 1..=3 {
         assert_eq!(
@@ -772,7 +898,14 @@ fn a_dropped_user_counts_as_unfinished() {
     let load = ClosedLoad::new(team(scenarios, 0, &sim)).unwrap();
     let run = load.run(&Dropping, Arc::new(log.clone()));
     let Ran { end, at, seen } = run_to_return(&sim, &log, run);
-    assert_eq!(end, ClosedEnd { unfinished: 3 });
+    assert_eq!(
+        end,
+        ClosedEnd {
+            unfinished: 3,
+            failed_setups: 0,
+            failed_teardowns: 0
+        }
+    );
     assert_eq!(at, Duration::ZERO);
     check_numbers(&seen, 1, 3);
     assert!(
@@ -845,7 +978,14 @@ fn a_batch_stops_when_the_level_falls_partway() {
         (0, secs(2)),
     ];
     let ran = run_slow_start(ms(5), ramp(0, &stages), vec![wait(ms(100))]);
-    assert_eq!(ran.end, ClosedEnd { unfinished: 0 });
+    assert_eq!(
+        ran.end,
+        ClosedEnd {
+            unfinished: 0,
+            failed_setups: 0,
+            failed_teardowns: 0
+        }
+    );
     assert_eq!(starts(&ran.seen), [(secs(1), 1)]);
     // User 1 is told to stop before its task first runs, so no iteration
     // starts while the level is 0.
@@ -862,7 +1002,14 @@ fn a_batch_cut_by_a_rise_starts_the_new_level_at_once() {
     // 2 users, then 4 from 1 ms on. Starting user 1 takes 5 ms.
     let stages = [(2, ms(1)), (4, Duration::ZERO), (4, ms(10))];
     let ran = run_slow_start(ms(5), ramp(2, &stages), vec![wait(ms(10))]);
-    assert_eq!(ran.end, ClosedEnd { unfinished: 0 });
+    assert_eq!(
+        ran.end,
+        ClosedEnd {
+            unfinished: 0,
+            failed_setups: 0,
+            failed_teardowns: 0
+        }
+    );
     assert_eq!(
         starts(&ran.seen),
         [(Duration::ZERO, 1), (ms(5), 2), (ms(5), 3), (ms(5), 4)]
@@ -881,7 +1028,14 @@ fn a_batch_stops_as_the_clock_reaches_the_next_level_change() {
     // 5 ms.
     let stages = [(3, ms(5)), (1, Duration::ZERO), (1, ms(10))];
     let ran = run_slow_start(ms(5), ramp(3, &stages), vec![wait(ms(4))]);
-    assert_eq!(ran.end, ClosedEnd { unfinished: 0 });
+    assert_eq!(
+        ran.end,
+        ClosedEnd {
+            unfinished: 0,
+            failed_setups: 0,
+            failed_teardowns: 0
+        }
+    );
     assert_eq!(starts(&ran.seen), [(Duration::ZERO, 1)]);
     // User 1 is within the new level, and runs to the ramp's end at 15 ms.
     assert_eq!(
@@ -903,7 +1057,14 @@ fn a_batch_takes_each_level_change_it_crosses_as_it_starts_users() {
     };
     let scenarios = vec![closed("s0", load, vec![wait(ms(40))])];
     let ran = run_with(&sim, log, scenarios, 0, (1, 5));
-    assert_eq!(ran.end, ClosedEnd { unfinished: 0 });
+    assert_eq!(
+        ran.end,
+        ClosedEnd {
+            unfinished: 0,
+            failed_setups: 0,
+            failed_teardowns: 0
+        }
+    );
     // One batch, from the wake at 1 ms: at 3 ms the level is 3, and at 5 ms
     // and later it is 5.
     let expected = [(ms(1), 1), (ms(3), 2), (ms(5), 3), (ms(7), 4), (ms(9), 5)];
@@ -918,6 +1079,329 @@ fn a_batch_takes_each_level_change_it_crosses_as_it_starts_users() {
         assert_eq!(of(&ran.seen, id), life(start, &[ms(51)]), "user {id}");
     }
     assert_eq!(ran.at, ms(51));
+}
+
+/// A scenario of `load` and `steps` whose users run `vu_setup` and
+/// `vu_teardown`.
+fn hooked(
+    load: ClosedVusLoad,
+    steps: Vec<Step>,
+    vu_setup: Vec<Step>,
+    vu_teardown: Vec<Step>,
+) -> Scenario {
+    Scenario {
+        vu_setup,
+        vu_teardown,
+        ..closed("s0", load, steps)
+    }
+}
+
+/// `found`, whose hooks have 1 s each, so that a `wait` of 5 s fails one as
+/// `deadline` at 1 s. A `wait` of 1 s ends at the limit, and passes.
+fn short_hooks(mut found: Scenario) -> Scenario {
+    found.limits.hook_timeout = secs(1);
+    found
+}
+
+/// Runs the only scenario, `found`, on `sim`, with users logged into `log`.
+fn run_hooked(sim: &Sim, log: Log, found: Scenario) -> Ran {
+    let size = found.load.peak_users();
+    run_with(sim, log, vec![found], 0, (1, size))
+}
+
+/// The same, on a new plain runtime with a plain log.
+fn run_scenario(found: Scenario) -> Ran {
+    let sim = Sim::new();
+    let log = Log::new(&sim);
+    run_hooked(&sim, log, found)
+}
+
+/// Holds 3 users for 10 s, falls to 1 for 5 s, and rises to 3 for 10 s.
+fn fall_and_rise() -> ClosedVusLoad {
+    ramp(
+        3,
+        &[
+            (3, secs(10)),
+            (1, Duration::ZERO),
+            (1, secs(5)),
+            (3, Duration::ZERO),
+            (3, secs(10)),
+        ],
+    )
+}
+
+#[test]
+fn each_user_runs_its_hooks_around_its_iterations() {
+    let found = hooked(
+        counted(2, 2),
+        vec![wait(secs(1))],
+        vec![wait(secs(2))],
+        vec![wait(secs(3))],
+    );
+    let ran = run_scenario(found);
+    assert_eq!(
+        ran.end,
+        ClosedEnd {
+            unfinished: 0,
+            failed_setups: 0,
+            failed_teardowns: 0
+        }
+    );
+    assert_eq!(ran.at, secs(7));
+    for id in 1..=2 {
+        assert_eq!(
+            of(&ran.seen, id),
+            [
+                (Duration::ZERO, Seen::Start),
+                (secs(3), Seen::Iteration(0)),
+                (secs(4), Seen::Iteration(1)),
+                (secs(7), Seen::End),
+            ],
+            "user {id}"
+        );
+    }
+}
+
+#[test]
+fn a_failed_vu_setup_retires_the_user() {
+    let found = short_hooks(hooked(
+        fall_and_rise(),
+        vec![wait(secs(3))],
+        by_user(2, vec![wait(secs(5))], vec![]),
+        vec![wait(secs(1))],
+    ));
+    let ran = run_scenario(found);
+    assert_eq!(
+        ran.end,
+        ClosedEnd {
+            unfinished: 0,
+            failed_setups: 1,
+            failed_teardowns: 0
+        }
+    );
+    // User 2's setup ends at its limit at 1 s, and its teardown at 2 s.
+    assert_eq!(
+        of(&ran.seen, 2),
+        [(Duration::ZERO, Seen::Start), (secs(2), Seen::End)]
+    );
+    // The rise at 15 s fills place 3 again, and never place 2.
+    let zero = Duration::ZERO;
+    assert_eq!(
+        starts(&ran.seen),
+        [(zero, 1), (zero, 2), (zero, 3), (secs(15), 3)]
+    );
+    assert_eq!(held_at(&ran.seen, secs(20)), BTreeSet::from([1, 3]));
+    assert_eq!(ran.at, secs(28));
+}
+
+#[test]
+fn a_failed_vu_teardown_counts_and_frees_the_place() {
+    let found = short_hooks(hooked(
+        fall_and_rise(),
+        vec![wait(secs(3))],
+        vec![],
+        by_user(2, vec![wait(secs(5))], vec![wait(secs(1))]),
+    ));
+    let ran = run_scenario(found);
+    assert_eq!(
+        ran.end,
+        ClosedEnd {
+            unfinished: 0,
+            failed_setups: 0,
+            failed_teardowns: 2
+        }
+    );
+    let zero = Duration::ZERO;
+    assert_eq!(
+        starts(&ran.seen),
+        [
+            (zero, 1),
+            (zero, 2),
+            (zero, 3),
+            (secs(15), 2),
+            (secs(15), 3)
+        ]
+    );
+    assert_eq!(held_at(&ran.seen, secs(20)), BTreeSet::from([1, 2, 3]));
+    assert_eq!(ran.at, secs(28));
+}
+
+#[test]
+fn every_users_setup_failing_ends_the_run() {
+    let found = short_hooks(hooked(
+        counted(3, 5),
+        vec![wait(secs(1))],
+        vec![wait(secs(5))],
+        vec![wait(secs(1))],
+    ));
+    let ran = run_scenario(found);
+    assert_eq!(
+        ran.end,
+        ClosedEnd {
+            unfinished: 0,
+            failed_setups: 3,
+            failed_teardowns: 0
+        }
+    );
+    assert_eq!(ran.at, secs(2));
+    for id in 1..=3 {
+        assert_eq!(
+            of(&ran.seen, id),
+            [(Duration::ZERO, Seen::Start), (secs(2), Seen::End)],
+            "user {id}"
+        );
+    }
+}
+
+#[test]
+fn a_teardown_after_a_failed_setup_counts_both() {
+    // The setup's limit ends it before the request that would set `token`,
+    // so the teardown can't fill its own, and sends nothing.
+    let found = short_hooks(hooked(
+        counted(1, 1),
+        vec![wait(secs(1))],
+        vec![wait(secs(5)), takes(get("/login"), "token", "X-Token")],
+        vec![get("/bye/${token}")],
+    ));
+    let ran = run_scenario(found);
+    assert_eq!(
+        ran.end,
+        ClosedEnd {
+            unfinished: 0,
+            failed_setups: 1,
+            failed_teardowns: 1
+        }
+    );
+    assert_eq!(ran.at, secs(1));
+}
+
+#[test]
+fn a_user_stopped_before_vu_setup_runs_no_hook() {
+    let sim = Sim::new();
+    let log = Log {
+        slow_starts: Some((1..=1, secs(2))),
+        ..Log::new(&sim)
+    };
+    let found = hooked(
+        timed(1, secs(1)),
+        vec![wait(secs(1))],
+        vec![wait(secs(5))],
+        vec![wait(secs(5))],
+    );
+    let ran = run_hooked(&sim, log, found);
+    assert_eq!(
+        ran.end,
+        ClosedEnd {
+            unfinished: 0,
+            failed_setups: 0,
+            failed_teardowns: 0
+        }
+    );
+    assert_eq!(
+        of(&ran.seen, 1),
+        [(Duration::ZERO, Seen::Start), (secs(2), Seen::End)]
+    );
+    assert_eq!(ran.at, secs(2));
+}
+
+#[test]
+fn an_empty_vu_setup_still_runs_vu_teardown() {
+    let found = hooked(
+        counted(1, 1),
+        vec![wait(secs(1))],
+        vec![],
+        vec![wait(secs(2))],
+    );
+    let ran = run_scenario(found);
+    assert_eq!(
+        of(&ran.seen, 1),
+        [
+            (Duration::ZERO, Seen::Start),
+            (secs(1), Seen::Iteration(0)),
+            (secs(3), Seen::End),
+        ]
+    );
+    assert_eq!(ran.at, secs(3));
+}
+
+#[test]
+fn the_end_during_vu_setup_runs_no_iteration() {
+    let found = hooked(
+        timed(1, secs(5)),
+        vec![wait(secs(1))],
+        vec![wait(secs(8))],
+        vec![wait(secs(2))],
+    );
+    let ran = run_scenario(found);
+    assert_eq!(
+        of(&ran.seen, 1),
+        [(Duration::ZERO, Seen::Start), (secs(10), Seen::End)]
+    );
+    assert_eq!(ran.at, secs(10));
+}
+
+#[test]
+fn a_retiring_users_place_waits_for_its_vu_teardown() {
+    let stages = [
+        (2, secs(10)),
+        (1, Duration::ZERO),
+        (1, secs(1)),
+        (2, Duration::ZERO),
+        (2, secs(9)),
+    ];
+    let found = hooked(
+        ramp(2, &stages),
+        vec![wait(secs(4))],
+        vec![],
+        vec![wait(secs(3))],
+    );
+    let ran = run_scenario(found);
+    // User 2 is told to stop at 10 s, ends that iteration at 12 s and its
+    // teardown at 15 s. Only then does the place, wanted again since 11 s,
+    // start a new user.
+    let zero = Duration::ZERO;
+    assert_eq!(starts(&ran.seen), [(zero, 1), (zero, 2), (secs(15), 2)]);
+    assert_eq!(held_at(&ran.seen, ms(14_999)), BTreeSet::from([1, 2]));
+    assert_eq!(held_at(&ran.seen, secs(15)), BTreeSet::from([1, 2]));
+    assert_eq!(
+        of(&ran.seen, 2),
+        [
+            (zero, Seen::Start),
+            (secs(4), Seen::Iteration(0)),
+            (secs(8), Seen::Iteration(1)),
+            (secs(12), Seen::Iteration(2)),
+            (secs(15), Seen::End),
+            (secs(15), Seen::Start),
+            (secs(19), Seen::Iteration(0)),
+            (secs(23), Seen::Iteration(1)),
+            (secs(26), Seen::End),
+        ]
+    );
+    assert_eq!(ran.at, secs(26));
+}
+
+#[test]
+fn a_retired_user_that_panics_counts_in_both() {
+    let sim = Sim::new();
+    let log = Log {
+        drop_panic_on: Some(1),
+        ..Log::new(&sim)
+    };
+    let found = short_hooks(hooked(
+        counted(1, 1),
+        vec![wait(secs(1))],
+        vec![wait(secs(5))],
+        vec![],
+    ));
+    let ran = run_hooked(&sim, log, found);
+    assert_eq!(
+        ran.end,
+        ClosedEnd {
+            unfinished: 1,
+            failed_setups: 1,
+            failed_teardowns: 0
+        }
+    );
 }
 
 #[test]
