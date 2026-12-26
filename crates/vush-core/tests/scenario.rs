@@ -572,6 +572,23 @@ impl Timer for FakeTimer {
     }
 }
 
+/// A timer for runs that read no clock: each of its methods panics.
+struct NoClock;
+
+impl Timer for NoClock {
+    async fn sleep(&self, _: Duration) {
+        panic!("an empty hook reads no clock")
+    }
+
+    async fn sleep_until(&self, _: Instant) {
+        panic!("an empty hook reads no clock")
+    }
+
+    fn now(&self) -> Instant {
+        panic!("an empty hook reads no clock")
+    }
+}
+
 /// Runs one iteration of `runner` on `fake` and `timer`: user 1's first,
 /// with a new user and empty scopes. A closure keeps each report.
 fn run(runner: &ScenarioRunner, fake: &Fake, timer: &FakeTimer) -> (IterationEnd, Vec<StepReport>) {
