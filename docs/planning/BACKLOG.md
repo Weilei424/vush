@@ -758,6 +758,7 @@
   - From P3.6: the test-only driver in `crates/vush-http/tests/executor/flows.rs` stands in for the coordinator. Run the shop flow through the coordinator instead.
   - From P4.2 (moved from P4.4): fold the test-only `RealClock` in `crates/vush-http/tests/executor/common.rs` into `vush_http::Tokio`, which ends a passed deadline at once. It has 42 uses across 9 test files.
   - From P4.2: run each scenario's users through `ClosedLoad` between its `setup` and `teardown`, with `Team` holding the stores read only, and decide what `ClosedEnd::unfinished` above zero does to the run.
+  - From P4.4: a fixed `duration` load whose users have all ended — for example every user retired by a failed `vu_setup` — still waits until its end, since `ClosedLoad::run` returns once the end has passed and every user has ended, and a fixed load starts no user after time zero. Decide whether such a run ends early.
 
 ## Phase 5 Execution Checklist — Open/load control and overload
 
