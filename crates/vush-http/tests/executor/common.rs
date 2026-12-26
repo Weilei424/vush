@@ -609,6 +609,88 @@ where
     addr
 }
 
+/// One request that [`spawn_peer_log`]'s server got.
+#[derive(Debug, Clone)]
+pub struct Seen {
+    pub path: String,
+    /// The `vu=` query value.
+    pub vu: String,
+    /// The connection's client address.
+    pub peer: SocketAddr,
+    /// The `Cookie` header, or empty.
+    pub cookie: String,
+}
+
+/// A server that logs each request's connection. See [`spawn_peer_log`].
+pub struct PeerLog {
+    pub addr: SocketAddr,
+    seen: Arc<Mutex<Vec<Seen>>>,
+}
+
+impl PeerLog {
+    /// The requests so far, in arrival order.
+    pub fn seen(&self) -> Vec<Seen> {
+        self.seen.lock().unwrap().clone()
+    }
+}
+
+/// Serves like [`spawn_auto`], and logs each request with its connection.
+/// `/set` answers with the cookie `seen=1` and the body `{"token":"t"}`,
+/// `/fill` with the ten cookies `c0=1` to `c9=1`, and any other path with an
+/// empty `200`.
+pub async fn spawn_peer_log() -> PeerLog {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let log = seen.clone();
+    let listener = bind().await;
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((tcp, peer)) = listener.accept().await {
+            let log = log.clone();
+            let handler = boxed(move |request| {
+                log.lock().unwrap().push(Seen::of(&request, peer));
+                let reply = logged_reply(request.uri().path());
+                async move { reply }
+            });
+            tokio::spawn(serve_auto(TokioIo::new(tcp), handler));
+        }
+    });
+    PeerLog { addr, seen }
+}
+
+impl Seen {
+    fn of(request: &Request<Incoming>, peer: SocketAddr) -> Self {
+        let vu = request
+            .uri()
+            .query()
+            .and_then(|query| query.strip_prefix("vu="))
+            .unwrap_or_default();
+        let cookie = request
+            .headers()
+            .get("cookie")
+            .map(|value| value.to_str().unwrap())
+            .unwrap_or_default();
+        Self {
+            path: request.uri().path().to_owned(),
+            vu: vu.to_owned(),
+            peer,
+            cookie: cookie.to_owned(),
+        }
+    }
+}
+
+/// What [`spawn_peer_log`]'s server answers for `path`.
+fn logged_reply(path: &str) -> Reply {
+    match path {
+        "/set" => reply(200, &[("set-cookie", "seen=1")], r#"{"token":"t"}"#),
+        "/fill" => {
+            let cookies: Vec<String> = (0..10).map(|n| format!("c{n}=1")).collect();
+            let headers: Vec<_> = cookies.iter().map(|c| ("set-cookie", c.as_str())).collect();
+            reply(200, &headers, "")
+        }
+        _ => reply(200, &[], ""),
+    }
+}
+
 /// Serves over TLS with `leaf`, choosing from `alpn` the way rustls does.
 ///
 /// With `max_handshakes: Some(n)`, only the first `n` connections get a
@@ -3485,13 +3567,13 @@ pub struct RawH2 {
     opened: mpsc::UnboundedReceiver<u32>,
     raise: watch::Sender<bool>,
     accepted: Arc<AtomicUsize>,
-    seen: Arc<watch::Sender<Seen>>,
+    seen: Arc<watch::Sender<SeenSettings>>,
 }
 
 /// What a raw HTTP/2 server has seen and sent of `SETTINGS`, over all its
 /// connections.
 #[derive(Default)]
-struct Seen {
+struct SeenSettings {
     /// The client `SETTINGS` it has read, not counting ACKs.
     client: usize,
     /// The stream limit of each `SETTINGS` it has sent, in the order sent.
@@ -3549,7 +3631,7 @@ impl RawH2 {
     }
 
     /// Waits until what the server has seen makes `done` true.
-    async fn wait_until(&self, done: impl FnMut(&Seen) -> bool) {
+    async fn wait_until(&self, done: impl FnMut(&SeenSettings) -> bool) {
         // `self` holds the sender, so the wait can't fail.
         let _ = self.seen.subscribe().wait_for(done).await;
     }
@@ -3563,7 +3645,7 @@ pub async fn spawn_raw_h2(script: RawScript) -> RawH2 {
     let (raise, raise_rx) = watch::channel(false);
     let accepted = Arc::new(AtomicUsize::new(0));
     let count = accepted.clone();
-    let seen = Arc::new(watch::Sender::new(Seen::default()));
+    let seen = Arc::new(watch::Sender::new(SeenSettings::default()));
     let record = seen.clone();
     tokio::spawn(async move {
         while let Ok((tcp, _)) = listener.accept().await {
@@ -3625,7 +3707,7 @@ async fn advertise(
     stream: &TcpStream,
     limit: u8,
     unacked: &mut VecDeque<u8>,
-    seen: &watch::Sender<Seen>,
+    seen: &watch::Sender<SeenSettings>,
 ) {
     write_all(stream, &max_streams(limit)).await;
     unacked.push_back(limit);
@@ -3650,7 +3732,7 @@ async fn scripted(
     plan: Plan,
     opened: mpsc::UnboundedSender<u32>,
     mut raise: watch::Receiver<bool>,
-    seen: Arc<watch::Sender<Seen>>,
+    seen: Arc<watch::Sender<SeenSettings>>,
 ) {
     let stream = Arc::new(stream);
     if read_exact(&stream, 24).await.len() < 24 {
