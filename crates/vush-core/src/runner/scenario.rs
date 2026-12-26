@@ -9,7 +9,7 @@ use super::inputs::{Iteration, NONE, Scopes, Variables};
 use super::report::{HookEnd, IterationEnd, StepId, StepSink};
 use super::step::Timer;
 use super::walk::{List, Own, Settings, State, walk};
-use crate::plan::{PathSegment, PlanPath, Scenario, Step, WorkloadPlan};
+use crate::plan::{PathSegment, PlanPath, Scenario, StatePolicy, Step, WorkloadPlan};
 use crate::protocol::http::HttpExecutor;
 
 /// The index of the scenario's `steps` among its top-level lists.
@@ -24,6 +24,7 @@ const TEARDOWN: usize = 2;
 pub struct ScenarioRunner {
     plan: Arc<WorkloadPlan>,
     index: usize,
+    state: StatePolicy,
     table: StepTable,
 }
 
@@ -39,9 +40,11 @@ impl ScenarioRunner {
             .get(scenario)
             .ok_or(RunnerError::NoScenario)?;
         let table = build(&[&found.steps, &found.setup, &found.teardown]);
+        let state = found.state;
         Ok(Self {
             plan,
             index: scenario,
+            state,
             table,
         })
     }
@@ -57,6 +60,12 @@ impl ScenarioRunner {
             .scenarios()
             .get(self.index)
             .expect("`new` checked that the plan has this scenario")
+    }
+
+    /// What the scenario's `state` says about a user's variables and session
+    /// between iterations. [`User`](super::User) applies it.
+    pub fn state(&self) -> StatePolicy {
+        self.state
     }
 
     /// The index of the scenario this runner runs, in its plan.
