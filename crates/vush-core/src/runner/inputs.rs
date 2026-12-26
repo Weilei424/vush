@@ -37,8 +37,9 @@ pub struct UserState<S> {
     pub session: S,
     /// The user's own variables, which `${x}` reads: the names that
     /// `vu_setup`, `steps` and `vu_teardown` extract. A step that passes
-    /// writes the names it extracts, and one that fails removes them. Phase 4
-    /// keeps or restores them by `state`.
+    /// writes the names it extracts, and one that fails removes them. Under
+    /// `state: reset_each_iteration`, [`User`](super::User) restores them
+    /// before each iteration from the second on.
     pub variables: Variables,
 }
 
