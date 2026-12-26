@@ -119,10 +119,10 @@ File-level `setup` runs once, before any scenario. File-level `teardown` runs on
 | Key | Type | Default | Notes |
 |---|---|---|---|
 | `version` | `auto`, `http1` or `http2` | `auto` | `auto` negotiates the version with the server |
-| `pool` | `shared`, `scenario` or `vu` | `shared` | Where connections are kept. A request uses its pool's HTTP/2 connection to its server if there is one, and otherwise an idle HTTP/1.1 connection when one is free, and otherwise opens a new one. An HTTP/2 connection, made under `http2` or negotiated under `auto`, carries as many requests at once as the server allows. Past that, the next request waits for a stream to come free, when a request ends or the server raises its limit, instead of opening another connection: if its `timeout` runs out first, it fails as `timeout` in the `connect` stage, with nothing sent. Under `http2`, a request that finds a connection to its server still being made waits for it too. `shared`: one pool for every part of the file with the same `version` and TLS trust (the system's roots, the same `tls.ca_file`, or `tls.insecure`); parts that differ never share a connection. `scenario`: one pool per scenario, used by its steps and hooks, and one for the file-level hooks. `vu`: one pool per user and per hook run, each with its own TLS session cache. A user's connections last across its iterations, also under `state: reset_each_iteration`. A connection idle for 90 s is closed by the next request to the same server, or by a sweep that runs every 90 s. Sharing a pool never shares cookies or credentials |
+| `pool` | `shared`, `scenario` or `vu` | `shared` | Where connections are kept. A request uses its pool's HTTP/2 connection to its server if there is one, and otherwise an idle HTTP/1.1 connection when one is free, and otherwise opens a new one. An HTTP/2 connection, made under `http2` or negotiated under `auto`, carries as many requests at once as the server allows. Past that, the next request waits for a stream to come free, when a request ends or the server raises its limit, instead of opening another connection: if its `timeout` runs out first, it fails as `timeout` in the `connect` stage, with nothing sent. Under `http2`, a request that finds a connection to its server still being made waits for it too. `shared`: one pool for every part of the file with the same `version` and TLS trust (the system's roots, the same `tls.ca_file`, or `tls.insecure`); parts that differ never share a connection. `scenario`: one pool per scenario, used by its steps and hooks, and one for the file-level hooks. `vu`: one pool per user, used by its `vu_setup`, iterations and `vu_teardown`, and one per file or scenario hook run, each with its own TLS session cache. A user's connections last across its iterations, also under `state: reset_each_iteration`. A connection idle for 90 s is closed by the next request to the same server, or by a sweep that runs every 90 s. Sharing a pool never shares cookies or credentials |
 | `timeout` | duration | `30s` | For one physical attempt, including every redirect it follows, the time between its requests and the time spent preparing each request. When it runs out during a request, the attempt fails as `timeout` in the stage that request reached, such as `connect` for a redirect to a server that is slow to accept or to finish the TLS handshake, or `body` for a response still arriving. When it runs out after a response has arrived, while Vush works out whether it redirects or before the next request starts, the attempt fails as `timeout` in the `prepare` stage, and no further request is sent, even when that response would have ended the attempt. A request that fails another way once the time has run out fails the attempt as `timeout` too, in the stage it failed in. The request's own errors win over `timeout`: `invalid_request`, a redirect that can't be followed (`invalid_redirect`) and one past the `redirects` limit (`too_many_redirects`) end the attempt as themselves even after the time ran out, so a `retry` block never retries them. Longer than zero |
 | `redirects` | integer, 0 to 20 | `5` | The most redirects one attempt follows. Only `301`, `302`, `303`, `307` and `308` with a `Location` are followed. When a chain needs more, the attempt fails with `too_many_redirects`. `0` means don't follow, and then the `3xx` is the response. A redirect that changes the method to `GET`, and a `303` after `HEAD`, drops the body, its `Content-*`, `Digest`, `Repr-Digest` and `Last-Modified` headers, and `Expect`. `307` and `308` keep the body and those headers. A redirect to another origin drops `Authorization`, `Proxy-Authorization`, `Cookie` and `Host` |
-| `cookies` | boolean | `true` | Whether each user keeps cookies. Cookies are always per user and per hook run. See [Cookies](#cookies) |
+| `cookies` | boolean | `true` | Whether each user keeps cookies. Cookies are always per user, its `vu_setup` and `vu_teardown` included, and per file or scenario hook run. See [Cookies](#cookies) |
 | `max_response_size` | size, at most 64MiB | `1MiB` | Upper bound on the response body kept. A longer body is still read to the end, so its connection is reused, but only its first `max_response_size` bytes are kept. The response is marked `truncated` and still counts as a response. If the hop's `timeout` runs out while the rest is read, the hop fails with `timeout` |
 | `decompress` | boolean | `false` | Ask for and decode compressed bodies. See [Compression](#compression) |
 | `tls.ca_file` | path | none | PEM certificates to trust as well as the system's roots. Relative to the test file's directory. Read once when the run starts. At most 1 MiB, with at least one certificate, and every certificate in it must be usable. Not read when `tls.insecure` is `true` |
@@ -140,7 +140,7 @@ http:
 
 ### Cookies
 
-Each user, and each hook run, has its own cookie jar. A jar is never shared, and a copy of a user's state gets its own copy of the jar. Pools and connections hold no cookies, so two users on one connection never see each other's. `cookies: false`, or `max_cookies: 0`, means no jar: `Set-Cookie` is ignored and nothing is added to requests.
+Each user, and each file or scenario hook run, has its own cookie jar. A user's `vu_setup` and `vu_teardown` use the user's jar. A jar is never shared, and a copy of a user's state gets its own copy of the jar. Pools and connections hold no cookies, so two users on one connection never see each other's. `cookies: false`, or `max_cookies: 0`, means no jar: `Set-Cookie` is ignored and nothing is added to requests.
 
 What is stored:
 
@@ -192,7 +192,7 @@ A body Vush doesn't decode, for any of these reasons, is still in the coding its
 | `max_request_rate` | rate | none | At file level, a budget across all scenarios. On a scenario, that scenario's own budget. Both can apply at once. A scenario does not inherit the file-level value as its own. Above zero | 5 |
 | `max_variables` | integer | `256` | Per user. `vush validate` counts the distinct names a scenario's `vu_setup`, `steps` and `vu_teardown` extract, and refuses more. A scenario's value overrides the file's | 3 |
 | `max_variable_size` | size | `64KiB` | Per variable value, counted as its bytes in the response, without a string's quotes. A larger value fails the step. It also bounds the copy of a list or object compared in full with a variable in `equals` or `not_equals` (see [Comparisons](#comparisons)). A scenario's value overrides the file's | 3 |
-| `max_cookies` | integer, 0 to 3000 | `64` | Per user and per hook run. A scenario's value overrides the file's. `0` keeps none. A full jar drops expired cookies first, then the one least recently sent or set | 2 |
+| `max_cookies` | integer, 0 to 3000 | `64` | Per user and per file or scenario hook run. A scenario's value overrides the file's. `0` keeps none. A full jar drops expired cookies first, then the one least recently sent or set | 2 |
 | `hook_timeout` | duration | `60s` | For one whole hook run. A hard limit, as a `repeat`'s `deadline` is on a loop: a run that hits it ends as `deadline`, naming the outermost `repeat` whose deadline has passed, else the hook's running step. See [Hooks](#hooks). Longer than zero. A scenario's value overrides the file's | 3 |
 
 These defaults are provisional. They can change as measurements come in.
@@ -233,7 +233,7 @@ Hooks are step lists that use the same step kinds as `steps`. See [Hooks](#hooks
 
 ## Hooks
 
-A hook is a `setup` or `teardown` step list, at file level or on a scenario. It runs once, with the same step kinds and rules as `steps`: `required`, retries, checks, `extract`, `wait`, `repeat` and `if`. `vu_setup` and `vu_teardown` are per user and aren't covered here.
+A hook is a step list that runs beside the iterations: `setup` or `teardown`, at file level or on a scenario, which runs once, and a scenario's `vu_setup` or `vu_teardown`, which runs once per user. All have the same step kinds and rules as `steps`: `required`, retries, checks, `extract`, `wait`, `repeat` and `if`. Where the two differ, [Per-user hooks](#per-user-hooks) says how.
 
 ### When hooks run
 
@@ -251,11 +251,11 @@ A scenario's hooks read `global.` values but never write them, and write only th
 - **A teardown fails:** the run fails. No request metric changes, and every other teardown still runs.
 - **An optional step** that fails doesn't fail its hook, as in an iteration.
 - **A stop signal:** how one cuts a hook short is decided in Phase 5/8. A run that is cancelled keeps what it already wrote.
-- **Per-user hooks** (`vu_setup`, `vu_teardown`) follow in Phase 4. Their failure policy isn't decided yet.
+- **Per-user hooks** (`vu_setup`, `vu_teardown`) fail one user at a time. See [Per-user hooks](#per-user-hooks).
 
 ### A hook run
 
-Each hook run has its own session, so its own cookie jar. A hook never sees a user's cookies, a user never sees a hook's, and a teardown never sees its setup's. Under `pool: vu`, each hook run also has its own connection pool.
+Each file or scenario hook run has its own session, so its own cookie jar. Such a hook never sees a user's cookies, a user never sees its cookies, and a teardown never sees its setup's. Under `pool: vu`, each such run also has its own connection pool. A per-user hook uses its user's session instead.
 
 `hook_timeout` is a hard limit on the whole run, counted from the run's start. It follows the rules under [`repeat`](#repeat) for a `deadline`:
 
@@ -278,7 +278,7 @@ An empty hook does nothing: it makes no session, sends nothing and leaves its va
 - A step reads the values as they are when it starts, so it sees what earlier steps of the same run wrote or cleared.
 - A step that passes writes every name it `extract`s. A step that fails, for any reason, clears every name it `extract`s. A value larger than `max_variable_size` fails its step as `extract`.
 - A teardown sees what its setup wrote, even when the setup failed or stopped partway. The values of a step that finished stay.
-- A user's own `${x}`, `${vu.id}`, `${vu.iteration}` and, in a file hook, `${scenario.x}` have no value in a hook. Validation refuses such references.
+- A user's own `${x}`, `${vu.id}`, `${vu.iteration}` and, in a file hook, `${scenario.x}` have no value in a file or scenario hook. Validation refuses such references.
 - Users read `global.` values as they were when the file `setup` ended, and `scenario.` values as they were when their scenario's `setup` ended.
 
 ### How a hook run ends
@@ -286,6 +286,19 @@ An empty hook does nothing: it makes no session, sends nothing and leaves its va
 A run is completed when its list ran to the end, even if optional steps failed. It fails at the first required step that fails, at an `if` whose `when` can't be judged (`unset_variable`, naming the `if`), and at the limit (`deadline`).
 
 The request steps of a hook are reported like any step, as they end. `wait`, `repeat` and `if` aren't reported.
+
+### Per-user hooks
+
+Each user runs its scenario's `vu_setup` once, before its first iteration, for example to log in, and `vu_teardown` once, after its last, for example to log out.
+
+- **When they run:** a user that is stopped before its `vu_setup` starts, as one started just before the end can be, runs neither hook and no iteration. `vu_teardown` runs once `vu_setup` started, whatever happened after; an empty `vu_setup` counts as started. A user that a ramp stops runs `vu_teardown` before its place is free.
+- **Session and variables:** both use the user's own session and variables. So the cookies and values a `vu_setup` gets carry into the iterations, and `vu_teardown` sees what the last iteration left, also under `state: reset_each_iteration`. They read `${vu.id}`, `${env.X}`, `global.` and `scenario.` values, the last two read only. A step that passes writes what it extracts into the user's variables, and one that fails clears them there.
+- **`vu.iteration`:** the number of iterations the user has started: 0 in `vu_setup`, and in `vu_teardown` the count after the last one. Neither hook counts as an iteration.
+- **Limit:** each `vu_setup` and each `vu_teardown` run has `hook_timeout` as a hard limit, counted from its own start, as under [A hook run](#a-hook-run).
+- **A `vu_setup` that fails** (a required step fails, or it hits the limit): the user runs no iteration, still runs `vu_teardown`, and is retired for the rest of the run. No new user takes its number, also when a ramp falls and rises again, so its place stays empty and the level runs fewer users. A required step of `vu_teardown` that reads a value `vu_setup` never wrote fails as `unset_variable`, so guard it with an `if` on `{ var: token, exists: true }`.
+- **A `vu_teardown` that fails:** the user's number is free as usual, unless its `vu_setup` failed.
+- **The run:** any failed hook fails the run. An optional step that fails doesn't fail its hook.
+- **Stopping:** a stop doesn't cut a hook short. A user told to stop during `vu_setup` finishes it, runs no iteration, then runs `vu_teardown`. One told to stop during an iteration finishes it, then runs `vu_teardown`. Its place stays taken until `vu_teardown` ends.
 
 ## `load`
 
@@ -327,15 +340,15 @@ load:
     - { to: 0, over: 1m }
 ```
 
-**Users and numbers.** The scenario's users run at once. A level of `k` users means the scenario's first `k` user numbers (`vu.id`). A user that starts on a number an earlier user has left is a new user: it keeps none of that user's cookies or variables, and its `vu.iteration` starts at 0 again.
+**Users and numbers.** The scenario's users run at once. A level of `k` users means the scenario's first `k` user numbers (`vu.id`). A user that starts on a number an earlier user has left is a new user: it keeps none of that user's cookies or variables, and its `vu.iteration` starts at 0 again. A number whose user was retired by its `vu_setup` isn't used again, so that place stays empty (see [Per-user hooks](#per-user-hooks)).
 
 **A fixed load** starts all `vus` users at time zero, in number order, and starts no user after that. With `iterations`, each user runs that many and ends, and is never replaced. With `duration`, every user is stopped once that time is reached.
 
 **A ramp** has `start` users at time zero, unless its first stages are over `0s`, which apply at once. Each stage moves the level along a straight line, and one user starts, or is told to stop, each time the line reaches a whole number: a first stage of `{ to: 10, over: 10s }` from `0`, with another stage after it, starts one user at 1s, 2s and so on up to 10s. A stage with `over: 0s` jumps to its `to` at once. A level held for no time starts no user. Every user is stopped at the end of the last stage, even if its `to` is above zero. A level first reached exactly at that end starts no user, so add a stage that holds it.
 
-**Stopping.** A user that is stopped starts no new iteration and finishes the one it is running. So a run can end up to one iteration after `duration` or the last stage. No user and no iteration starts at or after that time.
+**Stopping.** A user that is stopped starts no new iteration, finishes the one it is running, then runs its `vu_teardown`. One stopped during its `vu_setup` finishes that, runs no iteration, then runs `vu_teardown`. So a run can end up to the longer of one iteration and one `vu_setup`, plus one `vu_teardown`, after `duration` or the last stage. With iterations shorter than `hook_timeout`, that is up to two `hook_timeout`s. No user and no iteration starts at or after that time.
 
-When the level falls to `k`, the users numbered past the first `k` stop, the highest first. A number held by a stopping user starts a new user only once that user has ended, and only if the level still covers it. So a ramp that rises while users are stopping does not add a user beside a stopping one on the same number: the new user starts when that one ends. The same file numbers its users the same way on every run.
+When the level falls to `k`, the users numbered past the first `k` stop, the highest first. A number held by a stopping user starts a new user only once that user has ended, its `vu_teardown` included, and only if the level still covers it. So a ramp that rises while users are stopping does not add a user beside a stopping one on the same number: the new user starts when that one ends. The same file numbers its users the same way on every run.
 
 ### `iteration_rate`
 
