@@ -1,12 +1,17 @@
 //! A `closed_vus` scenario's users on the real executor, each on a tokio task
 //! of its own, against servers inside the test process.
 //!
-//! Both fixtures hold requests until all eight users' have arrived. Users
+//! The fixtures of the tests that show users running at once, and keeping
+//! their own cookies, hold requests until all eight users' have arrived. Users
 //! that didn't run at once would leave them held until the hop's `timeout`,
-//! and their iterations would fail. That timeout ends a user's hop, not the
-//! scheduler, so each run also has a limit of its own: a run that never
-//! returns, as after a lost wakeup, fails its test instead of hanging it.
+//! and their iterations would fail. The tests of pool scopes and of `state`
+//! read a log of each request's connection and `Cookie` instead. A hop's
+//! `timeout` ends a user's hop, not the scheduler, so each run also has a
+//! limit of its own: a run that never returns, as after a lost wakeup, fails
+//! its test instead of hanging it.
 
+use std::collections::{BTreeMap, BTreeSet};
+use std::net::SocketAddr;
 use std::num::NonZeroU32;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -14,6 +19,7 @@ use std::time::Duration;
 use http::Request;
 use hyper::body::Incoming;
 use tokio::sync::Barrier;
+use tokio::task::JoinSet;
 use vush_config::Format;
 use vush_core::runner::{
     ClosedLoad, IterationEnd, IterationSink, ScenarioRunner, StepFailure, StepReport, Team,
@@ -21,7 +27,7 @@ use vush_core::runner::{
 };
 use vush_http::{Executors, Tokio};
 
-use crate::common::{NO_DIR, Reply, after_arrivals, reply, spawn_h1};
+use crate::common::{NO_DIR, Reply, Seen, after_arrivals, reply, spawn_h1, spawn_peer_log};
 
 /// An iteration's user and number, and how it ended.
 type Ending = (u32, u64, IterationEnd);
@@ -48,28 +54,33 @@ impl UserSinks for Endings {
     }
 }
 
-/// Runs the only scenario of the plan in `yaml` to its end, and gives every
-/// iteration's ending, by user and then iteration.
+/// Runs every scenario of the plan in `yaml` at once, to their ends, and
+/// gives every iteration's ending, by user and then iteration.
 async fn run(yaml: &str) -> Vec<Ending> {
     let plan = Arc::new(vush_config::parse(yaml, Format::Yaml).expect("the plan is valid"));
     let executors = Executors::new(&plan, NO_DIR.as_ref()).unwrap();
-    let team = Team {
-        runner: Arc::new(ScenarioRunner::new(plan, 0).unwrap()),
-        executor: executors.shared_scenario(0).unwrap(),
-        timer: Arc::new(Tokio),
-        env: Arc::new(Variables::new()),
-        global: Arc::new(Variables::new()),
-        scenario: Arc::new(Variables::new()),
-    };
     let endings = Endings::default();
+    let mut loads = JoinSet::new();
 
-    let load = ClosedLoad::new(team).unwrap();
-    let run = load.run(&Tokio, Arc::new(endings.clone()));
-    let end = tokio::time::timeout(Duration::from_secs(30), run)
+    let scenarios = (0..).map_while(|index| executors.shared_scenario(index));
+    for (index, executor) in scenarios.enumerate() {
+        let team = Team {
+            runner: Arc::new(ScenarioRunner::new(plan.clone(), index).unwrap()),
+            executor,
+            timer: Arc::new(Tokio),
+            env: Arc::new(Variables::new()),
+            global: Arc::new(Variables::new()),
+            scenario: Arc::new(Variables::new()),
+        };
+        let load = ClosedLoad::new(team).unwrap();
+        let sinks = Arc::new(endings.clone());
+        loads.spawn(async move { load.run(&Tokio, sinks).await });
+    }
+    let ends = tokio::time::timeout(Duration::from_secs(30), loads.join_all())
         .await
-        .expect("the scheduler returns within 30s of real time");
+        .expect("the schedulers return within 30s of real time");
 
-    assert_eq!(end.unfinished, 0);
+    assert!(ends.iter().all(|end| end.unfinished == 0));
     let mut endings = endings.0.lock().unwrap().clone();
     endings.sort_by_key(|&(user, iteration, _)| (user, iteration));
     endings
@@ -152,10 +163,9 @@ async fn cookie_shop(
     reply(status, &[], "")
 }
 
-/// Eight users share one executor, and so one pool, for two iterations each.
-/// Every check carries its own user's cookie and no other.
-#[tokio::test(flavor = "multi_thread")]
-async fn closed_users_keep_their_own_cookies() {
+/// Eight users share one executor, whose `pool` is as given, for two
+/// iterations each. Every check carries its own user's cookie and no other.
+async fn own_cookies(pool: &str) {
     let gate = Arc::new(Barrier::new(8));
     let checks = Arc::new(Mutex::new(Vec::new()));
     let seen = checks.clone();
@@ -166,6 +176,7 @@ schema_version: 1
 name: own-cookies
 http:
   timeout: 5s
+  pool: {pool}
 scenarios:
   - name: jars
     load:
@@ -199,6 +210,305 @@ scenarios:
         .flat_map(|user| vec![(user.to_string(), format!("vu={user}")); 2])
         .collect();
     assert_eq!(checks, expected);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn closed_users_keep_their_own_cookies() {
+    own_cookies("shared").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn closed_users_keep_their_own_cookies_under_pool_scenario() {
+    own_cookies("scenario").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn closed_users_keep_their_own_cookies_under_pool_vu() {
+    own_cookies("vu").await;
+}
+
+/// The connections that each user's requests came on, by the `vu` they named.
+fn peers_by_user(seen: &[Seen]) -> BTreeMap<String, Vec<SocketAddr>> {
+    let mut peers = BTreeMap::<_, Vec<_>>::new();
+    for request in seen {
+        peers
+            .entry(request.vu.clone())
+            .or_default()
+            .push(request.peer);
+    }
+    peers
+}
+
+/// Checks that each of `users` users sent its `requests` requests on one
+/// connection of its own.
+fn assert_a_connection_each(seen: &[Seen], users: usize, requests: usize) {
+    let peers = peers_by_user(seen);
+    assert_eq!(peers.len(), users, "{seen:?}");
+    for of_user in peers.values() {
+        assert_eq!(of_user, &vec![of_user[0]; requests], "{seen:?}");
+    }
+    let distinct: BTreeSet<_> = peers.values().map(|of_user| of_user[0]).collect();
+    assert_eq!(distinct.len(), users, "{seen:?}");
+}
+
+/// A scenario of `users` users, each sending one request per iteration, for
+/// `iterations` iterations.
+fn pinging(name: &str, addr: SocketAddr, users: u32, iterations: u64) -> String {
+    format!(
+        r#"
+  - name: {name}
+    load:
+      model: closed_vus
+      vus: {users}
+      iterations: {iterations}
+    steps:
+      - request:
+          method: GET
+          url: "http://{addr}/p?vu=${{vu.id}}"
+          expect:
+            status: 200
+"#
+    )
+}
+
+/// A plan of `scenarios` whose `http` has this `pool` and `version`.
+fn pooled(pool: &str, version: &str, scenarios: &[String]) -> String {
+    let scenarios = scenarios.concat();
+    format!(
+        r#"
+schema_version: 1
+name: pools
+http:
+  timeout: 5s
+  pool: {pool}
+  version: {version}
+scenarios:{scenarios}"#
+    )
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn vu_pools_give_each_user_one_connection() {
+    let server = spawn_peer_log().await;
+    let yaml = pooled("vu", "http1", &[pinging("own", server.addr, 4, 3)]);
+
+    assert_eq!(run(&yaml).await, all_completed(4, 3));
+
+    assert_a_connection_each(&server.seen(), 4, 3);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shared_pool_gives_users_one_http2_connection() {
+    let server = spawn_peer_log().await;
+    let yaml = pooled("shared", "http2", &[pinging("one", server.addr, 4, 2)]);
+
+    assert_eq!(run(&yaml).await, all_completed(4, 2));
+
+    let seen = server.seen();
+    let peers: BTreeSet<_> = seen.iter().map(|request| request.peer).collect();
+    assert_eq!((seen.len(), peers.len()), (8, 1), "{seen:?}");
+}
+
+/// The first scenario's users are 1 and 2, and the second's 3 and 4.
+#[tokio::test(flavor = "multi_thread")]
+async fn scenario_pools_keep_scenarios_apart() {
+    let server = spawn_peer_log().await;
+    let scenarios = [
+        pinging("first", server.addr, 2, 2),
+        pinging("second", server.addr, 2, 2),
+    ];
+    let yaml = pooled("scenario", "http2", &scenarios);
+
+    assert_eq!(run(&yaml).await, all_completed(4, 2));
+
+    let seen = server.seen();
+    let peers = peers_by_user(&seen);
+    let of = |users: [&str; 2]| -> BTreeSet<SocketAddr> {
+        let of_users: Vec<_> = users.iter().flat_map(|&user| &peers[user]).collect();
+        assert_eq!(of_users.len(), 4, "{seen:?}");
+        of_users.into_iter().copied().collect()
+    };
+    let (first, second) = (of(["1", "2"]), of(["3", "4"]));
+    assert_eq!((first.len(), second.len()), (1, 1), "{seen:?}");
+    assert_ne!(first, second, "{seen:?}");
+}
+
+/// A plan of 4 users' 3 iterations, each a `/probe`, then a `/had` only when
+/// `token` is set, then a `/set` that sets a cookie and extracts `token`.
+fn probing(addr: SocketAddr, http: &str, state: &str) -> String {
+    format!(
+        r#"
+schema_version: 1
+name: probing
+http: {{timeout: 5s, {http}}}
+scenarios:
+  - name: probes
+    state: {state}
+    load:
+      model: closed_vus
+      vus: 4
+      iterations: 3
+    steps:
+      - request:
+          method: GET
+          url: "http://{addr}/probe?vu=${{vu.id}}"
+          expect:
+            status: 200
+      - if:
+          when: {{ var: token, exists: true }}
+          then:
+            - request:
+                method: GET
+                url: "http://{addr}/had?vu=${{vu.id}}"
+                expect:
+                  status: 200
+      - request:
+          method: GET
+          url: "http://{addr}/set?vu=${{vu.id}}"
+          expect:
+            status: 200
+          extract:
+            token: {{ json_path: "$.token" }}
+"#
+    )
+}
+
+/// The requests for `path`, in arrival order.
+fn to_path<'a>(seen: &'a [Seen], path: &str) -> Vec<&'a Seen> {
+    seen.iter().filter(|request| request.path == path).collect()
+}
+
+/// The `Cookie` of each user's requests for `path`, in arrival order.
+fn cookies_by_user<'a>(seen: &'a [Seen], path: &str) -> BTreeMap<&'a str, Vec<&'a str>> {
+    let mut cookies = BTreeMap::<_, Vec<_>>::new();
+    for request in to_path(seen, path) {
+        cookies
+            .entry(request.vu.as_str())
+            .or_default()
+            .push(request.cookie.as_str());
+    }
+    cookies
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reset_each_iteration_starts_every_iteration_afresh() {
+    let server = spawn_peer_log().await;
+    let http = "pool: vu, version: http1";
+    let yaml = probing(server.addr, http, "reset_each_iteration");
+
+    assert_eq!(run(&yaml).await, all_completed(4, 3));
+
+    let seen = server.seen();
+    let probes = cookies_by_user(&seen, "/probe");
+    assert_eq!(probes.len(), 4, "{seen:?}");
+    assert!(probes.values().all(|sent| sent == &[""; 3]), "{seen:?}");
+    assert_eq!(to_path(&seen, "/had").len(), 0, "{seen:?}");
+    // Two requests in each of 3 iterations, and no `/had`.
+    assert_a_connection_each(&seen, 4, 6);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn persist_keeps_cookies_and_variables_across_iterations() {
+    let server = spawn_peer_log().await;
+    let http = "pool: vu, version: http1";
+    let yaml = probing(server.addr, http, "persist");
+
+    assert_eq!(run(&yaml).await, all_completed(4, 3));
+
+    let seen = server.seen();
+    let probes = cookies_by_user(&seen, "/probe");
+    assert_eq!(probes.len(), 4, "{seen:?}");
+    assert!(
+        probes
+            .values()
+            .all(|sent| sent == &["", "seen=1", "seen=1"]),
+        "{seen:?}"
+    );
+    let had = cookies_by_user(&seen, "/had");
+    assert_eq!(had.len(), 4, "{seen:?}");
+    assert!(had.values().all(|sent| sent.len() == 2), "{seen:?}");
+    // The two `/had` make 8 requests.
+    assert_a_connection_each(&seen, 4, 8);
+}
+
+/// `/fill` sets ten cookies, two more than the jar holds.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_full_jar_is_emptied_by_the_reset() {
+    let server = spawn_peer_log().await;
+    let addr = server.addr;
+    let yaml = format!(
+        r#"
+schema_version: 1
+name: full-jar
+http:
+  timeout: 5s
+limits:
+  max_cookies: 8
+scenarios:
+  - name: filling
+    state: reset_each_iteration
+    load:
+      model: closed_vus
+      vus: 2
+      iterations: 2
+    steps:
+      - request:
+          method: GET
+          url: "http://{addr}/probe?vu=${{vu.id}}"
+          expect:
+            status: 200
+      - request:
+          method: GET
+          url: "http://{addr}/fill?vu=${{vu.id}}"
+          expect:
+            status: 200
+      - request:
+          method: GET
+          url: "http://{addr}/probe?vu=${{vu.id}}"
+          expect:
+            status: 200
+"#
+    );
+
+    assert_eq!(run(&yaml).await, all_completed(2, 2));
+
+    let seen = server.seen();
+    let probes = cookies_by_user(&seen, "/probe");
+    assert_eq!(probes.len(), 2, "{seen:?}");
+    for sent in probes.values() {
+        // Each iteration's first and second `/probe`, as counts of cookies.
+        let counts: Vec<usize> = sent
+            .iter()
+            .map(|cookie| cookie.split_terminator("; ").count())
+            .collect();
+        assert_eq!(counts, [0, 8, 0, 8], "{seen:?}");
+    }
+}
+
+/// With no jar in the session, the reset still clears the variables.
+#[tokio::test(flavor = "multi_thread")]
+async fn reset_without_cookies_still_resets_variables() {
+    let server = spawn_peer_log().await;
+    let yaml = probing(server.addr, "cookies: false", "reset_each_iteration");
+
+    assert_eq!(run(&yaml).await, all_completed(4, 3));
+
+    let seen = server.seen();
+    assert_eq!(to_path(&seen, "/probe").len(), 12, "{seen:?}");
+    assert_eq!(to_path(&seen, "/had").len(), 0, "{seen:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reset_leaves_a_shared_http2_connection_alone() {
+    let server = spawn_peer_log().await;
+    let http = "pool: shared, version: http2";
+    let yaml = probing(server.addr, http, "reset_each_iteration");
+
+    assert_eq!(run(&yaml).await, all_completed(4, 3));
+
+    let seen = server.seen();
+    let peers: BTreeSet<_> = seen.iter().map(|request| request.peer).collect();
+    assert_eq!((seen.len(), peers.len()), (24, 1), "{seen:?}");
+    assert_eq!(to_path(&seen, "/had").len(), 0, "{seen:?}");
 }
 
 /// A plan of one user's one iteration: a `repeat` of `steps` with a `2ms`
