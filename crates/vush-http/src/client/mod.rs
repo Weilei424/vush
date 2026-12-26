@@ -91,11 +91,12 @@
 //! A task started with the first connection the pool stores on a runtime
 //! sweeps the pool every [`IDLE_TIMEOUT`]. Like every task the pool starts,
 //! it holds the pool weakly, so dropping the pool drops its connections,
-//! which hyper and h2 then close. If the task drops with its runtime, the
-//! next connection stored on a runtime starts another, whose first pass
-//! comes [`IDLE_TIMEOUT`] later. Until then nothing sweeps, so a connection
-//! idle on another runtime closes only at the next checkout of its origin.
-//! Vush's CLI runs one runtime.
+//! which hyper and h2 then close. Dropping the pool also ends the sweep at
+//! once, so no task sleeps on for a pool that is gone. If the task drops with
+//! its runtime, the next connection stored on a runtime starts another, whose
+//! first pass comes [`IDLE_TIMEOUT`] later. Until then nothing sweeps, so a
+//! connection idle on another runtime closes only at the next checkout of its
+//! origin. Vush's CLI runs one runtime.
 //!
 //! However the pool lets an HTTP/2 connection go (by the sweep, at a checkout,
 //! as a spare, by a retire, or with the pool), it has
@@ -124,6 +125,8 @@ use bytes::Bytes;
 use http::{Request, Response, Uri};
 use hyper::body::{Body, Frame, Incoming, SizeHint};
 use tokio::runtime::Handle;
+use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
 use vush_core::plan::HttpVersion;
 use vush_core::protocol::{ConnectionSetup, Failure, FailureKind, FailureStage};
 
@@ -429,24 +432,33 @@ impl Pool {
         Ok(Some(head.map(ResponseBody::H2)))
     }
 
-    /// Starts the task that sweeps the pool every [`IDLE_TIMEOUT`]. It holds
-    /// the pool weakly, so it ends once the pool is gone. Its guard clears
-    /// the pool's flag when the task's future drops: when it ends, or with
-    /// its runtime, even before its first poll.
-    fn start_sweeping(&self, runtime: &Handle) {
+    /// Starts the task that sweeps the pool every [`IDLE_TIMEOUT`], and
+    /// returns its handle. It holds the pool weakly, and dropping the pool
+    /// ends it at once: the pool keeps the sender whose drop wakes it. Its
+    /// guard clears the pool's flag when the task's future drops: when it
+    /// ends, or with its runtime, even before its first poll.
+    fn start_sweeping(&self, runtime: &Handle) -> JoinHandle<()> {
         let sweeping = Sweeping {
             pool: Arc::downgrade(&self.shared),
         };
+        let (stop, mut stopped) = oneshot::channel();
+        // Dropped outside the lock, as the statement ends the guard first.
+        let _earlier = self.lock().keep_sweep_stop(stop);
         // The guard moves into the future, so it drops with it.
         runtime.spawn(async move {
             loop {
-                tokio::time::sleep(IDLE_TIMEOUT).await;
+                tokio::select! {
+                    biased;
+                    // Completes only when the sender drops.
+                    _ = &mut stopped => return,
+                    () = tokio::time::sleep(IDLE_TIMEOUT) => {}
+                }
                 let Some(pool) = Pool::upgrade(&sweeping.pool) else {
                     return;
                 };
                 pool.sweep(crate::clock::pool_now());
             }
-        });
+        })
     }
 
     /// Closes every idle HTTP/1.1 connection idle for [`IDLE_TIMEOUT`] by
@@ -1313,6 +1325,32 @@ mod tests {
         for addr in [a, b] {
             assert!(hop(&pool, addr).await.setup.is_some(), "a new connection");
         }
+    }
+
+    /// Dropping the pool ends its sweep at once, not at the next pass: the
+    /// paused clock would advance to that pass, and it doesn't move.
+    #[tokio::test(start_paused = true)]
+    async fn a_dropped_pool_ends_its_sweep_at_once() {
+        let pool = pool(HttpVersion::Http1);
+        let before = tokio::time::Instant::now();
+        let sweep = pool.start_sweeping(&Handle::current());
+        drop(pool);
+        assert!(sweep.await.is_ok());
+        assert_eq!(tokio::time::Instant::now(), before);
+    }
+
+    /// The sweep of a pool that is still there goes on from pass to pass,
+    /// and ends only once the pool drops.
+    #[tokio::test(start_paused = true)]
+    async fn a_live_pools_sweep_keeps_running() {
+        let pool = pool(HttpVersion::Http1);
+        let sweep = pool.start_sweeping(&Handle::current());
+        tokio::time::sleep(IDLE_TIMEOUT * 3 + Duration::from_millis(1)).await;
+        assert!(!sweep.is_finished());
+        let before = tokio::time::Instant::now();
+        drop(pool);
+        assert!(sweep.await.is_ok());
+        assert_eq!(tokio::time::Instant::now(), before);
     }
 
     fn runtime() -> tokio::runtime::Runtime {
