@@ -151,6 +151,13 @@ fn runner(steps: Vec<Step>) -> ScenarioRunner {
     ScenarioRunner::new(plan(None, vec![scenario(steps)]), 0).unwrap()
 }
 
+/// The same, for a scenario with `state`.
+fn runner_with(steps: Vec<Step>, state: StatePolicy) -> ScenarioRunner {
+    let mut found = scenario(steps);
+    found.state = state;
+    ScenarioRunner::new(plan(None, vec![found]), 0).unwrap()
+}
+
 fn header_step(value: &str) -> Step {
     with(get("/a"), |r| {
         r.headers = vec![("Authorization".to_owned(), tpl(value))];
