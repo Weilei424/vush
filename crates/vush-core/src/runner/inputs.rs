@@ -28,7 +28,9 @@ pub struct Vu {
     pub iteration: u64,
 }
 
-/// One user's state, which persists across their iterations.
+/// One user's state. It persists across their iterations unless the
+/// scenario's `state` is `reset_each_iteration`, which
+/// [`User`](super::User) applies.
 #[derive(Clone)]
 pub struct UserState<S> {
     /// The executor's session: cookies, and the user's own pool under
