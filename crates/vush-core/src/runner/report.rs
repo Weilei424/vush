@@ -13,10 +13,10 @@ use super::failure::StepFailure;
 /// Building a runner numbers every step of its lists, at any depth, from 0
 /// in pre-order: a block, then the steps inside it, then the step after the
 /// block. An `if`'s `then` steps come before its `else` steps. A scenario's
-/// `steps` come first, then its `setup`, then its `teardown`, and the file's
-/// `setup` comes before its `teardown`. Every round of a `repeat` uses the
-/// same numbers. Numbers belong to one runner: they aren't stable across
-/// plans or versions.
+/// `steps` come first, then its `setup`, its `teardown`, its `vu_setup` and
+/// its `vu_teardown`, and the file's `setup` comes before its `teardown`.
+/// Every round of a `repeat` uses the same numbers. Numbers belong to one
+/// runner: they aren't stable across plans or versions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct StepId(usize);
 
@@ -33,7 +33,10 @@ impl StepId {
 }
 
 /// The report of one request step, of an iteration or of a hook run. It
-/// doesn't say which: the caller knows by the run it called.
+/// doesn't say which. A caller that runs one kind of run knows by the run it
+/// called, and one whose sink gets several kinds, as `ClosedLoad`'s user
+/// sinks will, tells them apart by the step number
+/// ([`ScenarioRunner::path`](super::ScenarioRunner::path)).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StepReport {
     /// The step's number.
