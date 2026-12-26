@@ -5,7 +5,7 @@ use std::num::{NonZeroU32, NonZeroU64};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::inputs::{Iteration, Scopes, UserState, Vu};
-use super::report::{IterationEnd, StepSink};
+use super::report::{HookEnd, IterationEnd, StepSink};
 use super::scenario::ScenarioRunner;
 use super::step::Timer;
 use super::walk::Yield;
@@ -139,6 +139,64 @@ impl<S> User<S> {
         self.run_numbered(vu, shared, sink).await
     }
 
+    /// Runs the scenario's `vu_setup` for this user, and gives how it ended.
+    /// The caller runs it at most once, before the user's first iteration.
+    /// `User` doesn't enforce that.
+    ///
+    /// - **State.** It runs on the user's own session and variables, so what
+    ///   it leaves there, such as a login's cookies and token, is what the
+    ///   iterations start with. A step that passes writes what it extracts
+    ///   into the variables, and one that fails clears them there, as in an
+    ///   iteration.
+    /// - **Values.** `${vu.id}` is the user's number, and `${vu.iteration}`
+    ///   the count of iterations it has started. The hook leaves that count
+    ///   unchanged. `shared.scopes` gives the values shared between users.
+    /// - **Limits.** The scenario's merged `limits.hook_timeout`, counted from
+    ///   the run's start, is a hard limit on the whole run, by the rules
+    ///   [`ScenarioRunner::run_setup`] gives.
+    /// - **Endings.** `Completed` when the list ran to the end, even if
+    ///   optional steps failed. `Failed` at its first failed required step,
+    ///   at an `if` whose `when` can't be judged, and at its limit
+    ///   (`deadline`). An empty list completes at once: it reads no clock and
+    ///   reports nothing.
+    /// - **Reports.** `sink` gets one for each request step that started,
+    ///   numbered as [`ScenarioRunner::path`] spells it.
+    /// - **Cancelling.** As for a scenario hook: dropping the future drops the
+    ///   step in progress without a report and changes no value, and the
+    ///   user's session stays usable.
+    pub async fn run_vu_setup<E: HttpExecutor<Session = S>, T: Timer, K: StepSink>(
+        &mut self,
+        shared: &Shared<'_, E, T>,
+        sink: &mut K,
+    ) -> HookEnd {
+        let iteration = self.between_iterations(shared);
+        shared
+            .runner
+            .run_vu_setup(shared.executor, shared.timer, iteration, sink)
+            .await
+    }
+
+    /// Runs the scenario's `vu_teardown` for this user, and gives how it
+    /// ended. The caller runs it at most once, after the user's last
+    /// iteration and only after [`run_vu_setup`](Self::run_vu_setup). `User`
+    /// doesn't enforce either.
+    ///
+    /// It runs by every rule `run_vu_setup` gives, with a `hook_timeout` of
+    /// its own. It reads the session and variables as they are, so what the
+    /// last iteration left, also under `reset_each_iteration`, and
+    /// `${vu.iteration}` is the count of iterations the user started.
+    pub async fn run_vu_teardown<E: HttpExecutor<Session = S>, T: Timer, K: StepSink>(
+        &mut self,
+        shared: &Shared<'_, E, T>,
+        sink: &mut K,
+    ) -> HookEnd {
+        let iteration = self.between_iterations(shared);
+        shared
+            .runner
+            .run_vu_teardown(shared.executor, shared.timer, iteration, sink)
+            .await
+    }
+
     /// Runs the user's iterations one at a time, as
     /// [`run_iteration`](Self::run_iteration) does, until the user reaches
     /// `limit` or `stop` says to stop. `ends` gets each iteration's numbers
@@ -187,6 +245,22 @@ impl<S> User<S> {
             reset_for::<E>(self, shared.runner.state());
             let end = self.run_numbered(vu, shared, sink).await;
             ends.ended(vu, end);
+        }
+    }
+
+    /// What a per-user hook runs on: the user's state, with the count of
+    /// iterations started as `vu.iteration`. It counts nothing.
+    fn between_iterations<'a, E: HttpExecutor<Session = S>, T: Timer>(
+        &'a mut self,
+        shared: &Shared<'a, E, T>,
+    ) -> Iteration<'a, S> {
+        Iteration {
+            vu: Vu {
+                id: self.id,
+                iteration: self.iterations,
+            },
+            user: &mut self.state,
+            scopes: shared.scopes,
         }
     }
 
