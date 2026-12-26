@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 
 use vush_core::plan::{QueuePolicy, RateSchedule, Scalar, Stage};
-use vush_core::runner::{ClosedEnd, ClosedLoad, IterationSink, StepSink, Team, UserSinks};
+use vush_core::runner::{ClosedEnd, ClosedLoad, IterationSink, StepId, StepSink, Team, UserSinks};
 
 use super::sim::{Dropping, Sim};
 use super::*;
@@ -109,6 +109,8 @@ type Sightings = Vec<(Duration, u32, Seen)>;
 struct Log {
     sim: Sim,
     seen: Arc<Mutex<Sightings>>,
+    /// Each step report, as the user number and the step's number.
+    reports: Arc<Mutex<Vec<(u32, StepId)>>>,
     panic_on: Option<u32>,
     drop_panic_on: Option<u32>,
     /// Whether the sink's drop has panicked, which it does once.
@@ -123,6 +125,7 @@ impl Log {
         Log {
             sim: sim.clone(),
             seen: Arc::default(),
+            reports: Arc::default(),
             panic_on: None,
             drop_panic_on: None,
             drop_panicked: Arc::default(),
@@ -146,11 +149,20 @@ impl Log {
     }
 }
 
-/// Drops every step report.
-struct Ignore;
+/// One user's step sink: it logs the step of each report.
+struct Steps {
+    id: u32,
+    log: Log,
+}
 
-impl StepSink for Ignore {
-    fn report(&mut self, _: StepReport) {}
+impl StepSink for Steps {
+    fn report(&mut self, report: StepReport) {
+        self.log
+            .reports
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((self.id, report.step));
+    }
 }
 
 /// One user's iteration sink: it logs each ending, and the user's end as it
@@ -188,18 +200,23 @@ impl Drop for Ends {
 }
 
 impl UserSinks for Log {
-    type Steps = Ignore;
+    type Steps = Steps;
     type Ends = Ends;
 
-    fn sinks(&self, id: NonZeroU32) -> (Ignore, Ends) {
+    fn sinks(&self, id: NonZeroU32) -> (Steps, Ends) {
         self.push(id.get(), Seen::Start);
         if let Some((slow, by)) = &self.slow_starts
             && slow.contains(&id.get())
         {
             self.sim.advance(*by);
         }
+        let id = id.get();
+        let steps = Steps {
+            id,
+            log: self.clone(),
+        };
         let log = self.clone();
-        (Ignore, Ends { id: id.get(), log })
+        (steps, Ends { id, log })
     }
 }
 
@@ -1394,6 +1411,72 @@ fn a_retired_user_that_panics_counts_in_both() {
         vec![],
     ));
     let ran = run_hooked(&sim, log, found);
+    assert_eq!(
+        ran.end,
+        ClosedEnd {
+            unfinished: 1,
+            failed_setups: 1,
+            failed_teardowns: 0
+        }
+    );
+}
+
+#[test]
+fn hook_steps_report_to_the_users_step_sink() {
+    // Only the `if` that user 1 skips sets `token`, so each request that
+    // reads it fails without sending, and is reported.
+    let reads = |path: &str| with(get(path), |request| request.required = false);
+    let mut vu_setup = vec![reads("/in/${token}")];
+    vu_setup.extend(by_user(
+        2,
+        vec![takes(get("/login"), "token", "X-Token")],
+        vec![],
+    ));
+    let found = hooked(
+        counted(1, 2),
+        vec![reads("/step/${token}")],
+        vu_setup,
+        vec![reads("/out/${token}")],
+    );
+    let sim = Sim::new();
+    let log = Log::new(&sim);
+    let team = team(vec![found], 0, &sim);
+    let runner = Arc::clone(&team.runner);
+    let load = ClosedLoad::new(team).unwrap();
+    run_to_return(&sim, &log, load.run(&sim, Arc::new(log.clone())));
+    assert_eq!(sim.panics(), 0);
+    let reports: Vec<_> = log
+        .reports
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|&(id, step)| (id, runner.path(step).unwrap().to_string()))
+        .collect();
+    let want = [
+        "scenarios[0].vu_setup[0]",
+        "scenarios[0].steps[0]",
+        "scenarios[0].steps[0]",
+        "scenarios[0].vu_teardown[0]",
+    ];
+    assert_eq!(reports, want.map(|path| (1, path.to_owned())));
+}
+
+#[test]
+fn a_setup_failure_is_recorded_before_the_teardown_runs() {
+    // The teardown sends, and no reply is scripted, so the user's task
+    // panics in it. The failed setup must be counted by then.
+    let found = short_hooks(hooked(
+        counted(1, 1),
+        vec![wait(secs(1))],
+        vec![wait(secs(5))],
+        vec![get("/bye")],
+    ));
+    let sim = Sim::new();
+    let log = Log::new(&sim);
+    let load = ClosedLoad::new(team(vec![found], 0, &sim)).unwrap();
+    let ran = run_to_return(&sim, &log, load.run(&sim, Arc::new(log.clone())));
+    check_numbers(&ran.seen, 1, 1);
+    assert_eq!(sim.panics(), 1);
     assert_eq!(
         ran.end,
         ClosedEnd {
