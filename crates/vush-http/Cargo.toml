@@ -24,7 +24,7 @@ libc = { workspace = true }
 percent-encoding = { workspace = true }
 rustls = { workspace = true, features = ["ring", "std", "tls12"] }
 rustls-native-certs = { workspace = true }
-tokio = { workspace = true, features = ["net", "rt", "time", "macros"] }
+tokio = { workspace = true, features = ["net", "rt", "time", "macros", "sync"] }
 tokio-rustls = { workspace = true, features = ["ring", "tls12"] }
 url = { workspace = true }
 vush-core = { workspace = true }
