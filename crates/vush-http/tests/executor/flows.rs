@@ -1,6 +1,6 @@
 //! `examples/shop.yaml` on the real executor, against a server inside the test
-//! process: the file and scenario hooks, login, a cart, and what each kind of
-//! failure stops.
+//! process: the file, scenario and per-user hooks, a cart, and what each kind
+//! of failure stops.
 
 use std::path::Path;
 use std::pin::pin;
@@ -122,6 +122,10 @@ impl Server {
                 reply(200, &[], json)
             }
             ("POST", "/cart") => reply(201, &[], ""),
+            ("POST", "/logout") => match entry.authorization.as_str() {
+                "Bearer t-1" | "Bearer t-2" => reply(204, &[], ""),
+                _ => reply(401, &[], "no"),
+            },
             ("DELETE", "/coupons/C-1") | ("POST", "/reset") => reply(204, &[], ""),
             _ => reply(404, &[], "what"),
         }
@@ -202,13 +206,15 @@ const COUPON: (&str, &str) = ("POST", "/coupons");
 const LOGIN: (&str, &str) = ("POST", "/login");
 const PROFILE: (&str, &str) = ("GET", "/profile");
 const CART: (&str, &str) = ("POST", "/cart");
+const LOGOUT: (&str, &str) = ("POST", "/logout");
 const DROP_COUPON: (&str, &str) = ("DELETE", "/coupons/C-1");
 const RESET: (&str, &str) = ("POST", "/reset");
 
 /// Runs `examples/shop.yaml` once against a server of `case`: the file
 /// `setup`; if it completed, the scenario `setup`, then, if that completed,
-/// two iterations of user 1 and two of user 2, and the scenario `teardown`
-/// either way; and last the file `teardown`.
+/// user 1 and then user 2, each with its `vu_setup`, two iterations if that
+/// completed, and its `vu_teardown`, and the scenario `teardown` either way;
+/// and last the file `teardown`.
 ///
 /// With [`Case::SlowCatalog`] the clock must be frozen: it moves the clock to
 /// the plan's `hook_timeout` once the server has read the catalog request.
@@ -257,7 +263,9 @@ async fn run_shop(case: Case) -> Run {
     }
 }
 
-/// The hooks and users of the shop, in P3.5's order and failure policy.
+/// The hooks and users of the shop, in P3.5's order and failure policy, and
+/// P4.4's per user. The hooks' ends are in the order the hooks ran: each
+/// user's `vu_setup` and `vu_teardown` come between the scenario's hooks.
 async fn drive(
     plan: Arc<vush_core::plan::WorkloadPlan>,
     executors: &Executors,
@@ -311,10 +319,16 @@ async fn drive(
             for _ in 0..vus.get() {
                 let id = numbers.take().expect("the block holds every user");
                 let mut user = User::new(id, own.new_session());
-                let ended = user
-                    .run_closed(&shared, Some(limit), &stop, &mut sink, &mut ends)
-                    .await;
-                assert_eq!(ended, LoopEnd::Limit);
+                let setup = user.run_vu_setup(&shared, &mut sink).await;
+                let ready = setup == HookEnd::Completed;
+                hooks.push(setup);
+                if ready {
+                    let ended = user
+                        .run_closed(&shared, Some(limit), &stop, &mut sink, &mut ends)
+                        .await;
+                    assert_eq!(ended, LoopEnd::Limit);
+                }
+                hooks.push(user.run_vu_teardown(&shared, &mut sink).await);
             }
         }
         hooks.push(
@@ -331,13 +345,13 @@ async fn drive(
     (hooks, iterations)
 }
 
-/// Each user logs in, reads their profile and adds to their cart twice, with
-/// their own token and cookie, between the hooks that make the catalog item
-/// and the coupon and clean them up.
+/// Each user logs in once, reads their profile and adds to their cart twice,
+/// and logs out once, with their own token and cookie, between the hooks that
+/// make the catalog item and the coupon and clean them up.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_shop_flow_runs_for_two_users() {
     let run = run_shop(Case::Normal).await;
-    assert_eq!(run.hooks, vec![HookEnd::Completed; 4]);
+    assert_eq!(run.hooks, vec![HookEnd::Completed; 8]);
     assert_eq!(run.endings(), ALL_COMPLETED);
 
     let cart = r#"{"item":"sku-1","coupon":"C-1"}"#;
@@ -349,13 +363,14 @@ async fn the_shop_flow_runs_for_two_users() {
         let login = format!(r#"{{"user":"shopper-{user}","password":"pw"}}"#);
         let token = format!("Bearer t-{user}");
         let sid = format!("sid=s-{user}");
-        // A user's first login has no cookie yet, and their second sends the
-        // one the first set.
-        for held in ["", sid.as_str()] {
-            expected.push(seen("POST", "/login", "", held, &login));
+        // The login has no cookie yet, and every later request sends the one
+        // it set.
+        expected.push(seen("POST", "/login", "", "", &login));
+        for _ in 0..2 {
             expected.push(seen("GET", "/profile", &token, &sid, ""));
             expected.push(seen("POST", "/cart", &token, &sid, cart));
         }
+        expected.push(seen("POST", "/logout", &token, &sid, ""));
     }
     expected.push(seen("DELETE", "/coupons/C-1", "", "", ""));
     expected.push(seen("POST", "/reset", "", "", ""));
@@ -363,17 +378,26 @@ async fn the_shop_flow_runs_for_two_users() {
     assert_eq!(run.sleeps, []);
 }
 
-/// A refused login ends that user's iterations at their first step, so they
-/// send nothing more, and the other user and both teardowns still run.
+/// A refused login fails that user's `vu_setup`, so it runs no iteration and
+/// its `vu_teardown`, with no token, sends no logout. The other user and both
+/// teardowns still run.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_bad_login_stops_only_that_users_iterations() {
+async fn a_bad_login_retires_only_that_user() {
     let run = run_shop(Case::BadLogin).await;
-    assert_eq!(run.hooks, vec![HookEnd::Completed; 4]);
-    let refused = Some((0, StepFailure::Status));
-    assert_eq!(
-        run.endings(),
-        [(1, 0, None), (1, 1, None), (2, 0, refused), (2, 1, refused)]
-    );
+    let [file, scenario, first @ .., setup, teardown, coupon, reset] = run.hooks.as_slice() else {
+        panic!("expected eight hooks, got {:?}", run.hooks);
+    };
+    for end in [file, scenario, teardown, coupon, reset]
+        .into_iter()
+        .chain(first)
+    {
+        assert_eq!(*end, HookEnd::Completed, "{:?}", run.hooks);
+    }
+    let HookEnd::Failed { step, failure } = setup else {
+        panic!("expected user 2's vu_setup to fail, got {:?}", run.hooks);
+    };
+    assert_eq!((step.index(), *failure), (6, StepFailure::Status));
+    assert_eq!(run.endings(), [(1, 0, None), (1, 1, None)]);
     assert_eq!(
         run.requests(),
         [
@@ -382,10 +406,9 @@ async fn a_bad_login_stops_only_that_users_iterations() {
             LOGIN,
             PROFILE,
             CART,
-            LOGIN,
             PROFILE,
             CART,
-            LOGIN,
+            LOGOUT,
             LOGIN,
             DROP_COUPON,
             RESET,
@@ -394,15 +417,15 @@ async fn a_bad_login_stops_only_that_users_iterations() {
 }
 
 /// A server error ends only the iteration that met it, before its cart, and
-/// the same user's next iteration logs in again and completes.
+/// the same user's next iteration completes without logging in again.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_server_error_stops_only_that_iteration() {
     let run = run_shop(Case::ProfileError).await;
-    assert_eq!(run.hooks, vec![HookEnd::Completed; 4]);
+    assert_eq!(run.hooks, vec![HookEnd::Completed; 8]);
     assert_eq!(
         run.endings(),
         [
-            (1, 0, Some((1, StepFailure::Status))),
+            (1, 0, Some((0, StepFailure::Status))),
             (1, 1, None),
             (2, 0, None),
             (2, 1, None),
@@ -415,15 +438,15 @@ async fn a_server_error_stops_only_that_iteration() {
             COUPON,
             LOGIN,
             PROFILE,
+            PROFILE,
+            CART,
+            LOGOUT,
             LOGIN,
             PROFILE,
             CART,
-            LOGIN,
             PROFILE,
             CART,
-            LOGIN,
-            PROFILE,
-            CART,
+            LOGOUT,
             DROP_COUPON,
             RESET,
         ]
@@ -456,7 +479,7 @@ async fn a_slow_catalog_ends_the_file_setup_at_hook_timeout() {
 async fn a_closed_cart_takes_the_else_branch() {
     let run = run_shop(Case::ClosedCart).await;
     assert_eq!(run.sleeps, [Sleep::For(Duration::from_millis(100)); 4]);
-    assert_eq!(run.hooks, vec![HookEnd::Completed; 4]);
+    assert_eq!(run.hooks, vec![HookEnd::Completed; 8]);
     assert_eq!(run.endings(), ALL_COMPLETED);
     assert_eq!(
         run.requests(),
@@ -465,12 +488,12 @@ async fn a_closed_cart_takes_the_else_branch() {
             COUPON,
             LOGIN,
             PROFILE,
+            PROFILE,
+            LOGOUT,
             LOGIN,
             PROFILE,
-            LOGIN,
             PROFILE,
-            LOGIN,
-            PROFILE,
+            LOGOUT,
             DROP_COUPON,
             RESET,
         ]
