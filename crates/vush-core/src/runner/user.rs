@@ -9,6 +9,7 @@ use super::report::{IterationEnd, StepSink};
 use super::scenario::ScenarioRunner;
 use super::step::Timer;
 use super::walk::Yield;
+use crate::plan::StatePolicy;
 use crate::protocol::http::HttpExecutor;
 
 /// What the users of one scenario share. `executor`, the users' sessions and
@@ -80,6 +81,9 @@ pub struct User<S> {
     id: NonZeroU32,
     iterations: u64,
     state: UserState<S>,
+    /// Under `reset_each_iteration`, the state the user's first iteration
+    /// started from.
+    saved: Option<UserState<S>>,
 }
 
 impl<S> User<S> {
@@ -90,6 +94,7 @@ impl<S> User<S> {
             id,
             iterations: 0,
             state: UserState::new(session),
+            saved: None,
         }
     }
 
@@ -113,16 +118,23 @@ impl<S> User<S> {
     ///
     /// The count goes up as the iteration starts, so failed and cancelled
     /// iterations count. It stops at `u64::MAX`. `&mut self` means a user
-    /// runs one iteration at a time, and nothing between iterations touches
-    /// its state (`persist`). The scenario's `state` isn't applied here: a
-    /// user keeps its variables and session whatever `state` says, until P4.3
-    /// adds `reset_each_iteration`. Cancelling follows the runner's rule.
+    /// runs one iteration at a time. Cancelling follows the runner's rule.
+    ///
+    /// The scenario's `state` says what the iteration starts with. Under
+    /// `persist`, it is what the last iteration left. Under
+    /// `reset_each_iteration`, it is the variables and session the user's
+    /// first iteration started with: they are copied before that iteration's
+    /// first step, and copied back before the first step of each later one,
+    /// however the one before it ended. What the session's `clone` shares
+    /// with the copy, such as a connection pool, isn't reset, and neither
+    /// are the user's number and count.
     pub async fn run_iteration<E: HttpExecutor<Session = S>, T: Timer, K: StepSink>(
         &mut self,
         shared: &Shared<'_, E, T>,
         sink: &mut K,
     ) -> IterationEnd {
         let vu = self.start_iteration();
+        reset_for::<E>(self, shared.runner.state());
         self.run_numbered(vu, shared, sink).await
     }
 
@@ -171,6 +183,7 @@ impl<S> User<S> {
                 return LoopEnd::Stopped;
             }
             let vu = self.start_iteration();
+            reset_for::<E>(self, shared.runner.state());
             let end = self.run_numbered(vu, shared, sink).await;
             ends.ended(vu, end);
         }
@@ -184,6 +197,22 @@ impl<S> User<S> {
         };
         self.iterations = self.iterations.saturating_add(1);
         vu
+    }
+
+    /// Gets the state ready for the iteration about to run, as `policy` says.
+    /// Under `reset_each_iteration`, the first call keeps a copy of the state
+    /// and each later call copies it back.
+    fn reset_state(&mut self, policy: StatePolicy)
+    where
+        S: Clone,
+    {
+        match policy {
+            StatePolicy::Persist => {}
+            StatePolicy::ResetEachIteration => match &self.saved {
+                Some(saved) => self.state.clone_from(saved),
+                None => self.saved = Some(self.state.clone()),
+            },
+        }
     }
 
     /// Runs the iteration that [`start_iteration`](Self::start_iteration)
@@ -206,6 +235,13 @@ impl<S> User<S> {
     }
 }
 
+/// [`User::reset_state`] for a user of executor `E`. A method bound by
+/// `E: HttpExecutor<Session = S>` doesn't get `S: Clone` from it, and this
+/// function does.
+fn reset_for<E: HttpExecutor>(user: &mut User<E::Session>, policy: StatePolicy) {
+    user.reset_state(policy);
+}
+
 /// Shows the number and the count, and never the state: a session holds
 /// cookies and variables hold values.
 impl<S> fmt::Debug for User<S> {
@@ -220,6 +256,8 @@ impl<S> fmt::Debug for User<S> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::plan::ResourceLimits;
+    use crate::protocol::JsonValue;
 
     #[test]
     fn the_count_stops_at_u64_max() {
@@ -229,5 +267,67 @@ mod tests {
         assert_eq!(user.start_iteration().iteration, u64::MAX);
         assert_eq!(user.start_iteration().iteration, u64::MAX);
         assert_eq!(user.iterations(), u64::MAX);
+    }
+
+    /// Runs the reset step under `reset_each_iteration`.
+    fn reset(user: &mut User<u32>) {
+        user.reset_state(StatePolicy::ResetEachIteration);
+    }
+
+    fn text(value: &str) -> JsonValue {
+        JsonValue::String(value.to_owned())
+    }
+
+    #[test]
+    fn reset_restores_the_state_the_first_iteration_started_from() {
+        let mut user = User::new(NonZeroU32::MIN, 0_u32);
+        user.state.session = 7;
+        user.state.variables.set("a", text("1"));
+        reset(&mut user);
+        for _ in 0..2 {
+            user.state.session = 9;
+            user.state.variables.remove("a");
+            user.state.variables.set("b", text("2"));
+            reset(&mut user);
+            assert_eq!(user.state.session, 7);
+            assert_eq!(user.state.variables.get("a"), Some(&text("1")));
+            assert_eq!(user.state.variables.get("b"), None);
+        }
+    }
+
+    #[test]
+    fn persist_keeps_no_copy() {
+        let mut user = User::new(NonZeroU32::MIN, 0_u32);
+        user.reset_state(StatePolicy::Persist);
+        user.state.session = 9;
+        user.state.variables.set("a", text("1"));
+        user.reset_state(StatePolicy::Persist);
+        assert!(user.saved.is_none());
+        assert_eq!(user.state.session, 9);
+        assert_eq!(user.state.variables.get("a"), Some(&text("1")));
+    }
+
+    #[test]
+    fn a_full_state_is_restored_exactly() {
+        let limits = ResourceLimits::default();
+        let size = usize::try_from(limits.max_variable_size.0).unwrap();
+        let count = limits.max_variables;
+        assert_eq!((count, size), (256, 64 * 1024));
+        let value = text(&"v".repeat(size));
+        let mut user = User::new(NonZeroU32::MIN, 0_u32);
+        for i in 0..count {
+            user.state.variables.set(format!("v{i}"), value.clone());
+        }
+        reset(&mut user);
+        let expected = user.state.variables.clone();
+        for i in 0..10 {
+            user.state.variables.remove(&format!("v{i}"));
+            user.state
+                .variables
+                .set(format!("v{}", i + 10), text("over"));
+        }
+        user.state.variables.set("extra", text("more"));
+        reset(&mut user);
+        assert_eq!(user.state.variables, expected);
     }
 }
