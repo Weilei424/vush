@@ -1,6 +1,5 @@
 # Shop flow: log in, read the profile, and add to the cart when it is open.
 # The file and scenario hooks make test data once and clean it up.
-# Login is a step until Phase 4 runs vu_setup.
 # Validate it with: cargo run -p vush -- validate examples/shop.yaml
 schema_version: 1
 name: shop
@@ -29,7 +28,7 @@ scenarios:
             coupon: { json_path: "$.code" }
     teardown:
       - request: { name: drop_coupon, method: DELETE, path: "/coupons/${scenario.coupon}" }
-    steps:
+    vu_setup:
       - request:
           name: log_in
           method: POST
@@ -38,6 +37,16 @@ scenarios:
           expect: { status: 200 }
           extract:
             token: { json_path: "$.token" }
+    vu_teardown:
+      - if:
+          when: { var: token, exists: true }
+          then:
+            - request:
+                name: log_out
+                method: POST
+                path: /logout
+                headers: { Authorization: "Bearer ${token}" }
+    steps:
       - request:
           name: profile
           method: GET
