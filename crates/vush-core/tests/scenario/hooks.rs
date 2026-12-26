@@ -187,23 +187,6 @@ impl HttpExecutor for Sessions {
     }
 }
 
-/// A timer for runs that read no clock: each of its methods panics.
-struct NoClock;
-
-impl Timer for NoClock {
-    async fn sleep(&self, _: Duration) {
-        panic!("an empty hook reads no clock")
-    }
-
-    async fn sleep_until(&self, _: Instant) {
-        panic!("an empty hook reads no clock")
-    }
-
-    fn now(&self) -> Instant {
-        panic!("an empty hook reads no clock")
-    }
-}
-
 /// `{var: env.NAME, exists: true}`.
 fn when_env(name: &str) -> Condition {
     Condition::Compare {
