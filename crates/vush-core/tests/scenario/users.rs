@@ -9,12 +9,12 @@ fn n(number: u32) -> NonZeroU32 {
 }
 
 /// What a scenario's users share, with every scope `empty`.
-fn shared<'a, E: HttpExecutor>(
+fn shared<'a, E: HttpExecutor, T: Timer>(
     runner: &'a ScenarioRunner,
     executor: &'a E,
-    timer: &'a FakeTimer,
+    timer: &'a T,
     empty: &'a Variables,
-) -> Shared<'a, E, FakeTimer> {
+) -> Shared<'a, E, T> {
     Shared {
         runner,
         executor,
@@ -677,5 +677,326 @@ fn each_user_follows_its_own_scenarios_state() {
     assert_eq!(
         fake.paths(),
         ["/login/1", "/login/2", "/use/one", "/login/1", "/login/2"]
+    );
+}
+
+/// A scenario with per-user hooks around `steps`.
+fn hooked(vu_setup: Vec<Step>, steps: Vec<Step>, vu_teardown: Vec<Step>) -> Scenario {
+    let mut found = scenario(steps);
+    found.vu_setup = vu_setup;
+    found.vu_teardown = vu_teardown;
+    found
+}
+
+fn runner_of(found: Scenario) -> ScenarioRunner {
+    ScenarioRunner::new(plan(None, vec![found]), 0).unwrap()
+}
+
+/// Runs `user`'s `vu_setup`, and ignores its reports.
+fn set_up<E: HttpExecutor, T: Timer>(
+    user: &mut User<E::Session>,
+    shared: &Shared<'_, E, T>,
+) -> HookEnd {
+    block_on(user.run_vu_setup(shared, &mut |_: StepReport| {}))
+}
+
+/// Runs `user`'s `vu_teardown`, and ignores its reports.
+fn tear_down<E: HttpExecutor, T: Timer>(
+    user: &mut User<E::Session>,
+    shared: &Shared<'_, E, T>,
+) -> HookEnd {
+    block_on(user.run_vu_teardown(shared, &mut |_: StepReport| {}))
+}
+
+/// A step that logs in and extracts `token`.
+fn logs_in() -> Step {
+    takes(get("/login"), "token", "X-Token")
+}
+
+#[test]
+fn vu_setup_values_reach_every_iteration() {
+    let runner = runner_of(hooked(vec![logs_in()], vec![get("/use/${token}")], vec![]));
+    let fake = Fake::new(vec![
+        login("t1"),
+        ok(200, Duration::ZERO),
+        ok(200, Duration::ZERO),
+    ]);
+    let timer = fake.timer();
+    let empty = Variables::new();
+    let shared = shared(&runner, &fake, &timer, &empty);
+    let mut user = User::new(n(1), ());
+    assert_eq!(set_up(&mut user, &shared), HookEnd::Completed);
+    for _ in 0..2 {
+        assert_eq!(once(&mut user, &shared), IterationEnd::Completed);
+    }
+    assert_eq!(fake.paths(), ["/login", "/use/t1", "/use/t1"]);
+}
+
+#[test]
+fn vu_setup_session_changes_reach_every_iteration() {
+    let runner = runner_of(hooked(vec![get("/a")], vec![get("/b")], vec![]));
+    let counting = Counting::new((0..3).map(|_| ok(200, Duration::ZERO)).collect());
+    let timer = counting.fake.timer();
+    let empty = Variables::new();
+    let shared = shared(&runner, &counting, &timer, &empty);
+    let mut user = User::new(n(1), 5);
+    assert_eq!(set_up(&mut user, &shared), HookEnd::Completed);
+    for _ in 0..2 {
+        assert_eq!(once(&mut user, &shared), IterationEnd::Completed);
+    }
+    assert_eq!(counting.seen(), [5, 6, 7]);
+}
+
+#[test]
+fn the_hooks_read_the_users_numbers() {
+    let runner = runner_of(hooked(
+        vec![get("/s${vu.id}-${vu.iteration}")],
+        vec![get("/i${vu.iteration}")],
+        vec![get("/t${vu.id}-${vu.iteration}")],
+    ));
+    let fake = Fake::new((0..5).map(|_| ok(200, Duration::ZERO)).collect());
+    let timer = fake.timer();
+    let empty = Variables::new();
+    let shared = shared(&runner, &fake, &timer, &empty);
+    let mut user = User::new(n(7), ());
+    assert_eq!(set_up(&mut user, &shared), HookEnd::Completed);
+    for _ in 0..3 {
+        assert_eq!(once(&mut user, &shared), IterationEnd::Completed);
+    }
+    assert_eq!(tear_down(&mut user, &shared), HookEnd::Completed);
+    assert_eq!(fake.paths(), ["/s7-0", "/i0", "/i1", "/i2", "/t7-3"]);
+    assert_eq!(user.iterations(), 3);
+}
+
+#[test]
+fn vu_teardown_reads_what_the_last_iteration_left_under_reset() {
+    let mut found = hooked(
+        vec![],
+        vec![takes(get("/next"), "n", "X-N")],
+        vec![get("/bye/${n}")],
+    );
+    found.state = StatePolicy::ResetEachIteration;
+    let runner = runner_of(found);
+    let takes_n = |n| answer(200, &[("X-N", n)], "");
+    let counting = Counting::new(vec![
+        takes_n("n1"),
+        takes_n("n2"),
+        takes_n("n3"),
+        ok(200, Duration::ZERO),
+    ]);
+    let timer = counting.fake.timer();
+    let empty = Variables::new();
+    let shared = shared(&runner, &counting, &timer, &empty);
+    let mut user = User::new(n(1), 5);
+    assert_eq!(set_up(&mut user, &shared), HookEnd::Completed);
+    let end = block_on(user.run_closed(
+        &shared,
+        NonZeroU64::new(3),
+        &AtomicBool::new(false),
+        &mut |_: StepReport| {},
+        &mut |_: Vu, _| {},
+    ));
+    assert_eq!(end, LoopEnd::Limit);
+    assert_eq!(tear_down(&mut user, &shared), HookEnd::Completed);
+    assert_eq!(
+        counting.fake.paths(),
+        ["/next", "/next", "/next", "/bye/n3"]
+    );
+    // Each iteration starts from the same session, and the teardown finds
+    // the one the last iteration left.
+    assert_eq!(counting.seen(), [5, 5, 5, 6]);
+}
+
+#[test]
+fn under_reset_every_iteration_starts_from_the_state_after_vu_setup() {
+    let mut found = hooked(
+        vec![logs_in()],
+        vec![
+            get("/use/${token}"),
+            takes(get("/next"), "token", "X-Token"),
+        ],
+        vec![],
+    );
+    found.state = StatePolicy::ResetEachIteration;
+    let runner = runner_of(found);
+    let fake = Fake::new(vec![
+        login("t1"),
+        ok(200, Duration::ZERO),
+        login("t2"),
+        ok(200, Duration::ZERO),
+        login("t3"),
+        ok(200, Duration::ZERO),
+        login("t4"),
+    ]);
+    let timer = fake.timer();
+    let empty = Variables::new();
+    let shared = shared(&runner, &fake, &timer, &empty);
+    let mut user = User::new(n(1), ());
+    assert_eq!(set_up(&mut user, &shared), HookEnd::Completed);
+    let (end, _) = looped(&mut user, &shared, Some(3), &AtomicBool::new(false));
+    assert_eq!(end, LoopEnd::Limit);
+    assert_eq!(
+        fake.paths(),
+        [
+            "/login", "/use/t1", "/next", "/use/t1", "/next", "/use/t1", "/next"
+        ]
+    );
+}
+
+#[test]
+fn a_failed_vu_setup_ends_failed() {
+    let runner = runner_of(hooked(vec![get("/login")], vec![get("/a")], vec![]));
+    let fake = Fake::new(vec![ok(500, Duration::ZERO)]);
+    let timer = fake.timer();
+    let empty = Variables::new();
+    let shared = shared(&runner, &fake, &timer, &empty);
+    let mut user = User::new(n(1), ());
+    let end = set_up(&mut user, &shared);
+    let HookEnd::Failed { step, failure } = end else {
+        panic!("{end:?}");
+    };
+    assert_eq!(failure, StepFailure::Status);
+    assert_eq!(
+        runner.path(step).map(|path| path.to_string()).as_deref(),
+        Some("scenarios[0].vu_setup[0]")
+    );
+}
+
+#[test]
+fn an_optional_failure_in_vu_setup_still_completes() {
+    let optional = with(get("/login"), |r| r.required = false);
+    let runner = runner_of(hooked(vec![optional], vec![get("/a")], vec![]));
+    let fake = Fake::new(vec![ok(500, Duration::ZERO)]);
+    let timer = fake.timer();
+    let empty = Variables::new();
+    let shared = shared(&runner, &fake, &timer, &empty);
+    let mut user = User::new(n(1), ());
+    assert_eq!(set_up(&mut user, &shared), HookEnd::Completed);
+    assert_eq!(fake.paths(), ["/login"]);
+}
+
+#[test]
+fn vu_setup_keeps_to_hook_timeout() {
+    let second = Duration::from_secs(1);
+    let mut found = hooked(vec![wait(5 * second)], vec![get("/a")], vec![]);
+    found.limits.hook_timeout = second;
+    let runner = runner_of(found);
+    let fake = Fake::new(vec![]);
+    let timer = fake.timer();
+    let empty = Variables::new();
+    let shared = shared(&runner, &fake, &timer, &empty);
+    let mut user = User::new(n(1), ());
+    let before = timer.now();
+    let end = set_up(&mut user, &shared);
+    assert!(
+        matches!(
+            end,
+            HookEnd::Failed {
+                failure: StepFailure::Deadline,
+                ..
+            }
+        ),
+        "{end:?}"
+    );
+    assert_eq!(timer.now() - before, second);
+}
+
+#[test]
+fn a_teardown_after_a_failed_setup_reads_what_the_setup_left() {
+    let guarded = Step::If(IfStep {
+        when: Condition::Compare {
+            var: "token".parse().unwrap(),
+            op: Comparison::Exists(true),
+        },
+        then: vec![get("/bye/${token}")],
+        otherwise: vec![],
+    });
+    let unset = Some(StepFailure::UnsetVariable);
+    let rows = [
+        (get("/bye/${token}"), unset, vec!["/login"]),
+        (guarded, None, vec!["/login"]),
+        (get("/t${vu.iteration}"), None, vec!["/login", "/t0"]),
+    ];
+    for (index, (teardown, want, paths)) in rows.into_iter().enumerate() {
+        let runner = runner_of(hooked(vec![logs_in()], vec![get("/a")], vec![teardown]));
+        let fake = Fake::new(vec![ok(500, Duration::ZERO), ok(200, Duration::ZERO)]);
+        let timer = fake.timer();
+        let empty = Variables::new();
+        let shared = shared(&runner, &fake, &timer, &empty);
+        let mut user = User::new(n(1), ());
+        assert_ne!(
+            set_up(&mut user, &shared),
+            HookEnd::Completed,
+            "row {index}"
+        );
+        let failure = match tear_down(&mut user, &shared) {
+            HookEnd::Completed => None,
+            HookEnd::Failed { failure, .. } => Some(failure),
+        };
+        assert_eq!(failure, want, "row {index}");
+        assert_eq!(fake.paths(), paths, "row {index}");
+    }
+}
+
+#[test]
+fn empty_hooks_complete_at_once() {
+    let runner = runner(vec![get("/a")]);
+    let fake = Fake::new(vec![]);
+    let empty = Variables::new();
+    let shared = shared(&runner, &fake, &NoClock, &empty);
+    let mut user = User::new(n(1), ());
+    let mut reports = Vec::new();
+    let mut sink = |report: StepReport| reports.push(report);
+    assert_eq!(
+        block_on(user.run_vu_setup(&shared, &mut sink)),
+        HookEnd::Completed
+    );
+    assert_eq!(
+        block_on(user.run_vu_teardown(&shared, &mut sink)),
+        HookEnd::Completed
+    );
+    assert!(reports.is_empty());
+    assert!(fake.paths().is_empty());
+    assert_eq!(user.iterations(), 0);
+}
+
+#[test]
+fn hook_steps_are_numbered_after_the_teardown() {
+    let mut found = hooked(
+        vec![get("/vs")],
+        vec![get("/a"), get("/b")],
+        vec![get("/vt")],
+    );
+    found.setup = vec![get("/s")];
+    found.teardown = vec![get("/t")];
+    let runner = runner_of(found);
+    let fake = Fake::new((0..2).map(|_| ok(200, Duration::ZERO)).collect());
+    let timer = fake.timer();
+    let empty = Variables::new();
+    let shared = shared(&runner, &fake, &timer, &empty);
+    let mut user = User::new(n(1), ());
+    let mut reports = Vec::new();
+    let mut sink = |report: StepReport| reports.push(report);
+    block_on(user.run_vu_setup(&shared, &mut sink));
+    block_on(user.run_vu_teardown(&shared, &mut sink));
+    assert_eq!(ids(&reports), [4, 5]);
+    let path = |id| runner.path(id).map(|path| path.to_string());
+    assert_eq!(
+        path(reports[0].step).as_deref(),
+        Some("scenarios[0].vu_setup[0]")
+    );
+    assert_eq!(
+        path(reports[1].step).as_deref(),
+        Some("scenarios[0].vu_teardown[0]")
+    );
+    // A number past the last: only a runner with more steps can make one.
+    let longer = runner_of(scenario((0..7).map(|_| get("/a")).collect()));
+    let fake = Fake::new((0..7).map(|_| ok(200, Duration::ZERO)).collect());
+    let (_, ran) = run(&longer, &fake, &fake.timer());
+    assert_eq!(ran[6].step.index(), 6);
+    assert_eq!(runner.path(ran[6].step), None);
+    assert_eq!(
+        format!("{runner:?}"),
+        "ScenarioRunner { scenario: 0, steps: 6 }"
     );
 }
