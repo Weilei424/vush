@@ -25,7 +25,8 @@ pub enum PoolScope {
     /// One pool per scenario, used by its steps and hooks, and one for the
     /// file-level hooks.
     Scenario,
-    /// One pool per virtual user and per hook run, each with its own TLS
+    /// One pool per virtual user, which its `vu_setup` and `vu_teardown`
+    /// use too, and one per file or scenario hook run, each with its own TLS
     /// session cache.
     Vu,
 }
