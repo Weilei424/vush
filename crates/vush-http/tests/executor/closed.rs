@@ -389,6 +389,25 @@ fn cookies_by_user<'a>(seen: &'a [Seen], path: &str) -> BTreeMap<&'a str, Vec<&'
     cookies
 }
 
+/// The log's assertion messages print it whole, so its `Debug` must show no
+/// cookie's name or value.
+#[test]
+fn the_peer_log_shows_no_cookie() {
+    let seen = Seen {
+        path: "/probe".to_owned(),
+        vu: "1".to_owned(),
+        peer: "127.0.0.1:9".parse().unwrap(),
+        cookie: "secret=canary-77; seen=1".to_owned(),
+    };
+    let shown = format!("{seen:?}");
+    assert!(
+        !shown.contains("secret") && !shown.contains("canary"),
+        "{shown}"
+    );
+    assert!(!shown.contains("seen=1"), "{shown}");
+    assert!(shown.contains("cookies: 2"), "{shown}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn reset_each_iteration_starts_every_iteration_afresh() {
     let server = spawn_peer_log().await;
