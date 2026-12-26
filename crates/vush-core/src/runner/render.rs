@@ -31,11 +31,12 @@ use super::inputs::{Scopes, Variables, Vu};
 /// Where the references of one request step, or one `when`, read their
 /// values.
 pub(super) struct Values<'a> {
-    /// The user's numbers in an iteration, or `None` in a hook run, where
-    /// `vu.id` and `vu.iteration` have no value.
+    /// The user's numbers in its iterations, `vu_setup` and `vu_teardown`,
+    /// or `None` in a file or scenario hook run, where `vu.id` and
+    /// `vu.iteration` have no value.
     pub vu: Option<Vu>,
-    /// The user's own variables, which an iteration reads, or an empty
-    /// store in a hook run.
+    /// The user's own variables, which its iterations, `vu_setup` and
+    /// `vu_teardown` read, or an empty store in a file or scenario hook run.
     pub user: &'a Variables,
     pub scopes: Scopes<'a>,
 }
@@ -156,7 +157,7 @@ impl Weigh {
 
 impl<'a> Values<'a> {
     /// The value `var` reads. `vu.id` and `vu.iteration` have one whenever
-    /// `vu` is set, and none in a hook run.
+    /// `vu` is set, and none in a file or scenario hook run.
     pub(super) fn get(&self, var: &VarRef) -> Result<Cow<'a, JsonValue>, Unset> {
         let (store, name) = match var {
             VarRef::Vu(name) => (self.user, name),
