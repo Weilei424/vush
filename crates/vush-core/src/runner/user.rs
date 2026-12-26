@@ -82,8 +82,9 @@ pub struct User<S> {
     iterations: u64,
     state: UserState<S>,
     /// Under `reset_each_iteration`, the state the user's first iteration
-    /// started from.
-    saved: Option<UserState<S>>,
+    /// started from. Boxed, so that a user that persists doesn't grow by
+    /// the size of a state.
+    saved: Option<Box<UserState<S>>>,
 }
 
 impl<S> User<S> {
@@ -210,7 +211,7 @@ impl<S> User<S> {
             StatePolicy::Persist => {}
             StatePolicy::ResetEachIteration => match &self.saved {
                 Some(saved) => self.state.clone_from(saved),
-                None => self.saved = Some(self.state.clone()),
+                None => self.saved = Some(Box::new(self.state.clone())),
             },
         }
     }
