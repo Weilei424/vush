@@ -167,7 +167,8 @@ impl ScenarioRunner {
     ///   any reason, required or not, clears every variable it extracts. Both
     ///   happen before the step is reported. A step that never started
     ///   changes none. The variables stay with the user, so the next
-    ///   iteration reads them.
+    ///   iteration reads them, unless [`User`](super::User) restores its
+    ///   copy of the state first, under `reset_each_iteration`.
     /// - **Reports.** `sink` is called synchronously, once for each request
     ///   step that started, as soon as the step is judged and before the
     ///   next step starts. `wait`, `repeat` and `if` aren't reported. A sink
