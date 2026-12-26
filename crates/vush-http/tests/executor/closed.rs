@@ -80,7 +80,10 @@ async fn run(yaml: &str) -> Vec<Ending> {
         .await
         .expect("the schedulers return within 30s of real time");
 
-    assert!(ends.iter().all(|end| end.unfinished == 0));
+    for end in &ends {
+        let failed = (end.unfinished, end.failed_setups, end.failed_teardowns);
+        assert_eq!(failed, (0, 0, 0));
+    }
     let mut endings = endings.0.lock().unwrap().clone();
     endings.sort_by_key(|&(user, iteration, _)| (user, iteration));
     endings
@@ -372,6 +375,54 @@ scenarios:
     )
 }
 
+/// A plan of 4 users' 3 iterations, each a `/probe`, then a `/had` only when
+/// `token` is set, between a `vu_setup` that sets a cookie and extracts
+/// `token` from `/set`, and a `vu_teardown` that sends `/bye`.
+fn logging_in(addr: SocketAddr, state: &str) -> String {
+    format!(
+        r#"
+schema_version: 1
+name: logging-in
+http: {{timeout: 5s, pool: vu, version: http1}}
+scenarios:
+  - name: logins
+    state: {state}
+    load:
+      model: closed_vus
+      vus: 4
+      iterations: 3
+    vu_setup:
+      - request:
+          method: GET
+          url: "http://{addr}/set?vu=${{vu.id}}"
+          expect:
+            status: 200
+          extract:
+            token: {{ json_path: "$.token" }}
+    steps:
+      - request:
+          method: GET
+          url: "http://{addr}/probe?vu=${{vu.id}}"
+          expect:
+            status: 200
+      - if:
+          when: {{ var: token, exists: true }}
+          then:
+            - request:
+                method: GET
+                url: "http://{addr}/had?vu=${{vu.id}}"
+                expect:
+                  status: 200
+    vu_teardown:
+      - request:
+          method: GET
+          url: "http://{addr}/bye?vu=${{vu.id}}"
+          expect:
+            status: 200
+"#
+    )
+}
+
 /// The requests for `path`, in arrival order.
 fn to_path<'a>(seen: &'a [Seen], path: &str) -> Vec<&'a Seen> {
     seen.iter().filter(|request| request.path == path).collect()
@@ -447,6 +498,43 @@ async fn persist_keeps_cookies_and_variables_across_iterations() {
     assert!(had.values().all(|sent| sent.len() == 2), "{seen:?}");
     // The two `/had` make 8 requests.
     assert_a_connection_each(&seen, 4, 8);
+}
+
+/// Each user logs in once, in `vu_setup`, and its cookie and token reach every
+/// iteration and its `vu_teardown`, on the one connection of its pool.
+async fn one_login_each(state: &str) {
+    let server = spawn_peer_log().await;
+    let yaml = logging_in(server.addr, state);
+
+    assert_eq!(run(&yaml).await, all_completed(4, 3));
+
+    let seen = server.seen();
+    let mut paths = BTreeMap::<_, Vec<_>>::new();
+    for request in &seen {
+        paths
+            .entry(request.vu.as_str())
+            .or_default()
+            .push(request.path.as_str());
+    }
+    let expected = [
+        "/set", "/probe", "/had", "/probe", "/had", "/probe", "/had", "/bye",
+    ];
+    assert_eq!(paths.len(), 4, "{seen:?}");
+    assert!(paths.values().all(|sent| sent == &expected), "{seen:?}");
+    let probes = cookies_by_user(&seen, "/probe");
+    assert!(
+        probes.values().all(|sent| sent == &["seen=1"; 3]),
+        "{seen:?}"
+    );
+    let byes = cookies_by_user(&seen, "/bye");
+    assert!(byes.values().all(|sent| sent == &["seen=1"]), "{seen:?}");
+    assert_a_connection_each(&seen, 4, 8);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn vu_setup_logs_each_user_in_once_for_every_iteration() {
+    one_login_each("persist").await;
+    one_login_each("reset_each_iteration").await;
 }
 
 /// `/fill` sets ten cookies, two more than the jar holds.
