@@ -62,7 +62,7 @@
           }
         }
       ],
-      "steps": [
+      "vu_setup": [
         {
           "request": {
             "name": "log_in",
@@ -81,7 +81,31 @@
               }
             }
           }
-        },
+        }
+      ],
+      "vu_teardown": [
+        {
+          "if": {
+            "when": {
+              "var": "token",
+              "exists": true
+            },
+            "then": [
+              {
+                "request": {
+                  "name": "log_out",
+                  "method": "POST",
+                  "path": "/logout",
+                  "headers": {
+                    "Authorization": "Bearer ${token}"
+                  }
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "steps": [
         {
           "request": {
             "name": "profile",
