@@ -10,6 +10,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::convert::Infallible;
 use std::error::Error as StdError;
+use std::fmt;
 use std::future::{Future, pending};
 use std::io::{self, Write as _};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -610,7 +611,7 @@ where
 }
 
 /// One request that [`spawn_peer_log`]'s server got.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Seen {
     pub path: String,
     /// The `vu=` query value.
@@ -619,6 +620,19 @@ pub struct Seen {
     pub peer: SocketAddr,
     /// The `Cookie` header, or empty.
     pub cookie: String,
+}
+
+/// Shows how many cookies the request sent, never their names or values,
+/// so a failed assertion that prints the log shows no cookie.
+impl fmt::Debug for Seen {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Seen")
+            .field("path", &self.path)
+            .field("vu", &self.vu)
+            .field("peer", &self.peer)
+            .field("cookies", &self.cookie.split_terminator("; ").count())
+            .finish()
+    }
 }
 
 /// A server that logs each request's connection. See [`spawn_peer_log`].
