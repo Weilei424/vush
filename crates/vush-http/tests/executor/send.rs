@@ -5,9 +5,9 @@ use std::path::Path;
 use std::time::Duration;
 
 use rustls::RootCertStore;
-use vush_core::plan::{HttpVersion, MAX_RESPONSE_SIZE, ResourceLimits};
+use vush_core::plan::{HttpVersion, JsonNumber, MAX_RESPONSE_SIZE, ResourceLimits};
 use vush_core::protocol::http::{HttpBody, HttpExecutor, HttpRequest, RequestUrl, WireVersion};
-use vush_core::protocol::{FailureKind, FailureStage};
+use vush_core::protocol::{FailureKind, FailureStage, JsonText, JsonValue};
 use vush_http::Executor;
 
 use crate::common::{
@@ -92,6 +92,24 @@ async fn bodies_arrive_encoded_with_default_content_types() {
         assert_eq!(echo.body, wire.as_bytes());
         assert_eq!(echo.values("content-type"), [content_type], "{wire}");
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_json_body_is_sent_as_its_text() {
+    let addr = spawn_h1(echo).await;
+    let value = JsonValue::Object(vec![(
+        "a".to_owned(),
+        JsonValue::Array(vec![
+            JsonValue::Number(JsonNumber::Int(1)),
+            JsonValue::String("é".to_owned()),
+        ]),
+    )]);
+    let mut request = get(format!("http://{addr}/echo"));
+    request.method = method("POST");
+    request.body = Some(HttpBody::Json(JsonText::from_value(&value).unwrap()));
+    let echo = Echo::of(&send(&executor(HttpVersion::Auto), &request).await);
+    assert_eq!(echo.body, r#"{"a":[1,"é"]}"#.as_bytes());
+    assert_eq!(echo.values("content-type"), ["application/json"]);
 }
 
 #[tokio::test(flavor = "multi_thread")]
