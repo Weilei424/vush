@@ -859,9 +859,8 @@ mod tests {
     use rustls::pki_types::PrivatePkcs8KeyDer;
     use tokio::net::TcpListener;
     use tokio_rustls::TlsAcceptor;
-    use vush_core::plan::{ByteSize, JsonNumber, PoolScope};
-    use vush_core::protocol::JsonValue;
-    use vush_core::protocol::http::{HttpBody, RequestUrl};
+    use vush_core::plan::{ByteSize, PoolScope};
+    use vush_core::protocol::http::RequestUrl;
     use vush_core::runner::{Timer, run_attempt};
 
     use super::*;
@@ -1463,19 +1462,16 @@ mod tests {
                 text::HOP_TIMED_OUT
             )
         );
-        // The JSON body's NaN is found only as it is encoded.
-        let mut late = get("http://h.test/".to_owned(), &[]);
+        // An `Expect: 100-continue` with no body is refused only once the
+        // body is built.
+        let mut late = get("http://h.test/".to_owned(), &[("Expect", "100-continue")]);
         late.method = "POST".parse().unwrap();
-        late.body = Some(HttpBody::Json(JsonValue::Array(vec![
-            JsonValue::String("x".to_owned()),
-            JsonValue::Number(JsonNumber::Float(f64::NAN)),
-        ])));
         assert_eq!(
             failed(&late),
             (
                 FailureKind::InvalidRequest,
                 FailureStage::Prepare,
-                text::JSON_NOT_FINITE
+                text::EXPECT_WITHOUT_BODY
             )
         );
         // The URL's scheme is checked first.
