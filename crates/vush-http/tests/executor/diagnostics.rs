@@ -12,7 +12,7 @@ use flate2::write::GzEncoder;
 use rustls::RootCertStore;
 use vush_core::plan::{HttpSettings, HttpVersion, ResourceLimits, RetryPolicy};
 use vush_core::protocol::http::{HttpBody, HttpExecutor, HttpHop, HttpRequest, RequestUrl};
-use vush_core::protocol::{FailureKind, FailureStage, JsonValue, Outcome};
+use vush_core::protocol::{FailureKind, FailureStage, JsonText, JsonValue, Outcome};
 use vush_core::runner::{StepPolicy, run_attempt, run_step};
 use vush_http::Executor;
 
@@ -57,10 +57,13 @@ fn requests(base: &str) -> Vec<HttpRequest> {
     let bodies = [
         HttpBody::Text(CANARY.to_owned()),
         HttpBody::Form(pairs(&[("secret", CANARY)])),
-        HttpBody::Json(JsonValue::Object(vec![(
-            "secret".to_owned(),
-            JsonValue::String(CANARY.to_owned()),
-        )])),
+        HttpBody::Json(
+            JsonText::from_value(&JsonValue::Object(vec![(
+                "secret".to_owned(),
+                JsonValue::String(CANARY.to_owned()),
+            )]))
+            .unwrap(),
+        ),
     ];
     let mut all = vec![with_canary(get(url.clone()), None)];
     for body in bodies {
