@@ -4,23 +4,23 @@ use std::fmt;
 
 use crate::plan::JsonNumber;
 
-/// The deepest JSON body an executor sends: 128 levels of arrays and
-/// objects, the outermost counting as one. So `1` nests 0 levels, `[1]`
-/// nests 1, and `[[1]]` nests 2. It is `vush-config`'s own limit of 128
-/// levels for a file, and a body sits inside the file's levels, so no body
-/// from a file reaches it.
+/// The most levels of arrays and objects a [`JsonText`] holds, and so the
+/// most a `json` body may nest: 128, the outermost counting as one. So `1`
+/// nests 0 levels, `[1]` nests 1, and `[[1]]` nests 2. It is `vush-config`'s
+/// own limit of 128 levels for a file, and a body sits inside the file's
+/// levels, so no body from a file reaches it.
 ///
-/// An executor refuses a deeper body before it walks more levels than this,
-/// so walking it can't overflow the stack. Dropping a value still walks
-/// every level it has, wherever it drops, so a caller must bound what it
-/// builds.
+/// [`JsonValue::write_compact`], [`JsonText::from_value`] and
+/// [`WorkloadPlan::new`](crate::plan::WorkloadPlan::new), for a `json` body
+/// template, refuse more. Dropping a [`JsonValue`] still walks every level it
+/// has, wherever it drops, so a caller must bound what it builds.
 pub const MAX_JSON_DEPTH: usize = 128;
 
 /// A JSON value with every template resolved.
 ///
 /// It mirrors `plan::JsonTemplate`, with each template replaced by its
 /// result. An object keeps its members in order, and keeps repeated keys.
-/// An executor sends one nested at most [`MAX_JSON_DEPTH`] levels.
+/// Only one nested at most [`MAX_JSON_DEPTH`] levels can be written as JSON.
 ///
 /// `Debug` shows only the kind of a value and, for a list or an object, how
 /// many members it has: `null`, `<boolean>`, `<number>`, `<string>`,
