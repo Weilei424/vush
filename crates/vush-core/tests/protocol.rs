@@ -15,7 +15,7 @@ use vush_core::protocol::http::{
 };
 use vush_core::protocol::{
     AttemptRecord, BodySizes, ConnectionId, ConnectionSetup, Failure, FailureKind, FailureStage,
-    HopRecord, HopTiming, JsonValue, Outcome, StepRecord,
+    HopRecord, HopTiming, JsonText, JsonValue, Outcome, StepRecord,
 };
 
 const _: () = {
@@ -294,7 +294,7 @@ fn request_debug_hides_every_value() {
         },
     ];
     let bodies = [
-        HttpBody::Json(secret_json()),
+        HttpBody::Json(JsonText::from_value(&secret_json()).unwrap()),
         HttpBody::Text(SECRET.to_string()),
         HttpBody::Form(vec![("password".to_string(), SECRET.to_string())]),
     ];
