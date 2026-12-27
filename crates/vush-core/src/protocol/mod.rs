@@ -22,8 +22,8 @@ mod json;
 mod record;
 
 pub use failure::{Failure, FailureKind, FailureStage};
-pub(crate) use json::escaped_len;
-pub use json::{JsonValue, MAX_JSON_DEPTH, Unencodable};
+pub use json::{JsonText, JsonValue, MAX_JSON_DEPTH, Unencodable};
+pub(crate) use json::{escaped_len, write_string};
 pub use record::{
     AttemptRecord, BodySizes, ConnectionId, ConnectionSetup, HopRecord, HopTiming, Outcome,
     StepRecord,
