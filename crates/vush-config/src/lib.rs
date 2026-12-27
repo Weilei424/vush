@@ -119,6 +119,7 @@ pub fn parse(text: &str, format: Format) -> Result<WorkloadPlan, Vec<ConfigError
                         | PlanErrorKind::PathNeedsBaseUrl
                         | PlanErrorKind::UnknownScenario
                         | PlanErrorKind::NonFiniteNumber
+                        | PlanErrorKind::JsonBodyTooDeep
                         | PlanErrorKind::ControlCharacterInHeader
                         | PlanErrorKind::InvalidHostHeader
                         | PlanErrorKind::ExpectWithoutBody
