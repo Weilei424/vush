@@ -18,8 +18,6 @@ pub(crate) const HEADER_VALUE_CONTROL: &str = "a header value holds a control ch
 pub(crate) const HOST_INVALID: &str = "the Host header isn't a host with an optional port";
 pub(crate) const HOST_REPEATED: &str = "a request can hold only one Host header";
 pub(crate) const TOO_MANY_HEADERS: &str = "the request has too many headers";
-pub(crate) const JSON_NOT_FINITE: &str = "the JSON body holds a number that isn't finite";
-pub(crate) const JSON_TOO_DEEP: &str = "the JSON body is nested deeper than 128 levels";
 pub(crate) const TRACE_CREDENTIALS: &str = "a TRACE request can't send credentials or cookies";
 pub(crate) const TRACE_BODY: &str = "a TRACE request can't have a body";
 pub(crate) const EXPECT_WITHOUT_BODY: &str = "a request without a body can't expect 100-continue";
@@ -31,8 +29,6 @@ pub(crate) const REDIRECT_UNPARSABLE: &str = "the redirect's Location can't be p
 pub(crate) const REDIRECT_NO_HOST: &str = "the redirect's URL has no host";
 pub(crate) const REDIRECT_UNSUPPORTED_SCHEME: &str = "the redirect goes to an unsupported scheme";
 pub(crate) const REDIRECT_CREDENTIALS: &str = "the redirect's URL holds a user name or password";
-pub(crate) const REDIRECT_JSON_TOO_DEEP: &str =
-    "the redirect would keep a JSON body nested deeper than 128 levels";
 
 // `dns`, `connect`, `tls` and `timeout`, from the connector and `classify`.
 pub(crate) const HOST_UNRESOLVED: &str = "the host name didn't resolve";
@@ -69,8 +65,6 @@ pub(crate) const ALL: &[&str] = &[
     HOST_INVALID,
     HOST_REPEATED,
     TOO_MANY_HEADERS,
-    JSON_NOT_FINITE,
-    JSON_TOO_DEEP,
     TRACE_CREDENTIALS,
     TRACE_BODY,
     EXPECT_WITHOUT_BODY,
@@ -80,7 +74,6 @@ pub(crate) const ALL: &[&str] = &[
     REDIRECT_NO_HOST,
     REDIRECT_UNSUPPORTED_SCHEME,
     REDIRECT_CREDENTIALS,
-    REDIRECT_JSON_TOO_DEEP,
     HOST_UNRESOLVED,
     LOOKUPS_FULL,
     CONNECTION_UNREACHABLE,
@@ -113,14 +106,6 @@ mod tests {
             assert!(seen.insert(*text), "duplicate: {text}");
         }
         // Update the count when a text is added to or removed from `ALL`.
-        assert_eq!(ALL.len(), 38);
-    }
-
-    /// The texts for a JSON body nested too deeply name the limit.
-    #[test]
-    fn the_depth_texts_name_the_limit() {
-        let limit = format!(" {} levels", vush_core::protocol::MAX_JSON_DEPTH);
-        assert!(super::JSON_TOO_DEEP.ends_with(&limit));
-        assert!(super::REDIRECT_JSON_TOO_DEEP.ends_with(&limit));
+        assert_eq!(ALL.len(), 35);
     }
 }
