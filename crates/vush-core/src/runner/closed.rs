@@ -198,7 +198,9 @@ impl<E: HttpExecutor, T: Timer> ClosedLoad<E, T> {
     /// returns once the end has passed, or at once for `iterations`, and every
     /// user it started has ended, its `vu_teardown` included. So it can
     /// return up to the longer of an iteration and a `vu_setup`, plus a
-    /// `vu_teardown`, after the end.
+    /// `vu_teardown`, after the end, with the timer waking on time. A hook
+    /// or iteration ends at its limit only once the timer wakes it, so each
+    /// late wake adds its lateness.
     ///
     /// Dropping the future tells every user to stop: each finishes the
     /// `vu_setup` or iteration it is in on its own task, runs `vu_teardown`,
