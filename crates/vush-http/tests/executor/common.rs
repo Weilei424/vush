@@ -2779,10 +2779,26 @@ impl Dropper {
     }
 }
 
+/// The head [`spawn_h1_dropper`] sends before its body.
+const HELD_HEAD: &[u8] = b"HTTP/1.1 200 OK\r\ncontent-length: 67108864\r\n\r\n";
+
 /// Serves HTTP/1.1 in plaintext. Its first connection reads the request and
 /// then stays at `at` until the client closes it. Every later connection
 /// answers `200` with an empty body.
 pub async fn spawn_h1_dropper(at: DropAt) -> Dropper {
+    spawn_h1_holding(at, HELD_HEAD).await
+}
+
+/// Serves like [`spawn_h1_dropper`] at [`DropAt::InBody`], and the head it
+/// holds the first hop in also sets the cookie `held=1`.
+pub async fn spawn_h1_cookie_dropper() -> Dropper {
+    const HEAD: &[u8] =
+        b"HTTP/1.1 200 OK\r\nset-cookie: held=1\r\ncontent-length: 67108864\r\n\r\n";
+    spawn_h1_holding(DropAt::InBody, HEAD).await
+}
+
+/// Serves like [`spawn_h1_dropper`], with `head` as the held head.
+async fn spawn_h1_holding(at: DropAt, head: &'static [u8]) -> Dropper {
     let listener = bind().await;
     let addr = listener.local_addr().unwrap();
     let accepted = Arc::new(AtomicUsize::new(0));
@@ -2795,7 +2811,7 @@ pub async fn spawn_h1_dropper(at: DropAt) -> Dropper {
             count.fetch_add(1, Ordering::SeqCst);
             match first.take() {
                 Some((reached, closed)) => {
-                    tokio::spawn(hold_first(tcp, at, reached, closed));
+                    tokio::spawn(hold_first(tcp, at, head, reached, closed));
                 }
                 None => {
                     tokio::spawn(answer(tcp, b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n"));
@@ -2817,16 +2833,13 @@ pub async fn spawn_h1_dropper(at: DropAt) -> Dropper {
 async fn hold_first(
     stream: TcpStream,
     at: DropAt,
+    head: &[u8],
     reached: oneshot::Sender<()>,
     closed: oneshot::Sender<()>,
 ) {
     read_head(&stream).await;
     if at == DropAt::InBody {
-        write_all(
-            &stream,
-            b"HTTP/1.1 200 OK\r\ncontent-length: 67108864\r\n\r\n",
-        )
-        .await;
+        write_all(&stream, head).await;
         let chunk = [b'x'; FRAME];
         for _ in 0..SENT_BEFORE_REACHED / FRAME {
             write_all(&stream, &chunk).await;
