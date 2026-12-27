@@ -650,8 +650,9 @@ impl PeerLog {
 
 /// Serves like [`spawn_auto`], and logs each request with its connection.
 /// `/set` answers with the cookie `seen=1` and the body `{"token":"t"}`,
-/// `/fill` with the ten cookies `c0=1` to `c9=1`, and any other path with an
-/// empty `200`.
+/// `/login?vu=N` with the user's own cookie `user=N` and body
+/// `{"token":"t-N"}`, `/fill` with the ten cookies `c0=1` to `c9=1`, and any
+/// other path with an empty `200`.
 pub async fn spawn_peer_log() -> PeerLog {
     let seen = Arc::new(Mutex::new(Vec::new()));
     let log = seen.clone();
@@ -661,8 +662,9 @@ pub async fn spawn_peer_log() -> PeerLog {
         while let Ok((tcp, peer)) = listener.accept().await {
             let log = log.clone();
             let handler = boxed(move |request| {
-                log.lock().unwrap().push(Seen::of(&request, peer));
-                let reply = logged_reply(request.uri().path());
+                let seen = Seen::of(&request, peer);
+                let reply = logged_reply(&seen.path, &seen.vu);
+                log.lock().unwrap().push(seen);
                 async move { reply }
             });
             tokio::spawn(serve_auto(TokioIo::new(tcp), handler));
@@ -692,10 +694,15 @@ impl Seen {
     }
 }
 
-/// What [`spawn_peer_log`]'s server answers for `path`.
-fn logged_reply(path: &str) -> Reply {
+/// What [`spawn_peer_log`]'s server answers for `path`, asked by user `vu`.
+fn logged_reply(path: &str, vu: &str) -> Reply {
     match path {
         "/set" => reply(200, &[("set-cookie", "seen=1")], r#"{"token":"t"}"#),
+        "/login" => {
+            let cookie = format!("user={vu}");
+            let body = format!(r#"{{"token":"t-{vu}"}}"#);
+            reply(200, &[("set-cookie", cookie.as_str())], body)
+        }
         "/fill" => {
             let cookies: Vec<String> = (0..10).map(|n| format!("c{n}=1")).collect();
             let headers: Vec<_> = cookies.iter().map(|c| ("set-cookie", c.as_str())).collect();
