@@ -19,8 +19,8 @@ use vush_http::{Executor, Session};
 use crate::common::{
     CountingListener, Echo, LOCALHOST, MIB, NO_DIR, RealClock, ReplyFuture, TIMEOUT, TestCa,
     cookie_then_cut_body, echo, executor, failure, get, header_values, method, pairs, raw_cookie,
-    reply, response, settings, spawn_auto, spawn_gated_h1, spawn_h1, spawn_raw, spawn_tls,
-    trusting, within,
+    reply, response, settings, spawn_auto, spawn_gated_h1, spawn_h1, spawn_h1_cookie_dropper,
+    spawn_raw, spawn_tls, trusting, within,
 };
 
 const H2_AND_H1: &[&[u8]] = &[b"h2", b"http/1.1"];
@@ -460,6 +460,27 @@ async fn a_cookie_from_a_failed_body_is_kept() {
     assert_eq!(failure(&failed).1, FailureStage::Body);
     let hop = go(&executor, &mut session, format!("http://{next}/echo")).await;
     assert_eq!(seen(&hop), ["late=1"]);
+}
+
+/// The session stores a response's cookies as its head arrives, so a hop
+/// dropped while it reads the body has already stored them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hop_dropped_in_its_body_keeps_its_heads_cookies() {
+    let mut dropper = spawn_h1_cookie_dropper().await;
+    let next = spawn_h1(echo).await;
+    let executor = executor(HttpVersion::Http1);
+    let mut session = executor.new_session();
+    let request = get(format!("http://{}/", dropper.addr));
+    let hop = executor.send(&mut session, &request, within(TIMEOUT));
+    // Biased: a hop that has finished always wins, so it fails the test
+    // even when the dropper's signal is ready too.
+    tokio::select! {
+        biased;
+        _ = hop => panic!("the hop finished before the server held it"),
+        () = dropper.reached() => {}
+    }
+    let hop = go(&executor, &mut session, format!("http://{next}/echo")).await;
+    assert_eq!(seen(&hop), ["held=1"]);
 }
 
 #[tokio::test(flavor = "multi_thread")]
