@@ -17,14 +17,14 @@
 //! a whole `${vu.id}` or `${vu.iteration}`, a number of at most 20 bytes: a
 //! `json` body takes it once it is built, and a comparison takes nothing.
 //!
-//! The budget counts JSON as written. A value copied whole into a `json` body
-//! is held as a tree, which can take up to about 16 times its written size.
+//! The budget counts JSON as written, and a `json` body is written as text
+//! while it is filled, so what is counted is what it takes.
 
 use std::borrow::Cow;
 use std::collections::HashSet;
 
 use crate::plan::{JsonNumber, JsonTemplate, MAX_FILLED_SIZE, Template, TemplatePart, VarRef};
-use crate::protocol::{JsonValue, MAX_JSON_DEPTH, escaped_len};
+use crate::protocol::{JsonText, JsonValue, MAX_JSON_DEPTH, escaped_len, write_string};
 
 use super::inputs::{Scopes, Variables, Vu};
 
@@ -54,9 +54,8 @@ pub(super) struct Unset;
 /// `if` one for its `when`. Each piece a template copies or appends is taken
 /// from it first, and a piece that would go over is refused. So what is
 /// filled, with JSON counted as written, never passes [`MAX_FILLED_SIZE`]. A
-/// value copied whole into a `json` body is held as a tree, which can take up
-/// to about 16 times its written size. A whole `${vu.id}` or
-/// `${vu.iteration}`, at most 20 bytes, is built before any take.
+/// whole `${vu.id}` or `${vu.iteration}`, at most 20 bytes, is built before
+/// any take.
 ///
 /// It also remembers which stored values [`typed`] has vetted, so that a
 /// step or an `if` walks each of them once. It must not outlive the stores it
@@ -226,48 +225,45 @@ pub(super) fn url(
     })
 }
 
-/// A `json` body. A string that is exactly one reference becomes the value
-/// itself, with its type, `null` included. Any other string is text. It
-/// recurses once for each list or object of the template, as the plan's own
-/// checks did, so the plan's nesting bound covers it.
+/// A `json` body, written as compact JSON text. A string that is exactly one
+/// reference becomes the value itself, with its type, `null` included. Any
+/// other string is text. It recurses once for each list or object of the
+/// template, which `WorkloadPlan::new` keeps within [`MAX_JSON_DEPTH`].
 ///
 /// A value that would nest the body past [`MAX_JSON_DEPTH`] levels where it
 /// is placed is too deep to send, so a whole reference to one is `Unset`.
-/// It is refused before it is copied, since copying recurses once per
-/// level, and the check walks no more levels than the body has left there.
-/// So the template's levels and the value's together recurse no deeper than
-/// the template alone or [`MAX_JSON_DEPTH`], whichever is deeper.
+/// It is refused before it is written, and the check walks no more levels
+/// than the body has left there.
 ///
-/// The body takes from `budget` the bytes of its compact JSON, the text the
-/// executor sends: its punctuation, keys and literals, a whole reference's
-/// written length before the value is copied, and text at its escaped
-/// length. A whole reference to a value that can't be written as JSON, one
-/// holding a number that isn't finite, is `Unset`.
+/// The body takes from `budget` the bytes it writes: its punctuation, keys
+/// and literals, a whole reference's written length before the value is
+/// written, and text at its escaped length. A whole reference to a value
+/// that can't be written as JSON, one holding a number that isn't finite, is
+/// `Unset`.
 pub(super) fn json(
     template: &JsonTemplate,
     values: &Values<'_>,
     budget: &mut Budget,
-) -> Result<JsonValue, Unset> {
-    json_within(template, values, MAX_JSON_DEPTH, budget)
+) -> Result<JsonText, Unset> {
+    let mut out = String::new();
+    let depth = json_within(template, values, MAX_JSON_DEPTH, budget, &mut out)?;
+    Ok(JsonText::trusted(out, depth))
 }
 
-/// [`json`], with `levels` the lists and objects the body may still nest
-/// where `template` is placed: 0 once the template is [`MAX_JSON_DEPTH`]
-/// levels deep, however much deeper it goes. Lists and objects are built
-/// with plain loops, not `collect`, which in a debug build about doubles
-/// each level's stack frame, so the 1,000 levels `WorkloadPlan::new` is
-/// tested to still render on a 2 MiB stack.
+/// [`json`], appending to `out`, with `levels` the lists and objects the body
+/// may still nest where `template` is placed. It gives how many levels what
+/// it wrote nests.
 fn json_within(
     template: &JsonTemplate,
     values: &Values<'_>,
     levels: usize,
     budget: &mut Budget,
-) -> Result<JsonValue, Unset> {
-    let inner = levels.saturating_sub(1);
-    Ok(match template {
-        JsonTemplate::Null => literal(JsonValue::Null, budget)?,
-        JsonTemplate::Bool(value) => literal(JsonValue::Bool(*value), budget)?,
-        JsonTemplate::Number(number) => literal(JsonValue::Number(*number), budget)?,
+    out: &mut String,
+) -> Result<usize, Unset> {
+    match template {
+        JsonTemplate::Null => literal(&JsonValue::Null, budget, out)?,
+        JsonTemplate::Bool(value) => literal(&JsonValue::Bool(*value), budget, out)?,
+        JsonTemplate::Number(number) => literal(&JsonValue::Number(*number), budget, out)?,
         JsonTemplate::String(template) => match template.parts() {
             [TemplatePart::Var(var)] => {
                 let value = values.get(var)?;
@@ -276,34 +272,50 @@ fn json_within(
                 }
                 take_written(&value, budget)?;
                 #[cfg(test)]
-                note_cloned(&value);
-                value.into_owned()
+                note_copied(&value);
+                write(&value, out);
+                return Ok(value.depth());
             }
             _ => {
                 // Its two quotes.
                 budget.take(2)?;
-                JsonValue::String(text(template, values, Weigh::Escaped, budget)?)
+                write_string(&text(template, values, Weigh::Escaped, budget)?, out);
             }
         },
         JsonTemplate::Array(items) => {
+            let inner = levels.checked_sub(1).ok_or(Unset)?;
             budget.take(punctuation(items.len()))?;
-            let mut out = Vec::with_capacity(items.len());
-            for item in items {
-                out.push(json_within(item, values, inner, budget)?);
+            out.push('[');
+            let mut deepest = 0;
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                deepest = deepest.max(json_within(item, values, inner, budget, out)?);
             }
-            JsonValue::Array(out)
+            out.push(']');
+            return Ok(deepest + 1);
         }
         JsonTemplate::Object(members) => {
+            let inner = levels.checked_sub(1).ok_or(Unset)?;
             budget.take(punctuation(members.len()))?;
-            let mut out = Vec::with_capacity(members.len());
-            for (key, value) in members {
+            out.push('{');
+            let mut deepest = 0;
+            for (i, (key, value)) in members.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
                 // The key, escaped, its two quotes and its colon.
                 budget.take(escaped_len(key).saturating_add(3))?;
-                out.push((key.clone(), json_within(value, values, inner, budget)?));
+                write_string(key, out);
+                out.push(':');
+                deepest = deepest.max(json_within(value, values, inner, budget, out)?);
             }
-            JsonValue::Object(out)
+            out.push('}');
+            return Ok(deepest + 1);
         }
-    })
+    }
+    Ok(0)
 }
 
 #[cfg(test)]
@@ -312,7 +324,7 @@ thread_local! {
     static LONGEST: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// The bytes, as written, of the values whole `json` references have
     /// copied on this thread.
-    static CLONED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static COPIED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// The bytes [`url`] has looked at on this thread, to see whether its
     /// authority has ended.
     static SCANNED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -353,9 +365,9 @@ fn take_scanned() -> usize {
 
 /// Records that a whole `json` reference copies `value`.
 #[cfg(test)]
-fn note_cloned(value: &JsonValue) {
+fn note_copied(value: &JsonValue) {
     let size = value.written_len().expect("a copied value can be written");
-    CLONED.with(|cloned| cloned.set(cloned.get() + size));
+    COPIED.with(|copied| copied.set(copied.get() + size));
 }
 
 /// The longest text [`fill`] has built on this thread since the last call.
@@ -367,15 +379,23 @@ fn take_longest() -> usize {
 /// The bytes whole `json` references have copied on this thread since the
 /// last call.
 #[cfg(test)]
-fn take_cloned() -> u64 {
-    CLONED.with(|cloned| cloned.replace(0))
+fn take_copied() -> u64 {
+    COPIED.with(|copied| copied.replace(0))
 }
 
-/// `value`, a literal of a `json` body, once its written length is taken
-/// from `budget`.
-fn literal(value: JsonValue, budget: &mut Budget) -> Result<JsonValue, Unset> {
-    take_written(&value, budget)?;
-    Ok(value)
+/// Appends `value`, a literal of a `json` body, to `out`, once its written
+/// length is taken from `budget`.
+fn literal(value: &JsonValue, budget: &mut Budget, out: &mut String) -> Result<(), Unset> {
+    take_written(value, budget)?;
+    write(value, out);
+    Ok(())
+}
+
+/// Appends `value`, whose written length has been taken, to `out`.
+fn write(value: &JsonValue, out: &mut String) {
+    value
+        .write_compact(out)
+        .expect("a value with a written length can be written");
 }
 
 /// Takes `value`'s written length from `budget`, and returns that length. A
@@ -496,9 +516,7 @@ fn value_text<'v>(value: &'v JsonValue, budget: &mut Budget) -> Result<(Cow<'v, 
         _ => {
             let held = take_written(value, budget)?;
             let mut text = String::new();
-            value
-                .write_compact(&mut text)
-                .expect("a value with a written length can be written");
+            write(value, &mut text);
             Ok((Cow::Owned(text), held))
         }
     }
@@ -617,6 +635,11 @@ mod tests {
 
     fn tpl(text: &str) -> Template {
         text.parse().unwrap()
+    }
+
+    /// `value` as the text of a `json` body.
+    fn text_of(value: &JsonValue) -> JsonText {
+        JsonText::from_value(value).unwrap()
     }
 
     /// Calls `check` with `pairs` as the user's variables, in user 1's first
@@ -934,7 +957,7 @@ mod tests {
             with_values(&[("x", value)], |values| {
                 assert_eq!(
                     json(&body, values, &mut Budget::new()),
-                    Ok(want),
+                    Ok(text_of(&want)),
                     "{as_text}"
                 );
             });
@@ -942,7 +965,7 @@ mod tests {
         with_values(&[("x", JsonValue::Null)], |values| {
             assert_eq!(
                 json(&whole(), values, &mut Budget::new()),
-                Ok(JsonValue::Null)
+                Ok(text_of(&JsonValue::Null))
             );
             assert_eq!(json(&part(), values, &mut Budget::new()), Err(Unset));
         });
@@ -966,23 +989,17 @@ mod tests {
                     let got = with_user(&user, |values| json(&whole, values, &mut Budget::new()));
                     let value = user.take("x").expect("`x` is set");
                     if kept {
-                        assert_eq!(got.as_ref(), Ok(&value), "{levels} levels");
+                        assert_eq!(got, Ok(text_of(&value)), "{levels} levels");
                     } else {
                         assert_eq!(got, Err(Unset), "{levels} levels");
                     }
                     take_apart(value);
-                    if let Ok(copy) = got {
-                        take_apart(copy);
-                    }
                 }
             })
             .expect("the thread starts")
             .join()
             .expect("no stack overflow");
     }
-
-    /// The nesting `WorkloadPlan::new` documents as tested on a 2 MiB stack.
-    const TESTED_NESTING: usize = 1_000;
 
     /// A whole `"${x}"` inside `levels` one-item lists, built with a loop.
     fn reference_in(levels: usize) -> JsonTemplate {
@@ -1013,7 +1030,7 @@ mod tests {
             let got = with_user(&user, |values| json(&template, values, &mut Budget::new()));
             take_apart(user.take("x").expect("`x` is set"));
             let want = if kept {
-                Ok(deep(MAX_JSON_DEPTH))
+                Ok(text_of(&deep(MAX_JSON_DEPTH)))
             } else {
                 Err(Unset)
             };
@@ -1021,42 +1038,26 @@ mod tests {
         }
     }
 
-    /// Codex's second review. A whole reference inside 1,000 lists, to a
-    /// value nested 128 levels, aborted the process on a 2 MiB stack: the
-    /// template's levels and the value's were walked one on top of the
-    /// other. No level is left there, so the value is refused at its first
-    /// list, and a string is kept. The 1,000-level body is checked and
-    /// taken apart with loops.
     #[test]
-    fn a_whole_reference_deep_in_the_template_holds_on_a_small_stack() {
-        std::thread::Builder::new()
-            .stack_size(2 * 1024 * 1024)
-            .spawn(|| {
-                let template = reference_in(TESTED_NESTING);
-                for (value, kept) in [(deep(MAX_JSON_DEPTH), false), (s("x"), true)] {
-                    let mut user = Variables::new();
-                    user.set("x", value);
-                    let got =
-                        with_user(&user, |values| json(&template, values, &mut Budget::new()));
-                    take_apart(user.take("x").expect("`x` is set"));
-                    let Ok(body) = got else {
-                        assert!(!kept, "a string is kept");
-                        continue;
-                    };
-                    assert!(kept, "a value nested 128 levels is unset");
-                    let (mut at, mut levels) = (&body, 0);
-                    while let JsonValue::Array(items) = at {
-                        assert_eq!(items.len(), 1);
-                        at = &items[0];
-                        levels += 1;
-                    }
-                    assert_eq!((levels, at), (TESTED_NESTING, &s("x")));
-                    take_apart(body);
-                }
-            })
-            .expect("the thread starts")
-            .join()
-            .expect("the checks on the thread pass");
+    fn a_json_body_is_written_as_compact_text() {
+        let string = |text| JsonTemplate::String(tpl(text));
+        let body = JsonTemplate::Object(vec![
+            (
+                "a".to_owned(),
+                JsonTemplate::Array(vec![JsonTemplate::Number(Int(1)), string("x${v}")]),
+            ),
+            ("b".to_owned(), string("${n}")),
+            ("c".to_owned(), JsonTemplate::Null),
+        ]);
+        let want = r#"{"a":[1,"xy"],"b":5,"c":null}"#;
+        let pairs = [("v", s("y")), ("n", JsonValue::Number(Int(5)))];
+        with_values(&pairs, |values| {
+            let written = want.len() as u64;
+            let got = json(&body, values, &mut Budget::of(written)).unwrap();
+            assert_eq!((got.as_str(), got.depth()), (want, 2));
+            let got = json(&body, values, &mut Budget::of(written - 1));
+            assert_eq!(got, Err(Unset));
+        });
     }
 
     #[test]
@@ -1180,8 +1181,7 @@ mod tests {
         with_values(&[("x", s("é\\")), ("list", list_value)], |values| {
             let mut budget = Budget::of(N);
             let built = json(&body, values, &mut budget).expect("every value is set");
-            let mut written = String::new();
-            built.write_compact(&mut written).unwrap();
+            let written = built.as_str();
             assert_eq!(
                 written,
                 r#"{"n":-12,"f":1.5,"b\"":true,"z":null,"l":[18446744073709551615,[],{"k":"v"}],"o":{},"w":["a\"b",1,null],"t":"q\"\né\\","h":"list=[\"a\\\"b\",1,null]"}"#
@@ -1250,14 +1250,14 @@ mod tests {
         let written = r#"["abcd"]"#.len() as u64;
         let whole = JsonTemplate::String(tpl("${x}"));
         with_values(&[("x", value.clone())], |values| {
-            take_cloned();
+            take_copied();
             let got = json(&whole, values, &mut Budget::of(written - 1));
             assert_eq!(got, Err(Unset));
-            assert_eq!(take_cloned(), 0);
+            assert_eq!(take_copied(), 0);
 
             let got = json(&whole, values, &mut Budget::of(written));
-            assert_eq!(got, Ok(value));
-            assert_eq!(take_cloned(), written);
+            assert_eq!(got, Ok(text_of(&value)));
+            assert_eq!(take_copied(), written);
         });
     }
 
@@ -1315,9 +1315,12 @@ mod tests {
             };
             assert_eq!(
                 whole("${vu.id}"),
-                Ok(JsonValue::Number(Int(u32::MAX.into())))
+                Ok(text_of(&JsonValue::Number(Int(u32::MAX.into()))))
             );
-            assert_eq!(whole("${vu.iteration}"), Ok(JsonValue::Number(want)));
+            assert_eq!(
+                whole("${vu.iteration}"),
+                Ok(text_of(&JsonValue::Number(want)))
+            );
         }
     }
 
