@@ -378,7 +378,9 @@ fn json_values_keep_their_type() {
     assert_eq!(requests.len(), 2);
     assert_eq!(
         requests[1].body,
-        Some(HttpBody::Json(JsonValue::Object(sent)))
+        Some(HttpBody::Json(
+            JsonText::from_value(&JsonValue::Object(sent)).unwrap()
+        ))
     );
     assert_eq!(
         failures(&reports),
