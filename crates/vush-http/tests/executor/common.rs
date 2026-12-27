@@ -44,11 +44,11 @@ use vush_core::plan::{
     LoadModel, PlanDraft, RequestStep, RequestTarget, ResourceLimits, Scenario, StatePolicy, Step,
     WorkloadPlan,
 };
-use vush_core::protocol::JsonValue;
 use vush_core::protocol::http::{
     HttpBody, HttpExecutor, HttpHop, HttpRequest, HttpResponse, RequestUrl,
 };
 use vush_core::protocol::{FailureKind, FailureStage};
+use vush_core::protocol::{JsonText, JsonValue};
 use vush_core::runner::Timer;
 use vush_http::Executor;
 
@@ -203,10 +203,11 @@ pub fn get(url: String) -> HttpRequest {
 
 /// `{"a":1}` as a JSON body.
 pub fn json_a_1() -> HttpBody {
-    HttpBody::Json(JsonValue::Object(vec![(
+    let value = JsonValue::Object(vec![(
         "a".to_owned(),
         JsonValue::Number(JsonNumber::Int(1)),
-    )]))
+    )]);
+    HttpBody::Json(JsonText::from_value(&value).unwrap())
 }
 
 /// tokio's clock for core's runner: its now, as a std `Instant`, for the
