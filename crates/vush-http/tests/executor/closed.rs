@@ -375,9 +375,10 @@ scenarios:
     )
 }
 
-/// A plan of 4 users' 3 iterations, each a `/probe`, then a `/had` only when
-/// `token` is set, between a `vu_setup` that sets a cookie and extracts
-/// `token` from `/set`, and a `vu_teardown` that sends `/bye`.
+/// A plan of 4 users' 3 iterations, each a `/probe`, then a `/had/${token}`
+/// only when `token` is set, between a `vu_setup` that logs in at `/login`,
+/// which sets the user's own cookie and gives its own `token`, and a
+/// `vu_teardown` that sends `/bye/${token}`.
 fn logging_in(addr: SocketAddr, state: &str) -> String {
     format!(
         r#"
@@ -394,7 +395,7 @@ scenarios:
     vu_setup:
       - request:
           method: GET
-          url: "http://{addr}/set?vu=${{vu.id}}"
+          url: "http://{addr}/login?vu=${{vu.id}}"
           expect:
             status: 200
           extract:
@@ -410,13 +411,13 @@ scenarios:
           then:
             - request:
                 method: GET
-                url: "http://{addr}/had?vu=${{vu.id}}"
+                url: "http://{addr}/had/${{token}}?vu=${{vu.id}}"
                 expect:
                   status: 200
     vu_teardown:
       - request:
           method: GET
-          url: "http://{addr}/bye?vu=${{vu.id}}"
+          url: "http://{addr}/bye/${{token}}?vu=${{vu.id}}"
           expect:
             status: 200
 "#
@@ -500,8 +501,10 @@ async fn persist_keeps_cookies_and_variables_across_iterations() {
     assert_a_connection_each(&seen, 4, 8);
 }
 
-/// Each user logs in once, in `vu_setup`, and its cookie and token reach every
-/// iteration and its `vu_teardown`, on the one connection of its pool.
+/// Each user logs in once, in `vu_setup`, and its own cookie and token, never
+/// another user's, reach every iteration and its `vu_teardown`, on the one
+/// connection of its pool. A user's requests carry its number in `vu=`, its
+/// token in the path, and the server's cookie for it.
 async fn one_login_each(state: &str) {
     let server = spawn_peer_log().await;
     let yaml = logging_in(server.addr, state);
@@ -509,25 +512,32 @@ async fn one_login_each(state: &str) {
     assert_eq!(run(&yaml).await, all_completed(4, 3));
 
     let seen = server.seen();
-    let mut paths = BTreeMap::<_, Vec<_>>::new();
+    let mut sent = BTreeMap::<_, Vec<_>>::new();
     for request in &seen {
-        paths
-            .entry(request.vu.as_str())
+        sent.entry(request.vu.as_str())
             .or_default()
-            .push(request.path.as_str());
+            .push((request.path.as_str(), request.cookie.as_str()));
     }
-    let expected = [
-        "/set", "/probe", "/had", "/probe", "/had", "/probe", "/had", "/bye",
-    ];
-    assert_eq!(paths.len(), 4, "{seen:?}");
-    assert!(paths.values().all(|sent| sent == &expected), "{seen:?}");
-    let probes = cookies_by_user(&seen, "/probe");
-    assert!(
-        probes.values().all(|sent| sent == &["seen=1"; 3]),
+    assert_eq!(
+        sent.keys().copied().collect::<Vec<_>>(),
+        ["1", "2", "3", "4"],
         "{seen:?}"
     );
-    let byes = cookies_by_user(&seen, "/bye");
-    assert!(byes.values().all(|sent| sent == &["seen=1"]), "{seen:?}");
+    for (vu, sent) in &sent {
+        let (had, bye, cookie) = (
+            format!("/had/t-{vu}"),
+            format!("/bye/t-{vu}"),
+            format!("user={vu}"),
+        );
+        let mut expected = vec![("/login", "")];
+        for _ in 0..3 {
+            expected.extend([("/probe", cookie.as_str()), (had.as_str(), cookie.as_str())]);
+        }
+        expected.push((bye.as_str(), cookie.as_str()));
+        // `assert!`, not `assert_eq!`, so a failure prints no cookie: the
+        // log's `Debug` shows only how many each request sent.
+        assert!(*sent == expected, "user {vu}: {seen:?}");
+    }
     assert_a_connection_each(&seen, 4, 8);
 }
 
