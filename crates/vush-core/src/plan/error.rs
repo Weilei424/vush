@@ -235,6 +235,9 @@ pub enum PlanErrorKind {
     UnknownScenario,
     /// A number in a `json` body or a comparison is NaN or infinite.
     NonFiniteNumber,
+    /// A `json` body nests more than `MAX_JSON_DEPTH` levels of lists and
+    /// objects.
+    JsonBodyTooDeep,
     /// An `extract` name, or a name a reference holds, isn't
     /// `[A-Za-z_][A-Za-z0-9_]*`.
     InvalidVariableName,
@@ -369,6 +372,11 @@ impl fmt::Display for PlanErrorKind {
             Self::UnsupportedMethod => f.write_str("CONNECT isn't supported"),
             Self::UnknownScenario => f.write_str("no scenario has this name"),
             Self::NonFiniteNumber => f.write_str("a number must be finite, not NaN or infinity"),
+            Self::JsonBodyTooDeep => write!(
+                f,
+                "a `json` body nests more than {} levels of lists and objects",
+                crate::protocol::MAX_JSON_DEPTH
+            ),
             Self::TooManyVariables => f.write_str(
                 "a user of this scenario would hold more names than `max_variables` allows",
             ),
