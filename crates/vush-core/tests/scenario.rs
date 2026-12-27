@@ -18,7 +18,7 @@ use vush_core::protocol::http::{
     HttpBody, HttpExecutor, HttpHop, HttpRequest, HttpResponse, RequestUrl, WireVersion,
 };
 use vush_core::protocol::{
-    BodySizes, Failure, FailureKind, FailureStage, HopTiming, JsonValue, Outcome,
+    BodySizes, Failure, FailureKind, FailureStage, HopTiming, JsonText, JsonValue, Outcome,
 };
 use vush_core::runner::{
     FileRunner, HookEnd, Iteration, IterationEnd, LoopEnd, RunnerError, ScenarioRunner, Scopes,
@@ -738,15 +738,18 @@ fn a_request_is_built_from_its_step() {
         url: RequestUrl::Absolute("http://127.0.0.1/p".to_owned()),
         query: vec![("q".to_owned(), "1".to_owned())],
         headers: vec![("X-A".to_owned(), "b".to_owned())],
-        body: Some(HttpBody::Json(JsonValue::Object(vec![(
-            "a".to_owned(),
-            JsonValue::Array(vec![
-                JsonValue::Number(JsonNumber::Int(1)),
-                JsonValue::String("s".to_owned()),
-                JsonValue::Null,
-                JsonValue::Bool(true),
-            ]),
-        )]))),
+        body: Some(HttpBody::Json(
+            JsonText::from_value(&JsonValue::Object(vec![(
+                "a".to_owned(),
+                JsonValue::Array(vec![
+                    JsonValue::Number(JsonNumber::Int(1)),
+                    JsonValue::String("s".to_owned()),
+                    JsonValue::Null,
+                    JsonValue::Bool(true),
+                ]),
+            )]))
+            .unwrap(),
+        )),
     };
     assert_eq!(fake.requests(), [want]);
     assert_eq!(fake.timeouts(), [Duration::from_secs(7)]);
