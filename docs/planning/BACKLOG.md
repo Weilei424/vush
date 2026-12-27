@@ -735,7 +735,7 @@
   - [x] On the wire, with users at once through `ClosedLoad`: one connection per user under `pool: vu`, one HTTP/2 connection under `shared`, scenarios apart under `scenario`, cookies never crossing under all three, and the reset (cookies and variables gone, connections kept, a full jar emptied, `cookies: false`, shared HTTP/2). Schema doc `state` and `pool`; `ARCHITECTURE_NOTES.md` §4.3.
   - [x] Fixes from Codex's review (2026-12-26): the test that two scenarios follow their own `state` builds both in one plan, at indices 0 and 1, so a runner that read the first scenario's `state` for every scenario fails it. The wire tests' request log shows only how many cookies a request sent in its `Debug`, never their names or values, so a failed assertion that prints the log shows no cookie.
   - [x] CI green on all four runners after the user pushes. Run 51979385916 on `2eade39`, 2026-12-26, covering every fix through Codex's review.
-- [x] P4.4 Implement per-VU setup/teardown and cleanup on retirement/scale-down. (design approved 2026-12-26)
+- [x] P4.4 Implement per-VU setup/teardown and cleanup on retirement/scale-down. (design approved 2026-12-26, finished 2026-12-27)
   - From P3.4: `vu_setup` and `vu_teardown` may hold `if`, judged against the user's variables at that moment.
   - From P3.5: number `vu_setup` and `vu_teardown` after a scenario's `teardown`, and run them on the same walk with the user's session and variables.
   - From P3.6: move `examples/shop.yaml`'s login from `steps` into `vu_setup`.
