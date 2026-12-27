@@ -15,6 +15,7 @@ use super::step::{
 use super::template::Template;
 use super::threshold::{BoundOp, Threshold, ThresholdCheck};
 use super::workload::PlanDraft;
+use crate::protocol::MAX_JSON_DEPTH;
 
 use vars::{Place, Writers};
 
@@ -400,6 +401,19 @@ fn check_json(json: &JsonTemplate, at: &At<'_>, scope: Scope<'_>, errors: &mut V
     }
 }
 
+/// Whether `json` nests more than `levels` lists and objects. It recurses
+/// once for each it enters, and enters none past `levels`.
+fn nests_past(json: &JsonTemplate, levels: usize) -> bool {
+    match (json, levels.checked_sub(1)) {
+        (JsonTemplate::Array(_) | JsonTemplate::Object(_), None) => true,
+        (JsonTemplate::Array(items), Some(left)) => items.iter().any(|item| nests_past(item, left)),
+        (JsonTemplate::Object(members), Some(left)) => {
+            members.iter().any(|(_, value)| nests_past(value, left))
+        }
+        _ => false,
+    }
+}
+
 /// Checks one request, whose own place is `at`, in plan order.
 fn check_request(
     request: &RequestStep,
@@ -444,7 +458,12 @@ fn check_request(
         let body_at = at.key(key);
         values::trace_body(&request.method, &body_at, errors);
         match body {
-            Body::Json(json) => check_json(json, &body_at, scope, errors),
+            Body::Json(json) => {
+                if nests_past(json, MAX_JSON_DEPTH) {
+                    push(errors, &body_at, PlanErrorKind::JsonBodyTooDeep);
+                }
+                check_json(json, &body_at, scope, errors);
+            }
             Body::Text(template) => check_template(template, &body_at, scope, errors),
             Body::Form(pairs) => check_pairs(pairs, &body_at, scope, errors),
         }
@@ -1642,6 +1661,27 @@ mod tests {
     }
 
     #[test]
+    fn a_json_body_template_nested_past_128_levels_is_refused() {
+        let with_levels = |levels| {
+            let mut value = JsonTemplate::Number(super::super::value::JsonNumber::Int(1));
+            for _ in 0..levels {
+                value = JsonTemplate::Array(vec![value]);
+            }
+            let mut r = request("POST", url());
+            r.body = Some(Body::Json(value));
+            errors(&one_request(r))
+        };
+        assert_eq!(
+            with_levels(129),
+            [(
+                "scenarios[0].steps[0].request.json".to_string(),
+                PlanErrorKind::JsonBodyTooDeep
+            )]
+        );
+        assert_eq!(with_levels(128), []);
+    }
+
+    #[test]
     fn drafts_nested_to_the_tested_bound_validate_on_a_small_stack() {
         // Each shape ends in a mistake, so the error path runs at full depth.
         fn ifs() -> PlanDraft {
@@ -1687,13 +1727,14 @@ mod tests {
             r.body = Some(Body::Json(value));
             one_request(r)
         }
-        for (name, build) in [
-            ("if", ifs as fn() -> PlanDraft),
-            ("repeat", repeats),
-            ("not", nots),
-            ("json", json),
+        // A `json` body this deep is also too deep a body.
+        for (name, build, count) in [
+            ("if", ifs as fn() -> PlanDraft, 1),
+            ("repeat", repeats, 1),
+            ("not", nots, 1),
+            ("json", json, 2),
         ] {
-            assert_eq!(check_on_a_small_stack(build), 1, "{name}");
+            assert_eq!(check_on_a_small_stack(build), count, "{name}");
         }
     }
 
