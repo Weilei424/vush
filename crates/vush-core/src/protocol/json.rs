@@ -95,6 +95,17 @@ impl JsonValue {
         Ok(count.0)
     }
 
+    /// How many levels of arrays and objects the value nests. It recurses
+    /// once for each, so the value's nesting must be bounded first.
+    pub(crate) fn depth(&self) -> usize {
+        let deepest = match self {
+            JsonValue::Array(items) => items.iter().map(JsonValue::depth).max(),
+            JsonValue::Object(members) => members.iter().map(|(_, item)| item.depth()).max(),
+            _ => return 0,
+        };
+        1 + deepest.unwrap_or(0)
+    }
+
     /// Whether the value nests at most [`MAX_JSON_DEPTH`] levels of arrays
     /// and objects, as [`JsonValue::write_compact`] counts them. It recurses
     /// once for each array or object it enters, and enters none past the
@@ -118,6 +129,54 @@ impl JsonValue {
                 .is_some_and(|inner| members.iter().all(|(_, item)| item.nests_within(inner))),
             _ => true,
         }
+    }
+}
+
+/// One JSON value as compact text, nested at most [`MAX_JSON_DEPTH`] levels,
+/// with no number that isn't finite.
+///
+/// The text holds no whitespace outside its strings. It knows its depth: a
+/// scalar nests 0 levels, `[]` 1 and `[[1]]` 2. Every `JsonText` keeps these
+/// rules, so an executor can send one as it is.
+///
+/// `Debug` shows only the length of the text, since it can come from a
+/// response.
+#[derive(Clone, PartialEq, Eq)]
+pub struct JsonText {
+    text: String,
+    depth: usize,
+}
+
+impl JsonText {
+    /// `value` written as [`JsonValue::write_compact`] writes it, and failing
+    /// as it does.
+    pub fn from_value(value: &JsonValue) -> Result<JsonText, Unencodable> {
+        let mut text = String::new();
+        value.write_compact(&mut text)?;
+        Ok(JsonText::trusted(text, value.depth()))
+    }
+
+    /// The text `text`, which nests `depth` levels. For core's own writers,
+    /// which keep the type's rules.
+    pub(crate) fn trusted(text: String, depth: usize) -> JsonText {
+        debug_assert!(depth <= MAX_JSON_DEPTH);
+        JsonText { text, depth }
+    }
+
+    /// The JSON text.
+    pub fn as_str(&self) -> &str {
+        &self.text
+    }
+
+    /// How many levels of arrays and objects the value nests.
+    pub fn depth(&self) -> usize {
+        self.depth
+    }
+}
+
+impl fmt::Debug for JsonText {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "JsonText(<{} bytes>)", self.text.len())
     }
 }
 
@@ -209,6 +268,11 @@ fn write_within(value: &JsonValue, levels: usize, out: &mut impl Out) -> Result<
     Ok(())
 }
 
+/// Appends `text` to `out` as a JSON string, quoted and escaped.
+pub(crate) fn write_string(text: &str, out: &mut String) {
+    string(text, out);
+}
+
 /// Writes `text` to `out` as a JSON string, quoted.
 fn string(text: &str, out: &mut impl Out) {
     out.push('"');
@@ -267,6 +331,44 @@ mod tests {
                 None => return,
             }
         }
+    }
+
+    fn int(n: i64) -> JsonValue {
+        JsonValue::Number(JsonNumber::Int(n))
+    }
+
+    fn string(text: &str) -> JsonValue {
+        JsonValue::String(text.to_owned())
+    }
+
+    #[test]
+    fn json_text_is_compact_with_its_depth() {
+        let value = JsonValue::Array(vec![
+            JsonValue::Array(vec![int(1)]),
+            JsonValue::Object(vec![("a".into(), JsonValue::Array(vec![string("x")]))]),
+        ]);
+        let text = JsonText::from_value(&value).unwrap();
+        assert_eq!(text.as_str(), r#"[[1],{"a":["x"]}]"#);
+        assert_eq!(text.depth(), 3);
+        assert_eq!(JsonText::from_value(&int(5)).unwrap().depth(), 0);
+    }
+
+    #[test]
+    fn json_text_refuses_what_write_compact_refuses() {
+        let nan = JsonValue::Array(vec![JsonValue::Number(JsonNumber::Float(f64::NAN))]);
+        assert_eq!(JsonText::from_value(&nan), Err(Unencodable::NonFinite));
+        assert_eq!(
+            JsonText::from_value(&nested(129, false)),
+            Err(Unencodable::TooDeep)
+        );
+        let deepest = JsonText::from_value(&nested(128, false)).unwrap();
+        assert_eq!(deepest.depth(), 128);
+    }
+
+    #[test]
+    fn json_text_debug_shows_only_its_length() {
+        let text = JsonText::from_value(&string("CANARY-91")).unwrap();
+        assert_eq!(format!("{text:?}"), "JsonText(<11 bytes>)");
     }
 
     #[test]
