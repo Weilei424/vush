@@ -103,10 +103,13 @@ fn a_reference_works_in_every_place() {
     assert_eq!(requests[1], to_url(HttpBody::Text("u=a b/c".to_owned())));
     assert_eq!(
         requests[2],
-        to_url(HttpBody::Json(JsonValue::Object(vec![
-            ("id".to_owned(), JsonValue::Number(JsonNumber::Int(3))),
-            ("n".to_owned(), JsonValue::Number(JsonNumber::Int(5))),
-        ])))
+        to_url(HttpBody::Json(
+            JsonText::from_value(&JsonValue::Object(vec![
+                ("id".to_owned(), JsonValue::Number(JsonNumber::Int(3))),
+                ("n".to_owned(), JsonValue::Number(JsonNumber::Int(5))),
+            ]))
+            .unwrap()
+        ))
     );
 }
 
