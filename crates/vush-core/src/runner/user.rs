@@ -161,9 +161,10 @@ impl<S> User<S> {
     ///   reports nothing.
     /// - **Reports.** `sink` gets one for each request step that started,
     ///   numbered as [`ScenarioRunner::path`] spells it.
-    /// - **Cancelling.** As for a scenario hook: dropping the future drops the
-    ///   step in progress without a report and changes no value, and the
-    ///   user's session stays usable.
+    /// - **Cancelling.** Dropping the future drops the step in progress
+    ///   without a report, and changes no variable. The user's session stays
+    ///   usable, and keeps what the executor had already stored in it, such
+    ///   as the cookies of a response whose head had arrived.
     /// - **Threads.** The future is `Send` when `sink` is `Send`.
     pub async fn run_vu_setup<E: HttpExecutor<Session = S>, T: Timer, K: StepSink>(
         &mut self,
