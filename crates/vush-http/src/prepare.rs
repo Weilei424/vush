@@ -10,7 +10,7 @@ use vush_core::plan::{
     MAX_REQUEST_HEADERS, expects_100_continue, has_http_scheme_prefix, is_host_and_port,
 };
 use vush_core::protocol::http::{HttpBody, HttpRequest, RequestUrl};
-use vush_core::protocol::{Failure, FailureKind, FailureStage, Unencodable};
+use vush_core::protocol::{Failure, FailureKind, FailureStage};
 
 use crate::cookie::Target;
 use crate::text;
@@ -220,9 +220,6 @@ fn is_credential(name: &HeaderName) -> bool {
 /// `Cookie`, in any letter case, or have a body, as RFC 9110 §9.3.8 asks.
 /// `vush validate` checks the same rules.
 ///
-/// A JSON body nested deeper than [`MAX_JSON_DEPTH`] levels is invalid. Its
-/// encoding stops at the limit, so no body makes it recurse past that.
-///
 /// A request whose encoded body is empty can't set an `Expect` value that
 /// holds a `100-continue` expectation, in any letter case of the name, as
 /// RFC 9110 §10.1.1 asks. `vush validate` checks a literal value against a
@@ -235,8 +232,6 @@ fn is_credential(name: &HeaderName) -> bool {
 /// compression table, which every user of a shared pool writes through. h2
 /// keeps `Authorization` and `Cookie` out by name, but not
 /// `Proxy-Authorization`. HTTP/1.1 ignores the mark.
-///
-/// [`MAX_JSON_DEPTH`]: vush_core::protocol::MAX_JSON_DEPTH
 pub(crate) fn prepare(request: &HttpRequest) -> Result<Prepared, Failure> {
     let url = request_url(request)?;
     if request.method.as_str() == "CONNECT" {
@@ -281,16 +276,7 @@ pub(crate) fn prepare(request: &HttpRequest) -> Result<Prepared, Failure> {
     }
     let (body, content_type) = match &request.body {
         None => (Vec::new(), None),
-        Some(HttpBody::Json(value)) => {
-            let mut out = String::new();
-            value.write_compact(&mut out).map_err(|problem| {
-                invalid(match problem {
-                    Unencodable::NonFinite => text::JSON_NOT_FINITE,
-                    Unencodable::TooDeep => text::JSON_TOO_DEEP,
-                })
-            })?;
-            (out.into_bytes(), Some("application/json"))
-        }
+        Some(HttpBody::Json(json)) => (json.as_str().as_bytes().to_vec(), Some("application/json")),
         Some(HttpBody::Text(text)) => (text.as_bytes().to_vec(), Some("text/plain; charset=utf-8")),
         Some(HttpBody::Form(fields)) => (
             url::form_urlencoded::Serializer::new(String::new())
@@ -386,7 +372,7 @@ mod tests {
     use super::*;
     use std::fmt::Write as _;
     use vush_core::plan::{JsonNumber, MAX_HEADER_NAME_BYTES};
-    use vush_core::protocol::JsonValue;
+    use vush_core::protocol::{JsonText, JsonValue};
 
     const TOKEN: &str =
         "!#$%&'*+-.^_`|~0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
@@ -621,10 +607,7 @@ mod tests {
     #[test]
     fn default_headers_follow_the_body() {
         let bodies = [
-            (
-                Some(HttpBody::Json(JsonValue::Null)),
-                Some("application/json"),
-            ),
+            (Some(json(JsonValue::Null)), Some("application/json")),
             (
                 Some(HttpBody::Form(vec![])),
                 Some("application/x-www-form-urlencoded"),
@@ -1038,7 +1021,7 @@ mod tests {
     #[test]
     fn vush_added_headers_never_count_toward_the_cap() {
         let mut r = with_names(&distinct_names(MAX_REQUEST_HEADERS));
-        r.body = Some(HttpBody::Json(JsonValue::Null));
+        r.body = Some(json(JsonValue::Null));
         let mut p = prepare(&r).unwrap();
         assert_eq!(add_cookies(&mut p, b"c=1"), Ok(()));
         add_accept_encoding(&mut p);
@@ -1191,6 +1174,11 @@ mod tests {
         );
     }
 
+    /// `value` as a JSON body.
+    fn json(value: JsonValue) -> HttpBody {
+        HttpBody::Json(JsonText::from_value(&value).unwrap())
+    }
+
     fn trace(headers: &[(&str, &str)], body: Option<HttpBody>) -> HttpRequest {
         let mut r = with_headers(headers);
         r.method = "TRACE".parse().unwrap();
@@ -1201,7 +1189,7 @@ mod tests {
     /// One body of each kind.
     fn bodies() -> [HttpBody; 3] {
         [
-            HttpBody::Json(JsonValue::Bool(true)),
+            json(JsonValue::Bool(true)),
             HttpBody::Text("x".into()),
             HttpBody::Form(pairs(&[("a", "1")])),
         ]
@@ -1289,7 +1277,7 @@ mod tests {
         }
         // With content, or with another expectation, it passes.
         let mut with_content = bodies().to_vec();
-        with_content.push(HttpBody::Json(JsonValue::String(String::new())));
+        with_content.push(json(JsonValue::String(String::new())));
         for body in with_content {
             let mut r = with_headers(&[("Expect", "100-continue")]);
             r.method = "POST".parse().unwrap();
@@ -1325,56 +1313,13 @@ mod tests {
             "k".into(),
             JsonValue::Number(JsonNumber::UInt(u64::MAX)),
         )]);
-        let mut want = String::new();
-        value.write_compact(&mut want).unwrap();
+        let text = JsonText::from_value(&value).unwrap();
         let mut r = absolute("https://h/");
-        r.body = Some(HttpBody::Json(value));
-        assert_eq!(prepare(&r).unwrap().body.as_ref(), want.as_bytes());
+        r.body = Some(HttpBody::Json(text.clone()));
+        assert_eq!(prepare(&r).unwrap().body.as_ref(), text.as_str().as_bytes());
 
         r.body = Some(HttpBody::Text("héllo".into()));
         assert_eq!(prepare(&r).unwrap().body.as_ref(), "héllo".as_bytes());
         assert!(prepare(&absolute("https://h/")).unwrap().body.is_empty());
-    }
-
-    #[test]
-    fn a_json_body_with_a_non_finite_number_is_invalid() {
-        for n in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
-            let mut r = absolute("https://h/");
-            r.body = Some(HttpBody::Json(JsonValue::Array(vec![JsonValue::Object(
-                vec![("k".into(), JsonValue::Number(JsonNumber::Float(n)))],
-            )])));
-            assert_eq!(
-                prepare(&r).err().unwrap(),
-                invalid("the JSON body holds a number that isn't finite"),
-                "{n}"
-            );
-        }
-    }
-
-    /// Ruling R97. A JSON body nests up to 128 levels: one more is invalid,
-    /// and so is one far deeper, which fails at the limit without walking
-    /// its levels. A NaN that comes first in the body fails first.
-    #[test]
-    fn a_json_body_nested_deeper_than_128_levels_is_invalid() {
-        let too_deep = invalid("the JSON body is nested deeper than 128 levels");
-        let mut r = absolute("https://h/");
-        r.body = Some(HttpBody::Json(crate::json::nested(128, false)));
-        assert_eq!(prepare(&r).unwrap().body.len(), 128 * 2 + 1);
-        for levels in [129, 100_000] {
-            r.body = Some(HttpBody::Json(crate::json::nested(levels, true)));
-            assert_eq!(prepare(&r).err().unwrap(), too_deep, "{levels}");
-            if let Some(HttpBody::Json(value)) = r.body.take() {
-                crate::json::take_apart(value);
-            }
-        }
-
-        r.body = Some(HttpBody::Json(JsonValue::Array(vec![
-            JsonValue::Number(JsonNumber::Float(f64::NAN)),
-            crate::json::nested(129, false),
-        ])));
-        assert_eq!(
-            prepare(&r).err().unwrap(),
-            invalid("the JSON body holds a number that isn't finite")
-        );
     }
 }
