@@ -51,12 +51,6 @@ use crate::protocol::http::{HttpHop, HttpRequest, HttpResponse};
 /// 3. **No panics on input.** Nothing a server or the network does, and
 ///    nothing in a request (for example a header value holding `\r\n`), makes
 ///    `send` or `follow` panic. Every problem comes back as a [`Failure`].
-///    Neither walks a JSON body more than
-///    [`MAX_JSON_DEPTH`](crate::protocol::MAX_JSON_DEPTH) levels deep:
-///    `send` refuses a deeper one as `invalid_request` in `prepare`, and
-///    `follow` refuses to keep one on a redirect as `invalid_redirect`.
-///    Dropping a value still walks all its levels, so callers must bound the
-///    bodies they build, or the stack can overflow wherever one drops.
 /// 4. **Cancel by drop.** Dropping the future cancels the hop, and the
 ///    executor and the session stay usable. What the hop had already stored
 ///    in the session stays, such as the cookies of a head that had arrived.
