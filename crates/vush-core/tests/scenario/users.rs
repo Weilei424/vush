@@ -938,6 +938,38 @@ fn a_teardown_after_a_failed_setup_reads_what_the_setup_left() {
     }
 }
 
+/// Dropping a user's hook drops the step it is in, which then extracts
+/// nothing, but what the executor already changed in the session stays, as a
+/// response's cookies do once its head has arrived. `Counting` changes the
+/// session as `send` starts.
+#[test]
+fn a_cancelled_vu_setup_keeps_its_session_changes_and_sets_no_variable() {
+    let guarded = Step::If(IfStep {
+        when: Condition::Compare {
+            var: "token".parse().unwrap(),
+            op: Comparison::Exists(true),
+        },
+        then: vec![get("/had")],
+        otherwise: vec![get("/bye")],
+    });
+    let runner = runner_of(hooked(vec![logs_in()], vec![get("/a")], vec![guarded]));
+    let counting = Counting::new(vec![Reply::Stall, ok(200, Duration::ZERO)]);
+    let timer = counting.fake.timer();
+    let empty = Variables::new();
+    let shared = shared(&runner, &counting, &timer, &empty);
+    let mut user = User::new(n(1), 5);
+    let mut sink = |_: StepReport| {};
+    let mut future = Box::pin(user.run_vu_setup(&shared, &mut sink));
+    let poll = future
+        .as_mut()
+        .poll(&mut Context::from_waker(Waker::noop()));
+    assert!(poll.is_pending());
+    drop(future);
+    assert_eq!(tear_down(&mut user, &shared), HookEnd::Completed);
+    assert_eq!(counting.fake.paths(), ["/login", "/bye"]);
+    assert_eq!(counting.seen(), [5, 6]);
+}
+
 #[test]
 fn empty_hooks_complete_at_once() {
     let runner = runner(vec![get("/a")]);
