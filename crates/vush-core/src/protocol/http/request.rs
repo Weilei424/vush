@@ -1,7 +1,8 @@
 //! The HTTP request that core resolves and hands to an executor.
 //!
-//! Everything in it is resolved: no template is left. Query pairs, form pairs
-//! and a JSON body are not encoded yet, and the executor encodes them. A URL,
+//! Everything in it is resolved: no template is left. Query pairs and form
+//! pairs are not encoded yet, and the executor encodes them. A JSON body is
+//! already text, a [`JsonText`](crate::protocol::JsonText). A URL,
 //! whether `Absolute` or `Joined`'s base and path, is used as given: the
 //! values of its `${...}` references are already in it. In a `path`, each is
 //! percent-encoded unless it starts the template. In a `url` or `base_url`,
@@ -10,13 +11,13 @@
 //! anything is sent.
 //!
 //! `Debug` never shows a URL or any part of one, a header, query or form
-//! value, a JSON string or number, or body bytes. It shows the method, names
+//! value, or body bytes, JSON text included. It shows the method, names
 //! (through `{:?}`, so control characters are escaped), and byte sizes.
 
 use std::fmt;
 
 use crate::plan::HttpMethod;
-use crate::protocol::JsonValue;
+use crate::protocol::JsonText;
 
 /// One resolved HTTP request.
 #[derive(Clone, PartialEq)]
@@ -54,10 +55,8 @@ pub enum RequestUrl {
 /// A resolved request body.
 #[derive(Clone, PartialEq)]
 pub enum HttpBody {
-    /// A JSON value, which the executor serializes. One nested deeper than
-    /// [`MAX_JSON_DEPTH`](crate::protocol::MAX_JSON_DEPTH) fails `send` as
-    /// `invalid_request`.
-    Json(JsonValue),
+    /// JSON text, sent as it is.
+    Json(JsonText),
     /// Text, sent as it is.
     Text(String),
     /// Form fields. Resolved, not encoded. The executor encodes them.
@@ -104,7 +103,7 @@ impl fmt::Debug for RequestUrl {
 impl fmt::Debug for HttpBody {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Json(value) => f.debug_tuple("Json").field(value).finish(),
+            Self::Json(text) => f.debug_tuple("Json").field(text).finish(),
             Self::Text(text) => write!(f, "Text(<{} bytes>)", text.len()),
             Self::Form(fields) => f.debug_tuple("Form").field(&Names(fields)).finish(),
         }
