@@ -8,10 +8,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use vush_core::plan::{
-    HttpSettings, HttpVersion, JsonNumber, MAX_DURATION, MAX_REQUEST_HEADERS, ResourceLimits,
+    HttpSettings, HttpVersion, MAX_DURATION, MAX_REQUEST_HEADERS, ResourceLimits,
 };
 use vush_core::protocol::http::{HttpBody, HttpExecutor, HttpRequest};
-use vush_core::protocol::{Failure, FailureKind, FailureStage, JsonValue};
+use vush_core::protocol::{Failure, FailureKind, FailureStage, JsonText, JsonValue};
 use vush_http::{Executor, Session};
 
 use crate::common::{
@@ -854,105 +854,6 @@ async fn invalid_requests_send_nothing() {
     assert_eq!(listener.accepted().await, 0);
 }
 
-/// JSON has no NaN or infinity, so a body holding one fails before any
-/// connection, wherever in the body it sits.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_json_body_with_a_non_finite_number_sends_nothing() {
-    let listener = CountingListener::bind().await;
-    let executor = executor(HttpVersion::Auto);
-    for n in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
-        let mut request = get(format!("http://{}/", listener.addr));
-        request.method = method("POST");
-        request.body = Some(HttpBody::Json(JsonValue::Object(vec![(
-            "n".to_owned(),
-            JsonValue::Array(vec![JsonValue::Number(JsonNumber::Float(n))]),
-        )])));
-        let hop = send(&executor, &request).await;
-        assert_eq!(
-            failure(&hop),
-            (FailureKind::InvalidRequest, FailureStage::Prepare),
-            "{n}"
-        );
-        let message = hop.outcome.as_ref().err().map(|failure| failure.message);
-        assert_eq!(
-            message,
-            Some("the JSON body holds a number that isn't finite")
-        );
-        assert_eq!(hop.sizes.sent, 0);
-        assert_eq!(hop.connection, None);
-    }
-    assert_eq!(listener.accepted().await, 0);
-}
-
-/// `1` inside `levels` arrays, built with a loop.
-fn nested(levels: usize) -> JsonValue {
-    let mut value = JsonValue::Number(JsonNumber::Int(1));
-    for _ in 0..levels {
-        value = JsonValue::Array(vec![value]);
-    }
-    value
-}
-
-/// Drops the JSON body of `request`, which [`nested`] built, one level at a
-/// time, with a loop, since dropping it whole recurses once per level.
-fn take_apart(request: &mut HttpRequest) {
-    let Some(HttpBody::Json(mut value)) = request.body.take() else {
-        return;
-    };
-    while let JsonValue::Array(items) = &mut value {
-        let Some(inner) = items.pop() else {
-            return;
-        };
-        value = inner;
-    }
-}
-
-/// Ruling R97. A JSON body nested 128 levels, the most an executor sends,
-/// arrives whole.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_json_body_nested_128_levels_is_sent_whole() {
-    let addr = spawn_auto(echo).await;
-    let mut request = get(format!("http://{addr}/"));
-    request.method = method("POST");
-    request.body = Some(HttpBody::Json(nested(128)));
-    let seen = Echo::of(&send(&executor(HttpVersion::Auto), &request).await);
-    assert_eq!(
-        seen.body,
-        format!("{}1{}", "[".repeat(128), "]".repeat(128)).as_bytes()
-    );
-}
-
-/// Ruling R97. A JSON body nested deeper than 128 levels fails as
-/// `invalid_request` in `prepare`, with its own text, before any connection.
-/// One 100,000 levels deep fails the same way: the executor stops at the
-/// limit, so it never recurses through all its levels, and the stack holds.
-/// The test builds it and takes it apart with loops, since its own drop would
-/// recurse too.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_json_body_nested_deeper_than_128_levels_sends_nothing() {
-    let listener = CountingListener::bind().await;
-    let executor = executor(HttpVersion::Auto);
-    for levels in [129, 100_000] {
-        let mut request = get(format!("http://{}/", listener.addr));
-        request.method = method("POST");
-        request.body = Some(HttpBody::Json(nested(levels)));
-        let hop = send(&executor, &request).await;
-        take_apart(&mut request);
-        assert_eq!(
-            hop.outcome.err(),
-            Some(Failure {
-                kind: FailureKind::InvalidRequest,
-                stage: FailureStage::Prepare,
-                message: "the JSON body is nested deeper than 128 levels",
-            }),
-            "{levels}"
-        );
-        assert_eq!(hop.sizes.sent, 0, "{levels}");
-        assert_eq!(hop.connection, None, "{levels}");
-    }
-    assert_eq!(listener.accepted().await, 0);
-}
-
 /// RFC 9110 §9.3.8: a `TRACE` request carries no credentials, cookies or
 /// content. On each transport, one that sets `Authorization`,
 /// `Proxy-Authorization` or `Cookie`, in any letter case, or has a body of
@@ -981,7 +882,12 @@ async fn a_trace_with_credentials_or_a_body_sends_nothing() {
         (trace(&[], Some(HttpBody::Text("x".to_owned()))), BODY),
         (trace(&[], Some(HttpBody::Form(pairs(&[("a", "1")])))), BODY),
         (
-            trace(&[], Some(HttpBody::Json(JsonValue::Bool(true)))),
+            trace(
+                &[],
+                Some(HttpBody::Json(
+                    JsonText::from_value(&JsonValue::Bool(true)).unwrap(),
+                )),
+            ),
             BODY,
         ),
     ];
@@ -1124,14 +1030,12 @@ async fn a_prepare_that_uses_up_the_timeout_fails_in_prepare() {
     assert_eq!(hop.sizes.sent, 0);
     assert_eq!(hop.connection, None);
 
-    // A request that fails its checks says so and sends nothing. The JSON
-    // body's NaN is found only after its 4 MiB string is encoded.
+    // A request that fails its checks says so and sends nothing. A JSON body
+    // is no longer encoded in `prepare`, so the late check is an
+    // `Expect: 100-continue` with no body, refused once the body is built.
     let mut late = get(format!("http://{}/", listener.addr));
     late.method = method("POST");
-    late.body = Some(HttpBody::Json(JsonValue::Array(vec![
-        JsonValue::String("x".repeat(4 * MIB as usize)),
-        JsonValue::Number(JsonNumber::Float(f64::NAN)),
-    ])));
+    late.headers = pairs(&[("Expect", "100-continue")]);
     let hop = send_within(&executor, &late, TIMEOUT).await;
     assert_eq!(
         failure(&hop),
@@ -1140,7 +1044,7 @@ async fn a_prepare_that_uses_up_the_timeout_fails_in_prepare() {
     let message = hop.outcome.as_ref().err().map(|failure| failure.message);
     assert_eq!(
         message,
-        Some("the JSON body holds a number that isn't finite")
+        Some("a request without a body can't expect 100-continue")
     );
     assert_eq!(hop.sizes.sent, 0);
 
