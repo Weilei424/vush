@@ -58,7 +58,8 @@ use crate::protocol::http::{HttpHop, HttpRequest, HttpResponse};
 ///    Dropping a value still walks all its levels, so callers must bound the
 ///    bodies they build, or the stack can overflow wherever one drops.
 /// 4. **Cancel by drop.** Dropping the future cancels the hop, and the
-///    executor and the session stay usable.
+///    executor and the session stay usable. What the hop had already stored
+///    in the session stays, such as the cookies of a head that had arrived.
 /// 5. **No per-user state in the executor.** Cookies and anything else per
 ///    user live in the session. `send` stores every `Set-Cookie` from the
 ///    response in the session, including on a `3xx`. Under `cookies: false`,
