@@ -235,8 +235,10 @@ async fn run_shop(case: Case) -> Run {
     let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/shop.yaml");
     let plan = Arc::new(vush_config::load(&file).expect("the shop example loads"));
     let mut env = Variables::new();
-    env.set("SHOP_URL", JsonValue::String(format!("http://{addr}")));
-    env.set("SHOP_PASSWORD", JsonValue::String("pw".to_owned()));
+    env.set("SHOP_URL", JsonValue::String(format!("http://{addr}")))
+        .unwrap();
+    env.set("SHOP_PASSWORD", JsonValue::String("pw".to_owned()))
+        .unwrap();
     let executors =
         Executors::with_roots(&plan, Path::new(NO_DIR), RootCertStore::empty()).unwrap();
 
