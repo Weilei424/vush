@@ -263,15 +263,13 @@ fn json_within(
                     out.push_str(text);
                     return Ok(stored.depth());
                 }
+                // Always a scalar, so it nests nothing.
                 Got::Value(value) => {
-                    if !value.nests_within(levels) {
-                        return Err(Unset);
-                    }
                     take_written(&value, budget)?;
                     #[cfg(test)]
                     note_copied(value.written_len().expect("a copied value can be written"));
                     write(&value, out);
-                    return Ok(value.depth());
+                    return Ok(0);
                 }
             },
             _ => {
