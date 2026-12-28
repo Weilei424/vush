@@ -9,14 +9,11 @@ use std::fmt;
 pub enum StepFailure {
     /// A `${...}` or a `when`'s `var` reads a name that has no value. A value
     /// with no text form, such as `null` used as text, fails the same way,
-    /// and so does a value too deep to send: one nested past
-    /// [`MAX_JSON_DEPTH`](crate::protocol::MAX_JSON_DEPTH) levels, which only
-    /// a library caller can set, or one that would nest a `json` body past
-    /// that many levels where it is placed. In a check's or a `when`'s
-    /// `equals` or `not_equals`, so does a whole `${...}` whose value is
-    /// nested past that many levels or holds a number that isn't finite.
-    /// So does a step whose request and checks together would fill in more
-    /// than [`MAX_FILLED_SIZE`](crate::plan::MAX_FILLED_SIZE) from their
+    /// and so does a value too deep to send: one that would nest a `json`
+    /// body past [`MAX_JSON_DEPTH`](crate::protocol::MAX_JSON_DEPTH) levels
+    /// where it is placed. So does a step whose request and checks together
+    /// would fill in more than
+    /// [`MAX_FILLED_SIZE`](crate::plan::MAX_FILLED_SIZE) from their
     /// templates. Nothing is sent.
     ///
     /// In a `when`, only `exists` can judge a `var` with no value: any other
