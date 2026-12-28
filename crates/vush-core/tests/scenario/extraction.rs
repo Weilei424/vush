@@ -101,7 +101,7 @@ fn a_header_is_kept_for_later_steps() {
     assert_eq!(failures(&reports), [None, None]);
     assert_eq!(end, IterationEnd::Completed);
     assert_eq!(authorizations(&fake), ["Bearer first"]);
-    assert_eq!(user.variables.get("t"), Some(&s("first")));
+    assert_eq!(user.variables.get("t"), Some(Stored::Scalar(&s("first"))));
 }
 
 #[test]
@@ -127,7 +127,7 @@ fn a_header_that_cant_be_kept_fails_the_step() {
     let (end, reports) = run_first(&runner, &fake, &fake.timer(), &mut user);
     assert_eq!(failures(&reports), [None]);
     assert_eq!(end, IterationEnd::Completed);
-    assert_eq!(user.variables.get("t"), Some(&s("")));
+    assert_eq!(user.variables.get("t"), Some(Stored::Scalar(&s(""))));
 }
 
 #[test]
@@ -144,7 +144,11 @@ fn a_header_at_the_size_limit_is_kept() {
         let mut user = user(&[("t", s("old"))]);
         let (_, reports) = run_first(&runner, &fake, &fake.timer(), &mut user);
         assert_eq!(failures(&reports), [failure], "{sent}");
-        assert_eq!(user.variables.get("t"), kept.as_ref(), "{sent}");
+        assert_eq!(
+            user.variables.get("t"),
+            kept.as_ref().map(Stored::Scalar),
+            "{sent}"
+        );
     }
 }
 
@@ -214,7 +218,7 @@ fn a_step_that_never_started_changes_nothing() {
     let (end, reports) = run_first(&runner, &fake, &fake.timer(), &mut user);
     assert!(reports.is_empty());
     assert_eq!(ending(end), Some((0, StepFailure::Deadline)));
-    assert_eq!(user.variables.get("t"), Some(&s("old")));
+    assert_eq!(user.variables.get("t"), Some(Stored::Scalar(&s("old"))));
 }
 
 #[test]
@@ -249,7 +253,11 @@ fn only_the_last_attempt_is_read() {
         let (_, reports) = run_first(&runner, &fake, &fake.timer(), &mut user);
         assert_eq!(outcomes(&reports[0]).len(), 2, "{label}");
         assert_eq!(failures(&reports), [failure], "{label}");
-        assert_eq!(user.variables.get("t"), kept.as_ref(), "{label}");
+        assert_eq!(
+            user.variables.get("t"),
+            kept.as_ref().map(Stored::Scalar),
+            "{label}"
+        );
     }
 }
 
@@ -286,7 +294,11 @@ fn a_dropped_response_has_nothing_to_extract() {
         );
         assert_eq!(failures(&reports), [failure], "{label}");
         assert_eq!(ending(end), Some((0, StepFailure::Deadline)), "{label}");
-        assert_eq!(user.variables.get("t"), kept.as_ref(), "{label}");
+        assert_eq!(
+            user.variables.get("t"),
+            kept.as_ref().map(Stored::Scalar),
+            "{label}"
+        );
     }
 }
 
@@ -300,7 +312,7 @@ fn a_variable_lasts_into_the_next_iteration() {
         assert_eq!(end, IterationEnd::Completed);
         assert_eq!(authorizations(&fake), [sent]);
     }
-    assert_eq!(user.variables.get("t"), Some(&s("two")));
+    assert_eq!(user.variables.get("t"), Some(Stored::Scalar(&s("two"))));
 }
 
 #[test]
@@ -345,7 +357,7 @@ fn dropping_an_iteration_changes_no_variable() {
     assert!(poll.is_pending());
     drop(future);
     assert_eq!(fake.paths(), ["/a", "/b"]);
-    assert_eq!(user.variables.get("t"), Some(&s("old")));
+    assert_eq!(user.variables.get("t"), Some(Stored::Scalar(&s("old"))));
 }
 
 #[test]
@@ -477,7 +489,11 @@ fn an_encoded_body_fails_json_extraction_only() {
         let mut user = user(&[("a", s("old"))]);
         let (_, reports) = run_first(&runner, &fake, &fake.timer(), &mut user);
         assert_eq!(failures(&reports), [failure], "{case}");
-        assert_eq!(user.variables.get("a"), kept.as_ref(), "{case}");
+        assert_eq!(
+            user.variables.get("a"),
+            kept.as_ref().map(Stored::Scalar),
+            "{case}"
+        );
     }
 }
 
@@ -501,15 +517,23 @@ fn a_step_can_extract_from_both() {
 
 #[test]
 fn a_json_value_at_the_size_limit_is_kept() {
-    let one = JsonValue::Object(vec![(
+    // Kept as the server spelled it, with no whitespace between tokens.
+    let one = JsonText::from_value(&JsonValue::Object(vec![(
         "a".to_owned(),
         JsonValue::Number(JsonNumber::Int(1)),
-    )]);
+    )]))
+    .unwrap();
+    let text = s("abcdefgh");
     // The scenario's limit is 8 bytes.
     let rows = [
-        ("$", r#"{"a": 1}"#, None, Some(one)),
+        ("$", r#"{"a": 1}"#, None, Some(Stored::Text(&one))),
         ("$", r#"{"a": 10}"#, Some(StepFailure::Extract), None),
-        ("$.s", r#"{"s": "abcdefgh"}"#, None, Some(s("abcdefgh"))),
+        (
+            "$.s",
+            r#"{"s": "abcdefgh"}"#,
+            None,
+            Some(Stored::Scalar(&text)),
+        ),
         (
             "$.s",
             r#"{"s": "abcdefghi"}"#,
@@ -525,7 +549,7 @@ fn a_json_value_at_the_size_limit_is_kept() {
         let mut user = user(&[("t", s("old"))]);
         let (_, reports) = run_first(&runner, &fake, &fake.timer(), &mut user);
         assert_eq!(failures(&reports), [failure], "{body} at {at}");
-        assert_eq!(user.variables.get("t"), kept.as_ref(), "{body} at {at}");
+        assert_eq!(user.variables.get("t"), kept, "{body} at {at}");
     }
 }
 
