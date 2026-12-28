@@ -4,34 +4,41 @@
 //! parts. One pass checks the whole body and notes only where each wanted
 //! value starts and ends. Then each of those values is built from its own
 //! text, as far as its path's [`Want`] asks. An extraction keeps a value
-//! only when it is small enough. A check copies a null, boolean, number or
-//! string whatever its size, which the body bounds, but of a list or object
-//! learns only the kind, unless it compares one in full, and then only
-//! within a size limit. So no list or object is copied past a limit,
-//! however large the body.
+//! only when it is small enough, and keeps a list or object as text: a copy
+//! of the body's own text of it, with no whitespace between its tokens and
+//! only the last of each repeated key, so never longer than what the body
+//! sent, and no tree of it is built. A check copies a null, boolean, number
+//! or string whatever its size, which the body bounds, but of a list or
+//! object learns only the kind, unless it compares one in full, and then
+//! builds it, only within a size limit. So no list or object is copied past
+//! a limit, however large the body.
 //!
 //! A read builds a copy for each pair of a path and its [`Want`] that it is
 //! given, even when two pairs are the same. So a step's checks and extractions
-//! ask for each pair once, and share what it found.
+//! ask for each pair once, and share what it found. [`tree`] reads a kept
+//! list's or object's text back, for a comparison that needs it.
 //!
 //! - **Stack.** Both parts recurse once for each list or object they are
 //!   inside, and the pass enters none past [`MAX_JSON_DEPTH`].
 //! - **Work.** At each key or item, the pass looks once at each path that
 //!   still leads there, so its work grows at most with the body's length
-//!   times the number of paths. Building a value is linear in its text.
+//!   times the number of paths. Building a value is linear in its text, and
+//!   so is copying one, which reads its text twice.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
+use std::iter::Peekable;
 use std::ops::Range;
 use std::str::Chars;
 
 use crate::plan::{JsonNumber, JsonPath, JsonPathSegment};
-use crate::protocol::{JsonValue, MAX_JSON_DEPTH};
+use crate::protocol::{JsonText, JsonValue, MAX_JSON_DEPTH};
 
 /// What a read wants at one path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum Want {
     /// The value, if its text is at most this many bytes as sent: an
-    /// extraction.
+    /// extraction. A list or object is kept as its text.
     Keep(u64),
     /// A null, boolean, number or string, copied whatever its size, or only
     /// that the value is a list or an object: a check.
@@ -44,8 +51,11 @@ pub(super) enum Want {
 /// What one path found.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) enum Found {
-    /// The value, with its type.
+    /// The value, with its type. [`Want::Keep`] gives only a null, boolean,
+    /// number or string this way.
     Value(JsonValue),
+    /// A list or object, as its text, which only [`Want::Keep`] gives.
+    Text(JsonText),
     /// A list, not copied, which only [`Want::Look`] gives.
     List,
     /// An object, not copied, which only [`Want::Look`] gives.
@@ -106,6 +116,8 @@ thread_local! {
     static READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// How many [`Found::Value`]s this thread has built.
     static BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many stored texts [`tree`] has read back on this thread.
+    static TREES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// How many times this thread has called [`read`], so a test can count the
@@ -122,6 +134,13 @@ pub(super) fn built() -> usize {
     BUILT.with(std::cell::Cell::get)
 }
 
+/// How many stored texts [`tree`] has read back on this thread, so a test
+/// can count the trees a comparison builds.
+#[cfg(test)]
+pub(super) fn trees() -> usize {
+    TREES.with(std::cell::Cell::get)
+}
+
 /// What `want` gets of the value whose text is `text`, which the pass
 /// already checked. A check copies a null, boolean, number or string with no
 /// limit, since the body's own size bounds it.
@@ -132,17 +151,24 @@ fn answer(text: &str, want: Want) -> Found {
         _ => None,
     };
     match (want, kind) {
-        (Want::Keep(limit), _) | (Want::Whole(limit), Some(_)) => keep(text, limit),
+        (Want::Keep(limit), Some(_)) => copy(text, limit),
+        (Want::Keep(limit), None) | (Want::Whole(limit), Some(_)) => keep(text, limit),
         (Want::Look, Some(kind)) => kind,
         (Want::Look | Want::Whole(_), None) => keep(text, u64::MAX),
     }
 }
 
+/// Whether `text`, a value's text as the body sent it, is longer than
+/// `limit`, a string's own quotes not counted.
+fn too_large(text: &str, limit: u64) -> bool {
+    let quotes = if text.starts_with('"') { 2 } else { 0 };
+    (text.len() - quotes) as u64 > limit
+}
+
 /// The value whose text is `text`, which the pass already checked, if it can
 /// be kept.
 fn keep(text: &str, limit: u64) -> Found {
-    let quotes = if text.starts_with('"') { 2 } else { 0 };
-    if (text.len() - quotes) as u64 > limit {
+    if too_large(text, limit) {
         return Found::TooLarge;
     }
     match build(&mut Cursor { text, at: 0 }) {
@@ -153,6 +179,48 @@ fn keep(text: &str, limit: u64) -> Found {
         }
         Err(Unkeepable) => Found::Unkeepable,
     }
+}
+
+/// The list or object whose text is `text`, which the pass already checked,
+/// copied as text, if it can be kept as [`build`] would keep it.
+///
+/// It reads the value twice. [`mark`] checks every number, string and key in
+/// it, even under a key that repeats later, and notes the objects that repeat
+/// a key. Then [`write`] copies each token as the body spells it, with no
+/// whitespace between tokens, and leaves out every member whose key comes
+/// again later in its object. So the copy is never longer than `text`, holds
+/// the values the tree would hold, and no tree is built.
+fn copy(text: &str, limit: u64) -> Found {
+    if too_large(text, limit) {
+        return Found::TooLarge;
+    }
+    let mut repeats = Vec::new();
+    if mark(&mut Cursor { text, at: 0 }, &mut repeats).is_err() {
+        return Found::Unkeepable;
+    }
+    repeats.sort_unstable_by_key(|(start, _)| *start);
+    let mut repeats = Repeats {
+        objects: repeats.into_iter().peekable(),
+    };
+    let mut out = String::with_capacity(text.len());
+    match write(&mut Cursor { text, at: 0 }, &mut repeats, &mut out) {
+        Ok(depth) => Found::Text(JsonText::trusted(out, depth)),
+        Err(Unkeepable) => Found::Unkeepable,
+    }
+}
+
+/// The tree of a list's or object's text, which [`copy`] or
+/// [`JsonText::from_value`] wrote, for a comparison that needs one. Each
+/// call builds it anew, so a caller drops it once it is done. It recurses
+/// as deep as the value nests, at most [`MAX_JSON_DEPTH`] levels.
+pub(super) fn tree(text: &JsonText) -> JsonValue {
+    #[cfg(test)]
+    TREES.with(|trees| trees.set(trees.get() + 1));
+    build(&mut Cursor {
+        text: text.as_str(),
+        at: 0,
+    })
+    .unwrap_or_else(|Unkeepable| unreachable!("a stored text holds only values that can be kept"))
 }
 
 /// The one pass over the body. It follows the paths and stores no value.
@@ -260,7 +328,7 @@ fn build(cursor: &mut Cursor<'_>) -> Result<JsonValue, Unkeepable> {
         Some(b'{') => {
             let mut members = Vec::new();
             cursor.object(|cursor, key| {
-                members.push((unescape(key)?, build(cursor)?));
+                members.push((unescape(key)?.into_owned(), build(cursor)?));
                 Ok::<_, Unkeepable>(())
             })?;
             keep_last_of_each_key(&mut members);
@@ -269,36 +337,166 @@ fn build(cursor: &mut Cursor<'_>) -> Result<JsonValue, Unkeepable> {
         _ => match cursor.scalar()? {
             Scalar::Null => Ok(JsonValue::Null),
             Scalar::Bool(value) => Ok(JsonValue::Bool(value)),
-            Scalar::Number(text) => match JsonNumber::parse(text) {
-                Some(Ok(number)) => Ok(JsonValue::Number(number)),
-                _ => Err(Unkeepable),
-            },
-            Scalar::String(raw) => unescape(raw).map(JsonValue::String),
+            Scalar::Number(text) => number(text).map(JsonValue::Number),
+            Scalar::String(raw) => unescape(raw).map(|text| JsonValue::String(text.into_owned())),
         },
     }
 }
 
-/// Drops every member whose key comes again later. The set makes this linear
-/// in the number of members, and its hash is randomly keyed, so a server
-/// can't pick keys that make it slow.
+/// The number whose text is `text`, if it can be kept exactly.
+fn number(text: &str) -> Result<JsonNumber, Unkeepable> {
+    match JsonNumber::parse(text) {
+        Some(Ok(number)) => Ok(number),
+        _ => Err(Unkeepable),
+    }
+}
+
+/// Drops every member whose key comes again later.
 fn keep_last_of_each_key(members: &mut Vec<(String, JsonValue)>) {
-    let mut later = HashSet::with_capacity(members.len());
-    let last: Vec<bool> = members
-        .iter()
-        .rev()
-        .map(|(key, _)| later.insert(key.as_str()))
-        .collect();
-    let mut last = last.into_iter().rev();
+    let last = last_of_each_key(members.iter().map(|(key, _)| key.as_str()));
+    let mut last = last.into_iter();
     members.retain(|_| last.next() == Some(true));
 }
 
-/// The text of a string, from its raw text between the quotes.
-fn unescape(raw: &str) -> Result<String, Unkeepable> {
+/// For each of an object's `keys`, in order, whether no key after it is the
+/// same one. The set makes this linear in the number of keys, and its hash
+/// is randomly keyed, so a server can't pick keys that make it slow.
+fn last_of_each_key<'k>(
+    keys: impl DoubleEndedIterator<Item = &'k str> + ExactSizeIterator,
+) -> Vec<bool> {
+    let mut later = HashSet::with_capacity(keys.len());
+    let mut last: Vec<bool> = keys.rev().map(|key| later.insert(key)).collect();
+    last.reverse();
+    last
+}
+
+/// Checks the next value for [`copy`]: every number, string and key in it
+/// must be one [`build`] can keep, even one under a key that repeats later.
+/// For each object in it that repeats a key, it adds to `repeats` where the
+/// object starts and, for each of its members, whether it is the last of
+/// its key. Each object's keys are held only while that object is read. It
+/// recurses as deep as the value nests, which the pass has bounded.
+fn mark(cursor: &mut Cursor<'_>, repeats: &mut Vec<(usize, Vec<bool>)>) -> Result<(), Unkeepable> {
+    cursor.skip_spaces();
+    let start = cursor.at;
+    match cursor.peek() {
+        Some(b'[') => cursor.list(|cursor| mark(cursor, repeats)),
+        Some(b'{') => {
+            let mut keys = Vec::new();
+            cursor.object(|cursor, key| {
+                keys.push(unescape(key)?);
+                mark(cursor, repeats)
+            })?;
+            let last = last_of_each_key(keys.iter().map(|key| &**key));
+            if last.contains(&false) {
+                repeats.push((start, last));
+            }
+            Ok(())
+        }
+        _ => match cursor.scalar()? {
+            Scalar::Null | Scalar::Bool(_) => Ok(()),
+            Scalar::Number(text) => number(text).map(drop),
+            Scalar::String(raw) if Unescaped::new(raw).all(|c| c.is_some()) => Ok(()),
+            Scalar::String(_) => Err(Unkeepable),
+        },
+    }
+}
+
+/// The objects of one value that [`mark`] found repeating a key, in the
+/// order they start in its text.
+struct Repeats {
+    objects: Peekable<std::vec::IntoIter<(usize, Vec<bool>)>>,
+}
+
+impl Repeats {
+    /// For the object that starts at `start`, whether each member is the
+    /// last of its key, or `None` when it repeats no key. Objects must be
+    /// asked for in the order they start. Those passed over, inside a member
+    /// left out, are dropped on the way.
+    fn of(&mut self, start: usize) -> Option<Vec<bool>> {
+        while self.objects.next_if(|(at, _)| *at < start).is_some() {}
+        self.objects
+            .next_if(|(at, _)| *at == start)
+            .map(|(_, last)| last)
+    }
+}
+
+/// Copies the next value to `out` for [`copy`], once [`mark`] has checked
+/// it and found its repeats: each token as the body spells it, a key with
+/// its own escapes, with no whitespace between tokens. An object keeps only
+/// the last member of each key, at its own place. It gives how many levels
+/// of lists and objects it wrote. It recurses as deep as the value nests,
+/// which the pass has bounded.
+fn write(
+    cursor: &mut Cursor<'_>,
+    repeats: &mut Repeats,
+    out: &mut String,
+) -> Result<usize, Unkeepable> {
+    cursor.skip_spaces();
+    let start = cursor.at;
+    let mut deepest = 0;
+    let mut first = true;
+    match cursor.peek() {
+        Some(b'[') => {
+            out.push('[');
+            cursor.list(|cursor| {
+                if !std::mem::take(&mut first) {
+                    out.push(',');
+                }
+                deepest = deepest.max(write(cursor, repeats, out)?);
+                Ok::<_, Unkeepable>(())
+            })?;
+            out.push(']');
+        }
+        Some(b'{') => {
+            let last = repeats.of(start);
+            let mut member = 0;
+            out.push('{');
+            cursor.object(|cursor, key| {
+                let kept = last.as_ref().and_then(|last| last.get(member)) != Some(&false);
+                member += 1;
+                if !kept {
+                    return Ok(skip(cursor)?);
+                }
+                if !std::mem::take(&mut first) {
+                    out.push(',');
+                }
+                out.push('"');
+                out.push_str(key);
+                out.push_str("\":");
+                deepest = deepest.max(write(cursor, repeats, out)?);
+                Ok::<_, Unkeepable>(())
+            })?;
+            out.push('}');
+        }
+        _ => {
+            cursor.scalar()?;
+            out.push_str(&cursor.text[start..cursor.at]);
+            return Ok(0);
+        }
+    }
+    Ok(deepest + 1)
+}
+
+/// Moves past the next value, which the pass checked, and copies nothing.
+fn skip(cursor: &mut Cursor<'_>) -> Result<(), NotJson> {
+    cursor.skip_spaces();
+    match cursor.peek() {
+        Some(b'[') => cursor.list(skip),
+        Some(b'{') => cursor.object(|cursor, _| skip(cursor)),
+        _ => cursor.scalar().map(drop),
+    }
+}
+
+/// The text of a string, from its raw text between the quotes: the raw text
+/// itself when it holds no escape.
+fn unescape(raw: &str) -> Result<Cow<'_, str>, Unkeepable> {
     if !raw.contains('\\') {
-        return Ok(raw.to_owned());
+        return Ok(Cow::Borrowed(raw));
     }
     Unescaped::new(raw)
         .collect::<Option<String>>()
+        .map(Cow::Owned)
         .ok_or(Unkeepable)
 }
 
@@ -663,6 +861,9 @@ mod tests {
                     (Ok(Found::Value(ours)), Some(theirs)) => {
                         assert!(same(&ours, theirs), "{document} at {at}");
                     }
+                    (Ok(Found::Text(ours)), Some(theirs)) => {
+                        assert!(same(&tree(&ours), theirs), "{document} at {at}");
+                    }
                     (Ok(Found::Missing), None) => {}
                     (ours, theirs) => panic!("{document} at {at}: {ours:?}, {theirs:?}"),
                 }
@@ -744,7 +945,8 @@ mod tests {
     fn nests_up_to_128_levels() {
         for (open, close) in [("[", "]"), (r#"{"a":"#, "}")] {
             let nested = |levels| format!("{}1{}", open.repeat(levels), close.repeat(levels));
-            assert!(matches!(found(nested(128), "$"), Ok(Found::Value(_))));
+            let kept = found(nested(128), "$");
+            assert!(matches!(kept, Ok(Found::Text(text)) if text.depth() == 128));
             assert_eq!(found(nested(129), "$"), Err(NotJson));
 
             // Off the wanted path, inside one object more.
@@ -768,9 +970,10 @@ mod tests {
         assert_eq!(found(r#"{"\u0061":1}"#, "$.a"), Ok(int(1)));
         assert_eq!(found(r#"{"a":1,"\u0061":2}"#, "$.a"), Ok(int(2)));
         // So does the last one inside a value that is kept, where it stands.
+        let kept = JsonText::trusted(r#"{"b":2,"\u0061":3,"c":4}"#.to_owned(), 1);
         assert_eq!(
             found(r#"{"a":1,"b":2,"\u0061":3,"c":4}"#, "$"),
-            Ok(Found::Value(object(&[("b", 2), ("a", 3), ("c", 4)])))
+            Ok(Found::Text(kept))
         );
     }
 
@@ -778,14 +981,13 @@ mod tests {
     fn paths_can_repeat_and_overlap() {
         let paths = ["$.user.id", "$", "$.user", "$.user.id"].map(path);
         let wants = paths.each_ref().map(|path| (path, Want::Keep(u64::MAX)));
-        let user = object(&[("id", 7)]);
-        let whole = JsonValue::Object(vec![("user".to_owned(), user.clone())]);
+        let text = |text: &str, depth| Found::Text(JsonText::trusted(text.to_owned(), depth));
         assert_eq!(
             read(br#"{"user":{"id":7}}"#, &wants),
             Ok(vec![
                 int(7),
-                Found::Value(whole),
-                Found::Value(user),
+                text(r#"{"user":{"id":7}}"#, 2),
+                text(r#"{"id":7}"#, 1),
                 int(7)
             ])
         );
@@ -796,7 +998,11 @@ mod tests {
         let rows = [
             (r#""abcd""#, 4, string("abcd")),
             (r#""\u0061""#, 6, string("a")),
-            (r#" {"a": 1} "#, 8, Found::Value(object(&[("a", 1)]))),
+            (
+                r#" {"a": 1} "#,
+                8,
+                Found::Text(JsonText::trusted(r#"{"a":1}"#.to_owned(), 1)),
+            ),
             ("12345", 5, int(12345)),
         ];
         for (document, size, value) in rows {
@@ -871,6 +1077,100 @@ mod tests {
             Ok(string("abcdef"))
         );
         assert_eq!(wanted("123", "$", Want::Whole(1)), Ok(int(123)));
+    }
+
+    /// The text kept at `at` in `document`, with no size limit.
+    fn kept_text(document: &[u8], at: &str) -> JsonText {
+        match found(document, at) {
+            Ok(Found::Text(text)) => text,
+            other => panic!("{at}: {other:?}"),
+        }
+    }
+
+    /// How many bytes the value at `at` takes in `document`, as sent.
+    fn span_len(document: &[u8], at: &str) -> usize {
+        let text = std::str::from_utf8(document).unwrap();
+        let at = path(at);
+        let wants = [(&at, Want::Look)];
+        let mut pass = Pass {
+            wants: &wants,
+            active: vec![0],
+            spans: vec![None],
+        };
+        pass.value(&mut Cursor { text, at: 0 }, 0, 0).unwrap();
+        pass.spans[0]
+            .clone()
+            .expect("the path leads to a value")
+            .len()
+    }
+
+    /// The tree a full comparison builds of the value at `at` in `document`.
+    fn built_tree(document: &[u8], at: &str) -> JsonValue {
+        match wanted(document, at, Want::Whole(u64::MAX)) {
+            Ok(Found::Value(value)) => value,
+            other => panic!("{at}: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_kept_list_keeps_the_servers_spelling() {
+        let body = b"{\"x\": [ 1.0E+2 , \"\\u00e9\" ,\n {\"b\" : 1} ] }";
+        let text = kept_text(body, "$.x");
+        assert_eq!(text.as_str(), r#"[1.0E+2,"\u00e9",{"b":1}]"#);
+        assert_eq!(text.depth(), 2);
+        assert!(text.as_str().len() <= span_len(body, "$.x"));
+    }
+
+    #[test]
+    fn a_kept_object_keeps_the_last_of_each_key_in_its_place() {
+        let text = kept_text(br#"{"x":{"a":1,"b":2,"\u0061":3,"c":4}}"#, "$.x");
+        assert_eq!(text.as_str(), r#"{"b":2,"\u0061":3,"c":4}"#);
+        let deep = kept_text(br#"{"o":{"a":1,"a":{"a":2,"a":3}}}"#, "$.o");
+        assert_eq!(deep.as_str(), r#"{"a":{"a":3}}"#);
+        assert_eq!(deep.depth(), 2);
+        // A member dropped holds the deepest value, so it doesn't count.
+        let shallow = kept_text(br#"{"x":{"a":[[[1]]],"a":1}}"#, "$.x");
+        assert_eq!((shallow.as_str(), shallow.depth()), (r#"{"a":1}"#, 1));
+    }
+
+    #[test]
+    fn whitespace_goes_only_outside_strings() {
+        let text = kept_text(
+            b"{\"x\":{ \"s\" : \"a  b\\t\" , \"k e y\" :[ 1 ,2 ] }}",
+            "$.x",
+        );
+        assert_eq!(text.as_str(), r#"{"s":"a  b\t","k e y":[1,2]}"#);
+    }
+
+    #[test]
+    fn a_kept_text_is_unkeepable_where_its_tree_was() {
+        for body in [
+            br#"{"x":[1e400]}"#.as_slice(),
+            br#"{"x":{"a":1e400,"a":1}}"#,
+            br#"{"x":["\ud800"]}"#,
+            br#"{"x":[18446744073709551616]}"#,
+            br#"{"x":{"\ud800":1}}"#,
+        ] {
+            let text = String::from_utf8_lossy(body);
+            assert_eq!(found(body, "$.x"), Ok(Found::Unkeepable), "{text}");
+            let tree = wanted(body, "$.x", Want::Whole(u64::MAX));
+            assert_eq!(tree, Ok(Found::Unkeepable), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_whole_comparison_still_builds_a_tree() {
+        let got = wanted(br#"{"x":[1]}"#, "$.x", Want::Whole(64));
+        assert!(matches!(got, Ok(Found::Value(_))));
+    }
+
+    #[test]
+    fn a_stored_text_reads_back_as_the_tree_it_replaced() {
+        let body = br#"{"x":{"a":[1,2.5,"s",null,true],"b":{"a":1,"a":2}}}"#;
+        let text = kept_text(body, "$.x");
+        assert_eq!(tree(&text), built_tree(body, "$.x"));
+        let value = JsonValue::Array(vec![JsonValue::String("\u{e9}\n".into()), int_value(-1)]);
+        assert_eq!(tree(&JsonText::from_value(&value).unwrap()), value);
     }
 
     #[test]
