@@ -298,7 +298,8 @@ fn me_step(addr: std::net::SocketAddr) -> Step {
 fn env_of(pairs: &[(&str, &str)]) -> Variables {
     let mut env = Variables::new();
     for (name, value) in pairs {
-        env.set(*name, JsonValue::String((*value).to_owned()));
+        env.set(*name, JsonValue::String((*value).to_owned()))
+            .unwrap();
     }
     env
 }
@@ -875,7 +876,7 @@ async fn deep_values_send_nothing() {
     step.extract = vec![extract_header("x", "x-next")];
     let runner = runner(vec![Step::Request(Box::new(step))]);
     let mut user = UserState::new(executor.new_session());
-    user.variables.set("x", deep(MAX_JSON_DEPTH));
+    user.variables.set("x", deep(MAX_JSON_DEPTH)).unwrap();
     let mut reports = Vec::new();
     let env = Variables::new();
     let end = tokio::time::timeout(
@@ -1064,7 +1065,8 @@ async fn a_cleared_token_is_guarded_on_the_wire() {
         seen.lock().unwrap().clear();
         let mut user = UserState::new(executor.new_session());
         user.variables
-            .set("token", JsonValue::String("old".to_owned()));
+            .set("token", JsonValue::String("old".to_owned()))
+            .unwrap();
         let mut reports = Vec::new();
         let end = run_as(
             &runner,
