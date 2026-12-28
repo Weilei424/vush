@@ -1128,6 +1128,9 @@ mod tests {
         let deep = kept_text(br#"{"o":{"a":1,"a":{"a":2,"a":3}}}"#, "$.o");
         assert_eq!(deep.as_str(), r#"{"a":{"a":3}}"#);
         assert_eq!(deep.depth(), 2);
+        // A dropped member repeats a key, before a kept one that does.
+        let skipped = kept_text(br#"{"x":{"a":{"b":1,"b":2},"a":{"c":3,"c":4}}}"#, "$.x");
+        assert_eq!(skipped.as_str(), r#"{"a":{"c":4}}"#);
         // A member dropped holds the deepest value, so it doesn't count.
         let shallow = kept_text(br#"{"x":{"a":[[[1]]],"a":1}}"#, "$.x");
         assert_eq!((shallow.as_str(), shallow.depth()), (r#"{"a":1}"#, 1));
