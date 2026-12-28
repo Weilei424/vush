@@ -76,7 +76,10 @@ fn a_value_extracted_in_one_iteration_is_sent_in_the_next() {
     once(&mut user, &shared);
     once(&mut user, &shared);
     assert_eq!(fake.paths(), ["/login", "/use/abc", "/login"]);
-    assert_eq!(user.state().variables.get("token"), Some(&s("abc")));
+    assert_eq!(
+        user.state().variables.get("token"),
+        Some(Stored::Scalar(&s("abc")))
+    );
 }
 
 #[test]
@@ -153,7 +156,10 @@ fn a_users_debug_shows_its_number_and_count_only() {
     let shared = shared(&runner, &fake, &timer, &empty);
     let mut user = User::new(n(1), ());
     once(&mut user, &shared);
-    assert_eq!(user.state().variables.get("token"), Some(&s("CANARY-7f3a")));
+    assert_eq!(
+        user.state().variables.get("token"),
+        Some(Stored::Scalar(&s("CANARY-7f3a")))
+    );
     assert_eq!(format!("{user:?}"), "User { id: 1, iterations: 1 }");
 }
 
@@ -511,7 +517,7 @@ fn under_reset_a_value_from_one_iteration_is_gone_in_the_next() {
     // What the last iteration left is still there after it.
     assert_eq!(
         user.state().variables.get("token"),
-        Some(&JsonValue::String("t3".to_owned()))
+        Some(Stored::Scalar(&JsonValue::String("t3".to_owned())))
     );
 }
 
