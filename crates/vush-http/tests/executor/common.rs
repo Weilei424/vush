@@ -38,7 +38,9 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::sync::{Barrier, mpsc, oneshot, watch};
+use tokio::task::JoinSet;
 use tokio_rustls::TlsAcceptor;
+use vush_config::Format;
 use vush_core::plan::{
     ByteSize, ClosedStop, ClosedVusLoad, Expect, HttpMethod, HttpSettings, HttpVersion, JsonNumber,
     LoadModel, PlanDraft, RequestStep, RequestTarget, ResourceLimits, Scenario, StatePolicy, Step,
@@ -49,8 +51,11 @@ use vush_core::protocol::http::{
 };
 use vush_core::protocol::{FailureKind, FailureStage};
 use vush_core::protocol::{JsonText, JsonValue};
-use vush_core::runner::Timer;
-use vush_http::Executor;
+use vush_core::runner::{
+    ClosedLoad, IterationEnd, IterationSink, ScenarioRunner, StepReport, Team, Timer, UserSinks,
+    Variables, Vu,
+};
+use vush_http::{Executor, Executors, Tokio};
 
 pub const LOCALHOST: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
 pub const MIB: u64 = 1_048_576;
@@ -86,7 +91,7 @@ pub type ReplyFuture = Pin<Box<dyn Future<Output = Reply> + Send>>;
 /// What a raw server does with one accepted connection.
 pub type BoxFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
 
-type Handler = Arc<dyn Fn(Request<Incoming>) -> ReplyFuture + Send + Sync>;
+pub type Handler = Arc<dyn Fn(Request<Incoming>) -> ReplyFuture + Send + Sync>;
 
 // ---- Executors, plans, requests and hops ----
 
@@ -540,13 +545,84 @@ impl Drop for TempDir {
     }
 }
 
+// ---- Closed loads ----
+
+/// An iteration's user and number, and how it ended.
+pub type Ending = (u32, u64, IterationEnd);
+
+/// Where every user's iteration endings go.
+#[derive(Clone, Default)]
+struct Endings(Arc<Mutex<Vec<Ending>>>);
+
+impl IterationSink for Endings {
+    fn ended(&mut self, vu: Vu, end: IterationEnd) {
+        self.0
+            .lock()
+            .unwrap()
+            .push((vu.id.get(), vu.iteration, end));
+    }
+}
+
+impl UserSinks for Endings {
+    type Steps = fn(StepReport);
+    type Ends = Endings;
+
+    fn sinks(&self, _: NonZeroU32) -> (Self::Steps, Self::Ends) {
+        (|_| {}, self.clone())
+    }
+}
+
+/// Runs every scenario of the plan in `yaml` at once, to their ends, and
+/// gives every iteration's ending, by user and then iteration.
+pub async fn run(yaml: &str) -> Vec<Ending> {
+    let plan = Arc::new(vush_config::parse(yaml, Format::Yaml).expect("the plan is valid"));
+    let executors = Executors::new(&plan, NO_DIR.as_ref()).unwrap();
+    let endings = Endings::default();
+    let mut loads = JoinSet::new();
+
+    let scenarios = (0..).map_while(|index| executors.shared_scenario(index));
+    for (index, executor) in scenarios.enumerate() {
+        let team = Team {
+            runner: Arc::new(ScenarioRunner::new(plan.clone(), index).unwrap()),
+            executor,
+            timer: Arc::new(Tokio),
+            env: Arc::new(Variables::new()),
+            global: Arc::new(Variables::new()),
+            scenario: Arc::new(Variables::new()),
+        };
+        let load = ClosedLoad::new(team).unwrap();
+        let sinks = Arc::new(endings.clone());
+        loads.spawn(async move { load.run(&Tokio, sinks).await });
+    }
+    let ends = tokio::time::timeout(Duration::from_secs(30), loads.join_all())
+        .await
+        .expect("the schedulers return within 30s of real time");
+
+    for end in &ends {
+        let failed = (end.unfinished, end.failed_setups, end.failed_teardowns);
+        assert_eq!(failed, (0, 0, 0));
+    }
+    let mut endings = endings.0.lock().unwrap().clone();
+    endings.sort_by_key(|&(user, iteration, _)| (user, iteration));
+    endings
+}
+
+/// Each of `users` users completing each of `iterations` iterations.
+pub fn all_completed(users: u32, iterations: u64) -> Vec<Ending> {
+    (1..=users)
+        .flat_map(|user| {
+            (0..iterations).map(move |iteration| (user, iteration, IterationEnd::Completed))
+        })
+        .collect()
+}
+
 // ---- HTTP servers ----
 
-async fn bind() -> TcpListener {
+pub async fn bind() -> TcpListener {
     TcpListener::bind((LOCALHOST, 0)).await.unwrap()
 }
 
-fn boxed<H, F>(handler: H) -> Handler
+pub fn boxed<H, F>(handler: H) -> Handler
 where
     H: Fn(Request<Incoming>) -> F + Send + Sync + 'static,
     F: Future<Output = Reply> + Send + 'static,
@@ -581,7 +657,7 @@ where
 }
 
 /// Serves HTTP/1.1, or HTTP/2 when the client opens with its preface.
-async fn serve_auto<I>(io: I, handler: Handler)
+pub async fn serve_auto<I>(io: I, handler: Handler)
 where
     I: hyper::rt::Read + hyper::rt::Write + Unpin + Send + 'static,
 {
