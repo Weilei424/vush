@@ -5,12 +5,12 @@ use std::time::Instant;
 
 use crate::plan::{Body, Extraction, RequestStep, RequestTarget, StatusMatch, Template};
 use crate::protocol::http::{HttpBody, HttpExecutor, HttpRequest, RequestUrl};
-use crate::protocol::{JsonValue, Outcome, StepRecord};
+use crate::protocol::{Outcome, StepRecord};
 
 use super::check::{Checks, judge};
 use super::compare::Expected;
 use super::failure::StepFailure;
-use super::inputs::Variables;
+use super::inputs::{Slot, Variables};
 use super::render::{self, Budget, Unset, Values, Weigh};
 use super::step::{StepPolicy, StepResult, Timer, run_step};
 use super::walk::{Settings, State};
@@ -29,10 +29,8 @@ use super::walk::{Settings, State};
 /// never copied. When a reference in either can't be filled, the step
 /// fails as `unset_variable`: nothing is sent, and there is no record. A
 /// reference can't be filled when its name has no value, when text is
-/// wanted and its value has none (a `null`, or a value that can't be
-/// written as JSON), when it would nest a `json` body past 128 levels, or
-/// when it is a whole `"${x}"` in `equals` or `not_equals` whose value nests
-/// past 128 levels or holds a number that isn't finite.
+/// wanted and its value is `null`, which has none, or when it would nest a
+/// `json` body past 128 levels.
 ///
 /// The step has one [`Budget`] of `MAX_FILLED_SIZE` for its request and its
 /// checks together, built once however many attempts it makes. A step that
@@ -105,12 +103,12 @@ pub(super) async fn run_request<E: HttpExecutor, T: Timer>(
 fn write_or_clear(
     variables: &mut Variables,
     extractions: &[Extraction],
-    taken: Result<Vec<JsonValue>, StepFailure>,
+    taken: Result<Vec<Slot>, StepFailure>,
 ) -> Option<StepFailure> {
     match taken {
-        Ok(values) => {
-            for (extraction, value) in extractions.iter().zip(values) {
-                variables.set(extraction.var.as_str(), value);
+        Ok(slots) => {
+            for (extraction, slot) in extractions.iter().zip(slots) {
+                variables.put(&extraction.var, slot);
             }
             None
         }
@@ -237,8 +235,10 @@ mod tests {
 
     use super::*;
     use crate::plan::{Comparison, Expect, JsonAssertion, JsonNumber, JsonTemplate, Scalar};
-    use crate::runner::inputs::{Scopes, Vu};
-    use crate::runner::render::take_vetted;
+    use crate::protocol::JsonValue;
+    use crate::protocol::http::{HttpResponse, WireVersion};
+    use crate::runner::inputs::{NONE, Scopes, Vu};
+    use crate::runner::read::trees;
 
     fn tpl(text: &str) -> Template {
         text.parse().unwrap()
@@ -267,33 +267,44 @@ mod tests {
         step
     }
 
-    /// Builds `step` within a budget of `bytes`, with `base` as the plan's
-    /// `base_url`, and gives what is left of the budget. The user holds `x`,
-    /// `a/b`, which a URL encodes as `a%2Fb`; `h`, `h`; `list`, `[1,"\""]`;
-    /// and `q`, a quote and a line feed, which JSON escapes in 4 bytes.
-    fn left_after(step: &RequestStep, base: Option<&str>, bytes: u64) -> Result<u64, Unset> {
+    /// The user's variables: `x`, `a/b`, which a URL encodes as `a%2Fb`;
+    /// `h`, `h`; `list`, `[1,"\""]`; and `q`, a quote and a line feed, which
+    /// JSON escapes in 4 bytes.
+    fn holding() -> Variables {
         let mut user = Variables::new();
-        user.set("x", s("a/b"));
-        user.set("h", s("h"));
+        user.set("x", s("a/b")).unwrap();
+        user.set("h", s("h")).unwrap();
         let list = vec![JsonValue::Number(JsonNumber::Int(1)), s("\"")];
-        user.set("list", JsonValue::Array(list));
-        user.set("q", s("\"\n"));
-        let empty = Variables::new();
-        let values = Values {
+        user.set("list", JsonValue::Array(list)).unwrap();
+        user.set("q", s("\"\n")).unwrap();
+        user
+    }
+
+    /// Values that read `user` as the user's variables, in user 1's first
+    /// iteration, with empty scopes.
+    fn values(user: &Variables) -> Values<'_> {
+        Values {
             vu: Some(Vu {
                 id: NonZeroU32::MIN,
                 iteration: 0,
             }),
-            user: &user,
+            user,
             scopes: Scopes {
-                env: &empty,
-                global: &empty,
-                scenario: &empty,
+                env: &NONE,
+                global: &NONE,
+                scenario: &NONE,
             },
-        };
+        }
+    }
+
+    /// Builds `step` within a budget of `bytes`, with `base` as the plan's
+    /// `base_url`, and the user's variables from [`holding`], and gives what
+    /// is left of the budget.
+    fn left_after(step: &RequestStep, base: Option<&str>, bytes: u64) -> Result<u64, Unset> {
+        let user = holding();
         let base = base.map(tpl);
         let mut budget = Budget::of(bytes);
-        build(step, base.as_ref(), &values, &mut budget)?;
+        build(step, base.as_ref(), &values(&user), &mut budget)?;
         Ok(budget.left())
     }
 
@@ -403,16 +414,30 @@ mod tests {
         assert_eq!(left_after(&both, None, 15), Ok(0));
     }
 
-    /// A step's checks that all name one stored list walk it once to vet it.
+    /// A step's checks that name one stored list ten times lend its text,
+    /// and build no tree of it while they are filled. Judging them reads it
+    /// back once: the repeats share the first one's answer.
     #[test]
-    fn a_stored_value_named_by_many_checks_is_vetted_once() {
+    fn filling_checks_reads_no_stored_text_back() {
         let check = || JsonAssertion {
             path: "$.a".parse().unwrap(),
             op: Comparison::Equals(Scalar::String(tpl("${list}"))),
         };
-        let step = step(|r| r.expect.json = (0..2_048).map(|_| check()).collect());
-        take_vetted();
-        assert!(left_after(&step, None, 9).is_ok());
-        assert_eq!(take_vetted(), 1);
+        let step = step(|r| r.expect.json = (0..10).map(|_| check()).collect());
+        let user = holding();
+        let values = values(&user);
+        let before = trees();
+        let (_, checks) = build(&step, None, &values, &mut Budget::of(9)).expect("it fits");
+        assert_eq!(trees() - before, 0);
+        let response = HttpResponse {
+            status: 200,
+            version: WireVersion::Http11,
+            headers: vec![],
+            body: br#"{"a":[1,"\""]}"#.to_vec(),
+            truncated: false,
+            encoded: false,
+        };
+        assert_eq!(judge(&response, &checks, &[], 64), Ok(vec![]));
+        assert_eq!(trees() - before, 1);
     }
 }
