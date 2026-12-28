@@ -191,7 +191,7 @@ A body Vush doesn't decode, for any of these reasons, is still in the coding its
 |---|---|---|---|---|
 | `max_request_rate` | rate | none | At file level, a budget across all scenarios. On a scenario, that scenario's own budget. Both can apply at once. A scenario does not inherit the file-level value as its own. Above zero | 5 |
 | `max_variables` | integer | `256` | Per user. `vush validate` counts the distinct names a scenario's `vu_setup`, `steps` and `vu_teardown` extract, and refuses more. A scenario's value overrides the file's | 3 |
-| `max_variable_size` | size | `64KiB` | Per variable value, counted as its bytes in the response, without a string's quotes. A larger value fails the step. It also bounds the copy of a list or object compared in full with a variable in `equals` or `not_equals` (see [Comparisons](#comparisons)). A scenario's value overrides the file's | 3 |
+| `max_variable_size` | size | `64KiB` | Per variable value, counted as its bytes in the response, without a string's quotes. A larger value fails the step. A list or object is kept as its text, so it also takes about that much memory. It also bounds the copy of a list or object compared in full with a variable in `equals` or `not_equals` (see [Comparisons](#comparisons)). A scenario's value overrides the file's | 3 |
 | `max_cookies` | integer, 0 to 3000 | `64` | Per user and per file or scenario hook run. A scenario's value overrides the file's. `0` keeps none. A full jar drops expired cookies first, then the one least recently sent or set | 2 |
 | `hook_timeout` | duration | `60s` | For one whole hook run. A hard limit, as a `repeat`'s `deadline` is on a loop: a run that hits it ends as `deadline`, naming the outermost `repeat` whose deadline has passed, else the hook's running step. See [Hooks](#hooks). Longer than zero. A scenario's value overrides the file's | 3 |
 
@@ -487,7 +487,7 @@ A step a `repeat`'s deadline cut short that would fail fails as `deadline`, and 
 Where the value is written depends on where the step runs (see [Variables](#variables)). Extraction runs last, after the checks, and reads the step's final response. A header on a redirect that was followed can't be extracted.
 
 - **A header:** the value of the first header with that name, in any letter case. It must be UTF-8, and it becomes a string. An empty value is a value. The name is an HTTP token of at most 65,535 bytes, as in `headers` (see [`request`](#request)), but unlike there it can name a header the client sets, such as `Content-Length`.
-- **A JSON path:** the value at the path, with its type: a string, a number, a boolean, a list, an object or `null`. A `null` is stored, but using it as text later fails the step as `unset_variable`. Body text is read as one JSON document in UTF-8, only whitespace (spaces, tabs and line breaks) may come before or after it, and a byte-order mark at the start is skipped. `Content-Type` isn't checked. If a key repeats, the last one is used, but a list or object is kept whole only when every number, string and key in it can be kept, even one under a key that repeats later. So for `{"token":1e999,"token":"ok"}`, `$.token` gives `"ok"`, and `$` fails as `extract`. A body nested more than 128 levels deep isn't read as JSON.
+- **A JSON path:** the value at the path, with its type: a string, a number, a boolean, a list, an object or `null`. A list or object is kept as the response's text of it, with the whitespace outside its strings dropped and only the last of each repeated key, so it is never longer than `max_variable_size` counted. A `null` is stored, but using it as text later fails the step as `unset_variable`. Body text is read as one JSON document in UTF-8, only whitespace (spaces, tabs and line breaks) may come before or after it, and a byte-order mark at the start is skipped. `Content-Type` isn't checked. If a key repeats, the last one is used, but a list or object is kept whole only when every number, string and key in it can be kept, even one under a key that repeats later. So for `{"token":1e999,"token":"ok"}`, `$.token` gives `"ok"`, and `$` fails as `extract`. A body nested more than 128 levels deep isn't read as JSON.
 - **What can't be kept:** an integer that doesn't fit in 64 bits, a number too large to hold, text that isn't valid Unicode, and a value larger than `max_variable_size`.
 
 A step fails as `extract` when a header is missing or isn't UTF-8, when the body isn't valid JSON (an empty body included), when the path finds nothing (a missing field, an index past the end, or a field of something that isn't an object), or when the value can't be kept. A body cut at `max_response_size` fails every JSON extraction of the step as `truncated`, even when the value came before the cut. A body still in a content coding, and not cut, fails every JSON extraction of the step as `extract`, even when its bytes would parse as JSON. That is a body whose `Content-Encoding` names a coding other than `identity`, and that Vush didn't decode because `http.decompress` is off, the response is a `206`, or the coding isn't `gzip`, `x-gzip` or `br` (see [Compression](#compression)). A header extraction doesn't care about the cut or the coding. Extractions are judged in order, and the first that fails gives the category.
@@ -537,7 +537,7 @@ Comparisons are typed, and nothing is converted. In `expect.json`, a failed comp
 
 A whole `"${x}"` holding a list or object compares in full: a list's items equal in order, and an object's keys the same with equal values in any order. A repeated key in the response counts once, the last one. A list or object that can't be kept, because a number, string or key in it can't be held (even one under a key that repeats later, as in `{"a":1e999,"a":1}`), fails `equals` and `not_equals` alike as `json`. The response's value is copied for this only when its text, as the response sent it, fits `max_variable_size`. A larger one fails the check as `json`. Against a response scalar, a list or object is simply not equal, and a response list or object against a scalar is not equal and is never read in full.
 
-A whole `"${x}"` nested past 128 levels, or holding a number that isn't finite, fails as `unset_variable`, so comparing can't overflow the stack or meet a NaN. Only a library caller can set one.
+A variable never holds a list or object nested past 128 levels, or a number that isn't finite, so comparing one can't overflow the stack or meet a NaN. A list or object variable is kept as text, and is read back only while its comparison is judged.
 
 ### `wait`
 
@@ -590,9 +590,9 @@ A step in a branch keeps every rule it has elsewhere: `required`, retries, check
 - **Missing** means the name has no value: a user variable no step has written yet, or one that a failed step cleared; a `global.` or `scenario.` name no hook wrote, or one that a failed hook step cleared; an `env.` name the run didn't supply. `vu.id` and `vu.iteration` are never missing. Only `exists` asks whether a variable is there.
 - **A stored `null` exists.** It equals only `null`.
 - **A comparison that can't be judged** is one on a missing variable that isn't `exists`, or one whose value holds a `${...}` that can't be filled. It ends the iteration at once as `Failed`, naming the `if` step, with `unset_variable`, wherever it sits: `not`, `all` and `any` don't turn it into true or false. No step runs, no variable changes and nothing is reported. An `if` has no `required` key, so this always ends the iteration.
-- **A list or object variable** compares in full against a whole `"${y}"` list or object, as `expect.json` does. It is read where it is stored, so nothing is copied or read again.
+- **A list or object variable** compares in full against a whole `"${y}"` list or object, as `expect.json` does. Both are kept as text, so nothing is copied, and each is read back only while that comparison is judged, once however often the `when` repeats it.
 
-**Values in a comparison.** A comparison's value is filled when the `if` starts, from the variables as they are then, with the rules above for `expect`. A whole `"${y}"` in `equals` or `not_equals` keeps the variable's type. Any other template, such as `"Bearer ${t}"`, and every `contains` value, is text, and a `null` used as text can't be filled. A name with no value in a comparison's value can't be filled either, and a whole `"${y}"` nested past 128 levels, or holding a number that isn't finite, can't be filled. A comparison that is never reached, because an `all` or `any` was decided first, fills nothing.
+**Values in a comparison.** A comparison's value is filled when the `if` starts, from the variables as they are then, with the rules above for `expect`. A whole `"${y}"` in `equals` or `not_equals` keeps the variable's type. Any other template, such as `"Bearer ${t}"`, and every `contains` value, is text, and a `null` used as text can't be filled. A name with no value in a comparison's value can't be filled either. A comparison that is never reached, because an `all` or `any` was decided first, fills nothing.
 
 ### `repeat`
 
@@ -667,7 +667,7 @@ What a variable supplies is checked when the request is sent, with the same rule
 | A `json` body | its written size, as the compact JSON that is sent |
 | The texts its checks compare: `body_contains`, and `equals`, `not_equals` and `contains` | their bytes |
 
-A list, object, number or boolean that goes into text also counts its compact JSON while it is being filled in, on top of what it adds. A whole `"${x}"` that a comparison uses in place, with no copy, doesn't count. A step that retries fills its values once, so it counts them once. An `if` has its own 64 MiB for the texts its `when` compares.
+A number or boolean that goes into text also counts its compact JSON while it is being filled in, on top of what it adds. A list or object counts the bytes of its stored text (see **As text**), which is what it adds. A whole `"${x}"` that a comparison uses in place, with no copy, doesn't count. A step that retries fills its values once, so it counts them once. An `if` has its own 64 MiB for the texts its `when` compares.
 
 The count is of bytes as written, not of the memory they take.
 
@@ -680,12 +680,12 @@ The count is checked before each copy. A request step that would go over fails a
 | string | itself |
 | number | as a `json` body writes it: `7`, `1.5`, and `1` for `1.0`. A number with a fraction or an exponent, of 2^53 or more in size, positive or negative, is written with an exponent, such as `1e20` or `-1e20`, so it reads back as the same number |
 | boolean | `true` or `false` |
-| list or object | compact JSON, members in their order |
+| list or object | as stored. One a step extracted keeps the response's spelling, with the whitespace outside its strings dropped and only the last of each repeated key, at its place, so `{ "b": 1.0E+2, "a": 1, "a": "\u00e9" }` goes in as `{"b":1.0E+2,"a":"\u00e9"}`. One a library caller set is compact JSON, members in their order |
 | `null` | none: the step fails as `unset_variable` |
 
 `query` and `form` values are then encoded as literal ones are. A value is data, so a `${` inside it is never read as a reference.
 
-**In a `json` body.** A string that is exactly one reference, such as `"${id}"`, becomes the value itself, with its type. Any other string is text. A number is never turned into a string this way, so to send one as text, put it in a `body` or inside longer text. A whole reference whose value would make the body nest more than 128 levels, or holding a number that isn't finite, fails the step as `unset_variable`, and nothing is sent. Only a library caller can set a number that isn't finite.
+**In a `json` body.** A string that is exactly one reference, such as `"${id}"`, becomes the value itself, with its type. Any other string is text. A number is never turned into a string this way, so to send one as text, put it in a `body` or inside longer text. A list or object goes in as stored, as under **As text**. A whole reference whose value would make the body nest more than 128 levels where it is placed fails the step as `unset_variable`, and nothing is sent.
 
 **In a URL.** A value is percent-encoded once the path has started, so it can't add a path segment or a query. Percent-encoded means every byte except `A-Z a-z 0-9 - . _ ~`, the same set `query` uses, and a `%` in the value is encoded too.
 
