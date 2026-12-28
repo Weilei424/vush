@@ -27,7 +27,9 @@ use vush_core::plan::{
 };
 use vush_core::protocol::http::{HttpExecutor, HttpHop, HttpRequest, HttpResponse, WireVersion};
 use vush_core::protocol::{BodySizes, Failure, HopTiming, JsonValue};
-use vush_core::runner::{FileRunner, HookEnd, ScenarioRunner, StepReport, Timer, Variables};
+use vush_core::runner::{
+    FileRunner, HookEnd, ScenarioRunner, StepReport, Stored, Timer, Variables,
+};
 
 fn dur(text: &str) -> Duration {
     parse_duration(text).unwrap()
@@ -779,8 +781,10 @@ async fn hooks_run() {
         now: Mutex::new(Instant::now()),
     };
     let mut env = Variables::new();
-    env.set("BASE_URL", JsonValue::String("http://127.0.0.1:9".into()));
-    env.set("ADMIN_PASSWORD", JsonValue::String("pw".into()));
+    env.set("BASE_URL", JsonValue::String("http://127.0.0.1:9".into()))
+        .unwrap();
+    env.set("ADMIN_PASSWORD", JsonValue::String("pw".into()))
+        .unwrap();
     let mut global = Variables::new();
     let mut scenario = Variables::new();
     let mut paths: Vec<String> = Vec::new();
@@ -835,11 +839,11 @@ async fn hooks_run() {
 
     assert_eq!(
         global.get("admin_token"),
-        Some(&JsonValue::String("t-admin".into()))
+        Some(Stored::Scalar(&JsonValue::String("t-admin".into())))
     );
     assert_eq!(
         scenario.get("currency"),
-        Some(&JsonValue::String("EUR".into()))
+        Some(Stored::Scalar(&JsonValue::String("EUR".into())))
     );
     assert_eq!(
         paths,
