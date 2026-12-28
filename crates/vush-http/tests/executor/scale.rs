@@ -44,6 +44,8 @@ struct Arrival {
 /// What the server holds of one user number, apart from the arrivals.
 #[derive(Clone, Default)]
 struct Held {
+    /// Each `/login`'s `Cookie`, empty when it carried none.
+    logins: Vec<String>,
     /// Each `/probe/<token>`'s token and `Cookie`.
     probes: Vec<(String, String)>,
     /// Each `/echo`'s body and `Cookie`.
@@ -59,6 +61,7 @@ struct Held {
 impl fmt::Debug for Held {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Held")
+            .field("logins", &self.logins.len())
             .field("probes", &self.probes.len())
             .field("echoes", &self.echoes.len())
             .field("byes", &self.byes.len())
@@ -94,11 +97,14 @@ async fn answer(request: Request<Incoming>, peer: SocketAddr, log: Arc<Mutex<Log
         _ if path == "/echo" => ("/echo", ""),
         _ => panic!("no such route"),
     };
+    // Every `cookie` field, so a second one can't go unseen.
     let cookie = parts
         .headers
-        .get("cookie")
-        .map(|value| value.to_str().unwrap().to_owned())
-        .unwrap_or_default();
+        .get_all("cookie")
+        .iter()
+        .map(|value| value.to_str().unwrap())
+        .collect::<Vec<_>>()
+        .join("; ");
     {
         let mut log = log.lock().unwrap();
         log.arrivals.push(Arrival { route, vu, peer });
@@ -106,6 +112,7 @@ async fn answer(request: Request<Incoming>, peer: SocketAddr, log: Arc<Mutex<Log
         held.in_flight += 1;
         held.most_in_flight = held.most_in_flight.max(held.in_flight);
         match route {
+            "/login" => held.logins.push(cookie.clone()),
             "/probe" => held.probes.push((token.to_owned(), cookie.clone())),
             "/bye" => held.byes.push((token.to_owned(), cookie.clone())),
             _ => {}
@@ -230,14 +237,18 @@ fn fixed(users: u32) -> String {
     format!("{{ model: closed_vus, vus: {users}, iterations: 3 }}")
 }
 
-/// Every request of user `vu` that carries its cookie or token carried its
-/// own, every `/echo` its own list, and no two of its requests were in flight
-/// at once.
+/// No `/login` of user `vu` carried a cookie, every later request carried its
+/// own cookie and no other, each `/probe` and `/bye` its own token and each
+/// `/echo` its own list, and no two of its requests were in flight at once.
 fn assert_own_values(log: &Log, vu: u32) {
     let held = &log.users[&vu];
     let own = (format!("t-{vu}"), format!("user={vu}"));
     // `assert!`, not `assert_eq!`, so a failure prints no cookie, token or
     // body.
+    assert!(
+        held.logins.iter().all(String::is_empty),
+        "user {vu}: {held:?}"
+    );
     assert!(
         held.probes.iter().all(|sent| *sent == own),
         "user {vu}: {held:?}"
@@ -265,7 +276,7 @@ async fn three_iterations_each(
     yaml: &str,
     users: u32,
 ) -> BTreeMap<u32, BTreeSet<SocketAddr>> {
-    assert!(run(yaml).await == all_completed(users, 3));
+    assert_eq!(run(yaml).await, all_completed(users, 3));
 
     let log = server.log();
     let numbers: Vec<u32> = log.users.keys().copied().collect();
@@ -350,12 +361,13 @@ async fn two_scenarios_keep_their_own_pools() {
 }
 
 /// The level goes up to 50, down to 10, up to 50 and down to 0, so numbers
-/// past 10 are handed out twice. It holds at 10 and at the second 50, so a
-/// stall shorter than 200 ms can't skip the fall or the second rise.
+/// past 10 are handed out twice. It holds at each 50 and at 10, so a stall
+/// shorter than 200 ms can't skip either rise or the fall.
 #[tokio::test(flavor = "multi_thread")]
 async fn ramp_reuses_numbers_without_overlap() {
     let server = Server::spawn().await;
     let load = "{ model: closed_vus, stages: [{ to: 50, over: 100ms }, \
+                { to: 50, over: 200ms }, \
                 { to: 10, over: 100ms }, { to: 10, over: 200ms }, \
                 { to: 50, over: 100ms }, { to: 50, over: 200ms }, \
                 { to: 0, over: 100ms }] }";
@@ -400,6 +412,8 @@ async fn ramp_reuses_numbers_without_overlap() {
         assert_own_values(&log, vu);
     }
     assert!(most_lives >= 2, "{log:?}");
+    // Else the checks of the endings and of each iteration pass on nothing.
+    assert!(iterations > 0, "{log:?}");
     assert_eq!(endings.len(), iterations, "{log:?}");
 }
 
@@ -409,6 +423,7 @@ async fn ramp_reuses_numbers_without_overlap() {
 fn the_scale_log_shows_no_secret() {
     let secret = || ("canary-token".to_owned(), "user=canary-cookie".to_owned());
     let held = Held {
+        logins: vec![secret().1],
         probes: vec![secret()],
         echoes: vec![(b"canary-body".to_vec(), secret().1)],
         byes: vec![secret()],
@@ -422,5 +437,6 @@ fn the_scale_log_shows_no_secret() {
     assert!(!shown.contains("canary"), "{shown}");
     // A body would show as its bytes.
     assert!(!shown.contains("99, 97, 110"), "{shown}");
+    assert!(shown.contains("logins: 1"), "{shown}");
     assert!(shown.contains("probes: 1"), "{shown}");
 }
