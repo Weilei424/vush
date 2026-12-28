@@ -276,3 +276,121 @@ fn a_value_that_looks_like_a_reference_is_sent_as_it_is() {
         named("Authorization", "${env.SECRET}")
     );
 }
+
+/// A `POST` of `path` whose body is `body`.
+fn posting(path: &str, body: Body) -> Step {
+    with(get(path), |r| {
+        r.method = "POST".parse().unwrap();
+        r.body = Some(body);
+    })
+}
+
+/// `step`, which also extracts `items` from the JSON body's `$.items`.
+fn extracts_items(step: Step) -> Step {
+    let path = "$.items".parse().unwrap();
+    extracting(step, "items", ExtractSource::JsonPath(path))
+}
+
+/// A list or object extracted from a response is sent in the server's
+/// spelling: whitespace outside strings dropped, escapes and numbers as
+/// sent, and only the last of each repeated key, where it stands.
+#[test]
+fn an_extracted_list_is_sent_in_the_servers_spelling() {
+    let rows = [
+        (
+            "{\"items\": [ 1.0E+2 , \"\\u00e9\" ]}",
+            r#"[1.0E+2,"\u00e9"]"#,
+        ),
+        (r#"{"items":{"a":1,"a":{"a":2,"a":3}}}"#, r#"{"a":{"a":3}}"#),
+        (
+            "{\"items\":{ \"s\" : \"a  b\\t\" , \"k e y\" :[ 1 ,2 ] }}",
+            r#"{"s":"a  b\t","k e y":[1,2]}"#,
+        ),
+    ];
+    let whole = JsonTemplate::Object(vec![(
+        "items".to_owned(),
+        JsonTemplate::String(tpl("${items}")),
+    )]);
+    let runner = runner(vec![
+        extracts_items(get("/items")),
+        posting("/json", Body::Json(whole)),
+        posting("/text", Body::Text(tpl("${items}"))),
+    ]);
+    for (sent, stored) in rows {
+        let fake = Fake::new(vec![
+            answer(200, &[], sent),
+            ok(200, Duration::ZERO),
+            ok(200, Duration::ZERO),
+        ]);
+        let (end, reports) = run(&runner, &fake, &fake.timer());
+        assert_eq!(failures(&reports), [None, None, None], "{sent}");
+        assert_eq!(end, IterationEnd::Completed, "{sent}");
+        let requests = fake.requests();
+        let Some(HttpBody::Json(json)) = &requests[1].body else {
+            panic!("{sent}: a json body is sent");
+        };
+        assert_eq!(json.as_str(), format!(r#"{{"items":{stored}}}"#), "{sent}");
+        assert_eq!(
+            requests[2].body,
+            Some(HttpBody::Text(stored.to_owned())),
+            "{sent}"
+        );
+    }
+}
+
+/// A stored list goes into a `query` value as its stored text, which the
+/// executor percent-encodes, and is percent-encoded from that text in a
+/// URL's path.
+#[test]
+fn a_stored_list_in_a_query_is_encoded_from_its_spelling() {
+    let step = with(get("/items/${items}"), |r| {
+        r.query = vec![("q".to_owned(), tpl("${items}"))];
+    });
+    let runner = runner(vec![extracts_items(get("/items")), step]);
+    let fake = Fake::new(vec![
+        answer(200, &[], r#"{"items":["\u00e9"]}"#),
+        ok(200, Duration::ZERO),
+    ]);
+    let (end, reports) = run(&runner, &fake, &fake.timer());
+    assert_eq!(failures(&reports), [None, None]);
+    assert_eq!(end, IterationEnd::Completed);
+    let requests = fake.requests();
+    assert_eq!(requests[1].query, named("q", r#"["\u00e9"]"#));
+    assert_eq!(fake.paths()[1], "/items/%5B%22%5Cu00e9%22%5D");
+}
+
+/// A stored list nested 127 levels fits a `json` body one level in, which
+/// then nests 128, and is too deep two levels in: the step fails as
+/// `unset_variable` and sends nothing.
+#[test]
+fn a_stored_list_at_the_depth_limit() {
+    let mut deep = JsonValue::Number(JsonNumber::Int(1));
+    for _ in 0..127 {
+        deep = JsonValue::Array(vec![deep]);
+    }
+    let whole = || JsonTemplate::String(tpl("${u}"));
+    let once = JsonTemplate::Array(vec![whole()]);
+    let twice = JsonTemplate::Array(vec![JsonTemplate::Array(vec![whole()])]);
+    let empty = Variables::new();
+    let scopes = Scopes {
+        env: &empty,
+        global: &empty,
+        scenario: &empty,
+    };
+
+    let runner = reading(None, vec![posting("/a", Body::Json(once))]);
+    let fake = Fake::new(vec![ok(200, Duration::ZERO)]);
+    let mut held = user(&[("u", deep.clone())]);
+    let (end, reports) = run_as(&runner, &fake, &fake.timer(), &mut held, FIRST, scopes);
+    assert_eq!(failures(&reports), [None]);
+    assert_eq!(end, IterationEnd::Completed);
+    let Some(HttpBody::Json(json)) = &fake.requests()[0].body else {
+        panic!("a json body is sent");
+    };
+    let want = format!("{}1{}", "[".repeat(128), "]".repeat(128));
+    assert_eq!((json.as_str(), json.depth()), (want.as_str(), 128));
+
+    let runner = reading(None, vec![posting("/a", Body::Json(twice))]);
+    let mut held = user(&[("u", deep)]);
+    sends_nothing(&runner, &mut held, scopes, "two levels in");
+}
