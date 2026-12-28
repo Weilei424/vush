@@ -1250,6 +1250,99 @@ fn a_late_clock_reading_after_a_yield_takes_the_new_level() {
     assert_eq!(sim.panics(), 0);
 }
 
+/// The simulated clock, moved on to each deadline as a wait for it is made,
+/// as if the work before the wait had taken that long. So every wait the
+/// scheduler makes is over at once, and its next wake, with its batch, comes
+/// in the same poll.
+struct Overdue {
+    sim: Sim,
+}
+
+impl Timer for Overdue {
+    fn sleep(&self, duration: Duration) -> impl Future<Output = ()> + Send {
+        self.sim.sleep(duration)
+    }
+
+    fn sleep_until(&self, deadline: Instant) -> impl Future<Output = ()> + Send {
+        self.sim
+            .advance(deadline.saturating_duration_since(self.sim.now()));
+        self.sim.sleep_until(deadline)
+    }
+
+    fn now(&self) -> Instant {
+        self.sim.now()
+    }
+}
+
+#[test]
+fn a_poll_that_chains_batches_yields_after_1024_starts_in_all() {
+    // 600 users, then 1,200 from 1 ms and 1,800 from 2 ms, until 3 ms. Each
+    // batch starts 600, but the waits between them are over at once, so one
+    // poll runs batch after batch.
+    let stages = [
+        (600, ms(1)),
+        (1_200, Duration::ZERO),
+        (1_200, ms(1)),
+        (1_800, Duration::ZERO),
+        (1_800, ms(1)),
+    ];
+    let sim = Sim::new();
+    let log = Log::new(&sim);
+    let scenarios = vec![closed("s0", ramp(600, &stages), vec![wait(ms(1))])];
+    let team = Team {
+        runner: Arc::new(ScenarioRunner::new(plan(None, scenarios), 0).unwrap()),
+        executor: Arc::new(Fake::new(vec![])),
+        timer: Arc::new(Overdue { sim: sim.clone() }),
+        env: Arc::default(),
+        global: Arc::default(),
+        scenario: Arc::default(),
+    };
+    let load = ClosedLoad::new(team).unwrap();
+    let mut run = pin!(load.run(&sim, Arc::new(log.clone())));
+    let wakes = Arc::new(Wakes::default());
+    let waker = Waker::from(Arc::clone(&wakes));
+    let mut context = Context::from_waker(&waker);
+    let at = |id: u32| match id {
+        1..=600 => Duration::ZERO,
+        601..=1_200 => ms(1),
+        _ => ms(2),
+    };
+    // The first poll starts the first batch's 600 users and 424 of the
+    // second's, then yields.
+    assert!(run.as_mut().poll(&mut context).is_pending());
+    let first: Vec<_> = (1..=1_024).map(|id| (at(id), id)).collect();
+    assert_eq!(starts(&log.seen()), first);
+    assert_eq!(wakes.0.load(Ordering::SeqCst), 1);
+    // The second starts the second batch's other 176 and the third's 600,
+    // 776 in all, and then waits for the users, past the end.
+    assert!(run.as_mut().poll(&mut context).is_pending());
+    let expected: Vec<_> = (1..=1_800).map(|id| (at(id), id)).collect();
+    assert_eq!(starts(&log.seen()), expected);
+    assert_eq!(wakes.0.load(Ordering::SeqCst), 1);
+    assert_eq!(sim.elapsed(), ms(3));
+
+    // The users first run at the end, so each stops before its `vu_setup`.
+    let ran = run_to_return(&sim, &log, run.as_mut());
+    assert_eq!(
+        ran.end,
+        ClosedEnd {
+            unfinished: 0,
+            failed_setups: 0,
+            failed_teardowns: 0
+        }
+    );
+    check_numbers(&ran.seen, 1, 1_800);
+    for (start, id) in expected {
+        assert_eq!(
+            of(&ran.seen, id),
+            [(start, Seen::Start), (ms(3), Seen::End)],
+            "user {id}"
+        );
+    }
+    assert_eq!(ran.at, ms(3));
+    assert_eq!(sim.panics(), 0);
+}
+
 /// A scenario of `load` and `steps` whose users run `vu_setup` and
 /// `vu_teardown`.
 fn hooked(
