@@ -1098,6 +1098,158 @@ fn a_batch_takes_each_level_change_it_crosses_as_it_starts_users() {
     assert_eq!(ran.at, ms(51));
 }
 
+/// The simulated clock, counting its readings.
+struct Reads {
+    sim: Sim,
+    count: AtomicUsize,
+}
+
+impl Reads {
+    fn count(&self) -> usize {
+        self.count.load(Ordering::SeqCst)
+    }
+}
+
+impl Timer for Reads {
+    fn sleep(&self, duration: Duration) -> impl Future<Output = ()> + Send {
+        self.sim.sleep(duration)
+    }
+
+    fn sleep_until(&self, deadline: Instant) -> impl Future<Output = ()> + Send {
+        self.sim.sleep_until(deadline)
+    }
+
+    fn now(&self) -> Instant {
+        self.count.fetch_add(1, Ordering::SeqCst);
+        self.sim.now()
+    }
+}
+
+#[test]
+fn a_batch_of_more_than_1024_starts_yields_between_parts() {
+    // 2,049 users are due at time zero, so the first wake starts them all in
+    // one batch.
+    let sim = Sim::new();
+    let log = Log::new(&sim);
+    let reads = Arc::new(Reads {
+        sim: sim.clone(),
+        count: AtomicUsize::new(0),
+    });
+    let scenarios = vec![closed("s0", counted(2_049, 1), vec![wait(ms(1))])];
+    let team = Team {
+        runner: Arc::new(ScenarioRunner::new(plan(None, scenarios), 0).unwrap()),
+        executor: Arc::new(Fake::new(vec![])),
+        timer: Arc::clone(&reads),
+        env: Arc::default(),
+        global: Arc::default(),
+        scenario: Arc::default(),
+    };
+    let load = ClosedLoad::new(team).unwrap();
+    let mut run = pin!(load.run(&sim, Arc::new(log.clone())));
+    let wakes = Arc::new(Wakes::default());
+    let waker = Waker::from(Arc::clone(&wakes));
+    let mut context = Context::from_waker(&waker);
+    // Each poll: the users started by its end, the clock readings it took
+    // and the wakes so far. The clock moves on 1 ms between polls, as other
+    // tasks would take it.
+    let mut parts = Vec::new();
+    for part in 0..3 {
+        if part > 0 {
+            sim.advance(ms(1));
+        }
+        let before = reads.count();
+        assert!(run.as_mut().poll(&mut context).is_pending());
+        let started = starts(&log.seen()).len();
+        parts.push((
+            started,
+            reads.count() - before,
+            wakes.0.load(Ordering::SeqCst),
+        ));
+    }
+    // The first poll reads time zero and the wake's time. Each start reads
+    // the clock before it, and the last reading finds no place to fill. A
+    // part that ends after 1,024 starts asks to be polled again. The last
+    // waits for its users.
+    assert_eq!(
+        parts,
+        [(1_024, 2 + 1_024, 1), (2_048, 1_024, 2), (2_049, 2, 2)]
+    );
+    let expected: Vec<_> = (1..=2_049)
+        .map(|id| (ms(u64::from((id - 1) / 1_024)), id))
+        .collect();
+    assert_eq!(starts(&log.seen()), expected);
+
+    // Every user runs its iteration once the simulation runs its tasks, at
+    // 2 ms.
+    let ran = run_to_return(&sim, &log, run.as_mut());
+    assert_eq!(
+        ran.end,
+        ClosedEnd {
+            unfinished: 0,
+            failed_setups: 0,
+            failed_teardowns: 0
+        }
+    );
+    check_numbers(&ran.seen, 1, 2_049);
+    for (start, id) in expected {
+        assert_eq!(of(&ran.seen, id), life(start, &[ms(3)]), "user {id}");
+    }
+    assert_eq!(ran.at, ms(3));
+    assert_eq!(sim.panics(), 0);
+}
+
+#[test]
+fn a_late_clock_reading_after_a_yield_takes_the_new_level() {
+    // 2,049 users from time zero, falling to 1,000 at 1 ms, until 1,001 ms.
+    let stages = [(2_049, ms(1)), (1_000, Duration::ZERO), (1_000, secs(1))];
+    let sim = Sim::new();
+    let log = Log::new(&sim);
+    let scenarios = vec![closed("s0", ramp(2_049, &stages), vec![wait(ms(100))])];
+    let load = ClosedLoad::new(team(scenarios, 0, &sim)).unwrap();
+    let mut run = pin!(load.run(&sim, Arc::new(log.clone())));
+    let mut context = Context::from_waker(Waker::noop());
+    assert!(run.as_mut().poll(&mut context).is_pending());
+    let first: Vec<_> = (1..=1_024).map(|id| (Duration::ZERO, id)).collect();
+    assert_eq!(starts(&log.seen()), first);
+    // Other tasks take the clock past the fall before the batch goes on. Its
+    // first reading after the yield takes the level of 1,000: it stops the
+    // places above it and starts no user.
+    sim.advance(ms(2));
+    assert!(run.as_mut().poll(&mut context).is_pending());
+    assert_eq!(starts(&log.seen()), first);
+
+    let ran = run_to_return(&sim, &log, run.as_mut());
+    assert_eq!(
+        ran.end,
+        ClosedEnd {
+            unfinished: 0,
+            failed_setups: 0,
+            failed_teardowns: 0
+        }
+    );
+    check_numbers(&ran.seen, 1, 2_049);
+    assert_eq!(starts(&ran.seen), first);
+    // The stopped users run nothing. The others first run at 2 ms, and run
+    // iterations of 100 ms until the end.
+    let iterations: Vec<_> = (1..=10).map(|k| ms(2 + 100 * k)).collect();
+    for id in 1..=1_000 {
+        assert_eq!(
+            of(&ran.seen, id),
+            life(Duration::ZERO, &iterations),
+            "user {id}"
+        );
+    }
+    for id in 1_001..=1_024 {
+        assert_eq!(
+            of(&ran.seen, id),
+            [(Duration::ZERO, Seen::Start), (ms(2), Seen::End)],
+            "user {id}"
+        );
+    }
+    assert_eq!(ran.at, ms(1_002));
+    assert_eq!(sim.panics(), 0);
+}
+
 /// A scenario of `load` and `steps` whose users run `vu_setup` and
 /// `vu_teardown`.
 fn hooked(
