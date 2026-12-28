@@ -28,7 +28,7 @@ pub use build::RunnerError;
 pub use closed::{ClosedEnd, ClosedLoad, Spawn, Team, UserSinks};
 pub use failure::StepFailure;
 pub use file::FileRunner;
-pub use inputs::{Iteration, Scopes, UserState, Variables, Vu};
+pub use inputs::{Iteration, Scopes, Stored, UserState, Variables, Vu};
 pub use numbers::UserNumbers;
 pub use report::{HookEnd, IterationEnd, StepId, StepReport, StepSink};
 pub use scenario::ScenarioRunner;
