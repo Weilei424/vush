@@ -39,8 +39,8 @@ struct Arrival {
 struct Held {
     /// Each `/probe/<token>`'s token and `Cookie`.
     probes: Vec<(String, String)>,
-    /// Each `/echo`'s body.
-    echoes: Vec<Vec<u8>>,
+    /// Each `/echo`'s body and `Cookie`.
+    echoes: Vec<(Vec<u8>, String)>,
     /// Each `/bye/<token>`'s token and `Cookie`.
     byes: Vec<(String, String)>,
     in_flight: u32,
@@ -99,8 +99,8 @@ async fn answer(request: Request<Incoming>, peer: SocketAddr, log: Arc<Mutex<Log
         held.in_flight += 1;
         held.most_in_flight = held.most_in_flight.max(held.in_flight);
         match route {
-            "/probe" => held.probes.push((token.to_owned(), cookie)),
-            "/bye" => held.byes.push((token.to_owned(), cookie)),
+            "/probe" => held.probes.push((token.to_owned(), cookie.clone())),
+            "/bye" => held.byes.push((token.to_owned(), cookie.clone())),
             _ => {}
         }
     }
@@ -113,7 +113,7 @@ async fn answer(request: Request<Incoming>, peer: SocketAddr, log: Arc<Mutex<Log
     let held = log.users.get_mut(&vu).expect("counted above");
     held.in_flight -= 1;
     if route == "/echo" {
-        held.echoes.push(body.to_vec());
+        held.echoes.push((body.to_vec(), cookie));
     }
     if route == "/login" {
         let cookie = format!("user={vu}");
@@ -241,7 +241,11 @@ fn assert_own_values(log: &Log, vu: u32) {
     );
     let body = echo_body(vu);
     assert!(
-        held.echoes.iter().all(|sent| sent == body.as_bytes()),
+        held.echoes.iter().all(|(sent, _)| sent == body.as_bytes()),
+        "user {vu}: {held:?}"
+    );
+    assert!(
+        held.echoes.iter().all(|(_, cookie)| *cookie == own.1),
         "user {vu}: {held:?}"
     );
     assert_eq!(held.most_in_flight, 1, "user {vu}: {held:?}");
@@ -336,12 +340,15 @@ async fn two_scenarios_keep_their_own_pools() {
 }
 
 /// The level goes up to 50, down to 10, up to 50 and down to 0, so numbers
-/// past 10 are handed out twice.
+/// past 10 are handed out twice. It holds at 10 and at the second 50, so a
+/// stall shorter than 200 ms can't skip the fall or the second rise.
 #[tokio::test(flavor = "multi_thread")]
 async fn ramp_reuses_numbers_without_overlap() {
     let server = Server::spawn().await;
     let load = "{ model: closed_vus, stages: [{ to: 50, over: 100ms }, \
-                { to: 10, over: 100ms }, { to: 50, over: 100ms }, { to: 0, over: 100ms }] }";
+                { to: 10, over: 100ms }, { to: 10, over: 200ms }, \
+                { to: 50, over: 100ms }, { to: 50, over: 200ms }, \
+                { to: 0, over: 100ms }] }";
     // A short wait, to keep the log small.
     let wait = "\n      - wait: 5ms";
     let users = scenario("ramp", server.addr, "persist", load, wait);
@@ -393,7 +400,7 @@ fn the_scale_log_shows_no_secret() {
     let secret = || ("canary-token".to_owned(), "user=canary-cookie".to_owned());
     let held = Held {
         probes: vec![secret()],
-        echoes: vec![b"canary-body".to_vec()],
+        echoes: vec![(b"canary-body".to_vec(), secret().1)],
         byes: vec![secret()],
         ..Held::default()
     };
