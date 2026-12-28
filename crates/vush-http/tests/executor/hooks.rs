@@ -18,7 +18,7 @@ use vush_core::protocol::http::HttpExecutor;
 use vush_core::protocol::{FailureKind, FailureStage, JsonValue, Outcome};
 use vush_core::runner::{
     FileRunner, HookEnd, Iteration, IterationEnd, ScenarioRunner, Scopes, StepFailure, StepReport,
-    UserState, Variables, Vu,
+    Stored, UserState, Variables, Vu,
 };
 use vush_http::Executors;
 
@@ -261,7 +261,7 @@ async fn a_global_token_reaches_scenario_hooks_and_users_on_the_wire() {
     assert_eq!(seen[2].2, "EUR");
     assert_eq!(
         global.get("token"),
-        Some(&JsonValue::String("tok".to_owned()))
+        Some(Stored::Scalar(&JsonValue::String("tok".to_owned())))
     );
 }
 
