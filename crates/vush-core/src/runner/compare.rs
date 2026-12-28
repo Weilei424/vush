@@ -7,27 +7,31 @@
 //! compare as text, letter case included, with no Unicode normalization.
 //!
 //! The value compared can come from anywhere: a path in a body, or a
-//! variable.
+//! variable. A stored list or object is held as text, and is read back into
+//! a tree only while a comparison with another list or object is judged,
+//! then dropped.
 
 use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::HashMap;
 
 use crate::plan::{Comparison, JsonNumber, Scalar};
-use crate::protocol::JsonValue;
+use crate::protocol::{JsonText, JsonValue};
 
-use super::render::{self, Budget, Unset, Values, Weigh};
+use super::read;
+use super::render::{self, Budget, Got, Unset, Values, Weigh};
 
 /// A comparison's expected side, with its references filled in. It can hold
 /// values from variables, so it has no `Debug`. A whole `"${x}"` in
-/// `equals` or `not_equals` borrows the stored value, for `'v`.
+/// `equals` or `not_equals` borrows the stored value, a list's or object's
+/// as its text, for `'v`.
 pub(super) enum Expected<'v> {
     /// Whether there is a value at all. A `null` is one.
     Exists(bool),
     /// A value of the same type and the same value.
-    Equals(Cow<'v, JsonValue>),
+    Equals(Got<'v>),
     /// The opposite of `Equals`, wherever `Equals` can be judged.
-    NotEquals(Cow<'v, JsonValue>),
+    NotEquals(Got<'v>),
     /// A number greater than this one.
     Gt(JsonNumber),
     /// A number greater than or equal to this one.
@@ -72,9 +76,7 @@ impl<'v> Expected<'v> {
     /// meets must be given in full, as [`Seen::Value`], to be judged.
     pub(super) fn wants_whole(&self) -> bool {
         match self {
-            Self::Equals(value) | Self::NotEquals(value) => {
-                matches!(**value, JsonValue::Array(_) | JsonValue::Object(_))
-            }
+            Self::Equals(want) | Self::NotEquals(want) => Side::from(want).whole(),
             _ => false,
         }
     }
@@ -82,17 +84,14 @@ impl<'v> Expected<'v> {
 
 /// The value `scalar` stands for: as written, or, for a string, filled in
 /// by [`render::typed`] within `budget`.
-fn filled<'v>(
-    scalar: &Scalar,
-    values: &Values<'v>,
-    budget: &mut Budget,
-) -> Result<Cow<'v, JsonValue>, Unset> {
-    match scalar {
-        Scalar::Null => Ok(Cow::Owned(JsonValue::Null)),
-        Scalar::Bool(value) => Ok(Cow::Owned(JsonValue::Bool(*value))),
-        Scalar::Number(number) => Ok(Cow::Owned(JsonValue::Number(*number))),
-        Scalar::String(template) => render::typed(template, values, budget),
-    }
+fn filled<'v>(scalar: &Scalar, values: &Values<'v>, budget: &mut Budget) -> Result<Got<'v>, Unset> {
+    let value = match scalar {
+        Scalar::Null => JsonValue::Null,
+        Scalar::Bool(value) => JsonValue::Bool(*value),
+        Scalar::Number(number) => JsonValue::Number(*number),
+        Scalar::String(template) => return render::typed(template, values, budget),
+    };
+    Ok(Got::Value(Cow::Owned(value)))
 }
 
 /// What a comparison sees: at a path in a body, or in a variable. It can
@@ -103,6 +102,9 @@ pub(super) enum Seen<'v> {
     Missing,
     /// A value. A list or object given here is compared in full.
     Value(&'v JsonValue),
+    /// A list or object held in a variable, as its text, which is read back
+    /// only to compare it in full with another list or object.
+    Text(&'v JsonText),
     /// A list, not copied. It never equals a scalar, and can't be compared
     /// with a whole list or object, so `equals` and `not_equals` of one
     /// both fail.
@@ -124,14 +126,14 @@ fn holds(seen: Seen<'_>, expected: &Expected<'_>) -> bool {
         Expected::Exists(exists) => *exists != matches!(seen, Seen::Missing),
         Expected::Equals(want) => {
             #[cfg(test)]
-            if matches!(want, Cow::Borrowed(_)) {
+            if stored_at(want).is_some() {
                 note_compared();
             }
             equal_to(seen, want) == Some(true)
         }
         Expected::NotEquals(want) => {
             #[cfg(test)]
-            if matches!(want, Cow::Borrowed(_)) {
+            if stored_at(want).is_some() {
                 note_compared();
             }
             equal_to(seen, want) == Some(false)
@@ -222,19 +224,18 @@ impl<'t> Judged<'t> {
     /// remembering `equals` and `not_equals` against a stored value.
     fn compare(&mut self, id: Option<usize>, seen: Seen<'_>, expected: &Expected<'_>) -> bool {
         match (id, expected) {
-            (Some(id), Expected::Equals(Cow::Borrowed(want))) => {
-                self.equal(id, seen, want) == Some(true)
-            }
-            (Some(id), Expected::NotEquals(Cow::Borrowed(want))) => {
-                self.equal(id, seen, want) == Some(false)
-            }
+            (Some(id), Expected::Equals(want)) => self.equal(id, seen, want) == Some(true),
+            (Some(id), Expected::NotEquals(want)) => self.equal(id, seen, want) == Some(false),
             _ => holds(seen, expected),
         }
     }
 
-    /// [`equal_to`] of the value `id` stands for and the stored value `want`.
-    fn equal(&mut self, id: usize, seen: Seen<'_>, want: &JsonValue) -> Option<bool> {
-        let stored = std::ptr::from_ref(want) as usize;
+    /// [`equal_to`] of the value `id` stands for and `want`, remembered when
+    /// `want` is stored.
+    fn equal(&mut self, id: usize, seen: Seen<'_>, want: &Got<'_>) -> Option<bool> {
+        let Some(stored) = stored_at(want) else {
+            return equal_to(seen, want);
+        };
         *self.equal.entry((id, stored)).or_insert_with(|| {
             #[cfg(test)]
             note_compared();
@@ -243,17 +244,71 @@ impl<'t> Judged<'t> {
     }
 }
 
+/// The address of `want` where it is stored, or `None` for a value made
+/// anew.
+fn stored_at(want: &Got<'_>) -> Option<usize> {
+    match want {
+        Got::Value(Cow::Borrowed(value)) => Some(std::ptr::from_ref(*value).addr()),
+        Got::Text(text) => Some(std::ptr::from_ref(*text).addr()),
+        Got::Value(Cow::Owned(_)) => None,
+    }
+}
+
+/// One side of `equals` or `not_equals`, as it is held.
+#[derive(Clone, Copy)]
+enum Side<'a> {
+    /// A value, as a tree.
+    Tree(&'a JsonValue),
+    /// A stored list or object, as its text.
+    Text(&'a JsonText),
+}
+
+impl<'a> From<&'a Got<'_>> for Side<'a> {
+    fn from(got: &'a Got<'_>) -> Self {
+        match got {
+            Got::Value(value) => Side::Tree(value),
+            Got::Text(text) => Side::Text(text),
+        }
+    }
+}
+
+impl Side<'_> {
+    /// Whether this is a list or an object.
+    fn whole(self) -> bool {
+        match self {
+            Side::Tree(value) => matches!(value, JsonValue::Array(_) | JsonValue::Object(_)),
+            Side::Text(_) => true,
+        }
+    }
+}
+
 /// Whether `seen` equals `want`, or `None` when that can't be judged, so
 /// `equals` and `not_equals` both fail: nothing there, a value that can't be
 /// held, a list or object not given in full against a list or object, or a
 /// NaN that [`equal`] meets.
-fn equal_to(seen: Seen<'_>, want: &JsonValue) -> Option<bool> {
-    let whole = matches!(want, JsonValue::Array(_) | JsonValue::Object(_));
-    match seen {
-        Seen::Missing | Seen::Unheld => None,
-        Seen::List | Seen::Object if whole => None,
-        Seen::List | Seen::Object => Some(false),
-        Seen::Value(value) => equal(value, want),
+fn equal_to(seen: Seen<'_>, want: &Got<'_>) -> Option<bool> {
+    let want = Side::from(want);
+    let seen = match seen {
+        Seen::Missing | Seen::Unheld => return None,
+        Seen::List | Seen::Object if want.whole() => return None,
+        Seen::List | Seen::Object => return Some(false),
+        Seen::Value(value) => Side::Tree(value),
+        Seen::Text(text) => Side::Text(text),
+    };
+    equal_sides(seen, want)
+}
+
+/// [`equal`] of `seen` and `want`. A stored text is read back into a tree
+/// only when both sides are lists or objects, so at most two trees exist,
+/// and each is dropped before this returns. A list or object never equals a
+/// scalar, so against one a text is unequal, read or not.
+fn equal_sides(seen: Side<'_>, want: Side<'_>) -> Option<bool> {
+    match (seen, want) {
+        (Side::Tree(seen), Side::Tree(want)) => equal(seen, want),
+        (seen, want) if !(seen.whole() && want.whole()) => Some(false),
+        (Side::Text(seen), Side::Text(want)) => equal(&read::tree(seen), &read::tree(want)),
+        (Side::Text(seen), Side::Tree(want)) => equal(&read::tree(seen), want),
+        (Side::Tree(seen), Side::Text(want)) => equal(seen, &read::tree(want)),
     }
 }
 
@@ -326,10 +381,9 @@ fn same_members(a: &[(String, JsonValue)], b: &[(String, JsonValue)]) -> Option<
 
 /// The order of two numbers by value, exactly. Two integers compare as
 /// `i128`, which holds every `Int` and `UInt`, and two floats as `f64`.
-/// `None` when either is NaN. No plan or body holds one, but a variable a
-/// library caller sets can, and a NaN is never judged: it has no order,
-/// and [`equal`] gives `None` for it, so `equals` and `not_equals` both
-/// fail.
+/// `None` when either is NaN. No plan, body or store holds one, but should
+/// one ever be met, it is never judged: it has no order, and [`equal`] gives
+/// `None` for it, so `equals` and `not_equals` both fail.
 fn order(a: JsonNumber, b: JsonNumber) -> Option<Ordering> {
     match (Exact::from(a), Exact::from(b)) {
         (Exact::Integer(a), Exact::Integer(b)) => Some(a.cmp(&b)),
@@ -429,8 +483,8 @@ mod tests {
     /// `not_equals: want`.
     fn equality(seen: Seen<'_>, want: &JsonValue) -> (bool, bool) {
         (
-            holds(seen, &Expected::Equals(Cow::Borrowed(want))),
-            holds(seen, &Expected::NotEquals(Cow::Borrowed(want))),
+            holds(seen, &Expected::Equals(Got::Value(Cow::Borrowed(want)))),
+            holds(seen, &Expected::NotEquals(Got::Value(Cow::Borrowed(want)))),
         )
     }
 
@@ -442,10 +496,10 @@ mod tests {
         [
             Expected::Exists(true),
             Expected::Exists(false),
-            Expected::Equals(Cow::Borrowed(same)),
-            Expected::Equals(Cow::Borrowed(other)),
-            Expected::NotEquals(Cow::Borrowed(same)),
-            Expected::NotEquals(Cow::Borrowed(other)),
+            Expected::Equals(Got::Value(Cow::Borrowed(same))),
+            Expected::Equals(Got::Value(Cow::Borrowed(other))),
+            Expected::NotEquals(Got::Value(Cow::Borrowed(same))),
+            Expected::NotEquals(Got::Value(Cow::Borrowed(other))),
             Expected::Gt(Int(4)),
             Expected::Contains("a".to_owned()),
         ]
@@ -759,16 +813,19 @@ mod tests {
 
     /// Codex's first review of P3.3. `equals` and `not_equals` of a whole
     /// `"${x}"` hold the stored value itself, not a copy, so a check that
-    /// names a large value many times holds it once.
+    /// names a large value many times holds it once. A list is held as its
+    /// stored text.
     #[test]
     fn a_whole_reference_is_expected_where_it_is_stored() {
         use std::num::NonZeroU32;
 
-        use super::super::inputs::{Scopes, Variables, Vu};
+        use super::super::inputs::{Scopes, Stored, Variables, Vu};
 
         let mut user = Variables::new();
-        user.set("x", list(vec![int(1), string("a")]));
-        let stored = user.get("x").expect("`x` is set");
+        user.set("x", list(vec![int(1), string("a")])).unwrap();
+        let Some(Stored::Text(stored)) = user.get("x") else {
+            panic!("`x` is held as its text");
+        };
         let empty = Variables::new();
         let values = Values {
             vu: Some(Vu {
@@ -783,13 +840,13 @@ mod tests {
             },
         };
         let whole = || Scalar::String("${x}".parse().expect("a template"));
-        let Ok(Expected::Equals(Cow::Borrowed(want))) =
+        let Ok(Expected::Equals(Got::Text(want))) =
             Expected::fill(&Comparison::Equals(whole()), &values, &mut Budget::new())
         else {
             panic!("`equals` borrows `x`");
         };
         assert!(std::ptr::eq(want, stored));
-        let Ok(Expected::NotEquals(Cow::Borrowed(want))) =
+        let Ok(Expected::NotEquals(Got::Text(want))) =
             Expected::fill(&Comparison::NotEquals(whole()), &values, &mut Budget::new())
         else {
             panic!("`not_equals` borrows `x`");
@@ -797,9 +854,83 @@ mod tests {
         assert!(std::ptr::eq(want, stored));
     }
 
-    /// Only a library caller can set a NaN, in a variable, but wherever one
-    /// meets a number it is never judged: `equals` and `not_equals` both
-    /// fail, at any depth and wherever it sits, and so does every order.
+    /// `value` as a store holds a list or object: its compact text.
+    fn text_of(value: &JsonValue) -> JsonText {
+        JsonText::from_value(value).unwrap()
+    }
+
+    /// `got` again, for a second comparison.
+    fn again<'a>(got: &Got<'a>) -> Got<'a> {
+        match got {
+            Got::Value(Cow::Borrowed(value)) => Got::Value(Cow::Borrowed(value)),
+            Got::Value(Cow::Owned(value)) => Got::Value(Cow::Owned(value.clone())),
+            Got::Text(text) => Got::Text(text),
+        }
+    }
+
+    /// A stored list or object, seen or expected as its text, gives the
+    /// answers its tree gave. Its text is read back only to compare it with
+    /// another list or object, and against a scalar, a kind not copied or
+    /// any other comparison, it is judged from its kind alone.
+    #[test]
+    fn a_stored_text_compares_as_its_tree() {
+        let a = object(vec![("a", int(1)), ("b", list(vec![int(2)]))]);
+        let reordered = object(vec![("b", list(vec![float(2.0)])), ("a", int(1))]);
+        let other = object(vec![("a", int(1))]);
+        let (a_text, reordered_text) = (text_of(&a), text_of(&reordered));
+        let one = int(1);
+        let read_back = |seen: Seen<'_>, want: Got<'_>| {
+            let before = read::trees();
+            let answers = (
+                holds(seen, &Expected::Equals(again(&want))),
+                holds(seen, &Expected::NotEquals(want)),
+            );
+            (answers, read::trees() - before)
+        };
+        let rows = [
+            (
+                Seen::Text(&a_text),
+                Got::Text(&reordered_text),
+                (true, false),
+                4,
+            ),
+            (
+                Seen::Value(&a),
+                Got::Text(&reordered_text),
+                (true, false),
+                2,
+            ),
+            (
+                Seen::Text(&a_text),
+                Got::Value(Cow::Borrowed(&reordered)),
+                (true, false),
+                2,
+            ),
+            (Seen::Value(&other), Got::Text(&a_text), (false, true), 2),
+            (
+                Seen::Text(&a_text),
+                Got::Value(Cow::Owned(int(1))),
+                (false, true),
+                0,
+            ),
+            (Seen::Value(&one), Got::Text(&a_text), (false, true), 0),
+            (Seen::Object, Got::Text(&a_text), (false, false), 0),
+            (Seen::Missing, Got::Text(&a_text), (false, false), 0),
+        ];
+        for (row, (seen, want, answers, trees)) in rows.into_iter().enumerate() {
+            assert_eq!(read_back(seen, want), (answers, trees), "row {row}");
+        }
+        let seen = Seen::Text(&a_text);
+        assert!(holds(seen, &Expected::Exists(true)));
+        assert!(!holds(seen, &Expected::Exists(false)));
+        assert!(!holds(seen, &Expected::Gt(Int(0))));
+        assert!(!holds(seen, &Expected::Lte(Int(0))));
+        assert!(!holds(seen, &Expected::Contains("a".to_owned())));
+    }
+
+    /// No plan, body or store holds a NaN, but wherever one meets a number
+    /// it is never judged: `equals` and `not_equals` both fail, at any depth
+    /// and wherever it sits, and so does every order.
     #[test]
     fn a_nan_is_never_judged() {
         let nan = float(f64::NAN);
