@@ -20,8 +20,13 @@ use super::report::{HookEnd, StepSink};
 use super::scenario::ScenarioRunner;
 use super::step::Timer;
 use super::user::{IterationSink, Shared, User};
+use super::walk::Yield;
 use crate::plan::{ClosedStop, ClosedVusLoad, LoadModel};
 use crate::protocol::http::HttpExecutor;
+
+/// A batch yields before it reads the clock for its next start whenever the
+/// users it has started so far are a positive multiple of this.
+const STARTS_PER_YIELD: u64 = 1_024;
 
 /// Starts the scheduler's tasks on the caller's runtime, so core needs no
 /// runtime of its own.
@@ -128,6 +133,10 @@ pub struct ClosedEnd {
 ///   takes the new level from that reading, stops the places above it, and
 ///   goes on starting the new level's users. So every pass of a batch either
 ///   starts a user or ends the batch.
+/// - **A long batch.** A batch yields once after every 1,024 starts, so the
+///   runtime can run other tasks, including the users it just started,
+///   before the batch goes on. The part after a yield takes its level from
+///   its first clock reading, as every start does.
 /// - **Users.** Each user is a new [`User`] with a new session from the
 ///   executor and no variables, even one that takes a number another user
 ///   left. Its sinks come from [`UserSinks`], and its step sink gets the
@@ -192,15 +201,17 @@ impl<E: HttpExecutor, T: Timer> ClosedLoad<E, T> {
     /// or a user's end, whichever is first. Each wake takes its level from
     /// one reading of the clock, made after it has taken the users that
     /// ended, so a late wake catches up in one step. It also reads the clock
-    /// once before each user it starts. A reading that reaches the end ends
-    /// the batch. One that reaches the next level change gives the batch its
-    /// new level, and stops the places above it, before the batch goes on. It
-    /// returns once the end has passed, or at once for `iterations`, and every
-    /// user it started has ended, its `vu_teardown` included. So it can
-    /// return up to the longer of an iteration and a `vu_setup`, plus a
-    /// `vu_teardown`, after the end, with the timer waking on time. A hook
-    /// or iteration ends at its limit only once the timer wakes it, so each
-    /// late wake adds its lateness.
+    /// once before each user it starts, and a batch yields before that
+    /// reading after every 1,024 starts, so one poll starts at most 1,024
+    /// users. A reading that reaches the end ends the batch. One that reaches
+    /// the next level change gives the batch its new level, and stops the
+    /// places above it, before the batch goes on. It returns once the end
+    /// has passed, or at once for `iterations`, and every user it started
+    /// has ended, its `vu_teardown` included. So it can return up to the
+    /// longer of an iteration and a `vu_setup`, plus a `vu_teardown`, after
+    /// the end, with the timer waking on time. A hook or iteration ends at
+    /// its limit only once the timer wakes it, so each late wake adds its
+    /// lateness.
     ///
     /// Dropping the future tells every user to stop: each finishes the
     /// `vu_setup` or iteration it is in on its own task, runs `vu_teardown`,
@@ -241,7 +252,13 @@ impl<E: HttpExecutor, T: Timer> ClosedLoad<E, T> {
             roster.stop_from(u64::from(first) + u64::from(level.users));
             let mut next = level.next.and_then(|next| zero.checked_add(next));
             if ramp || first_wake {
+                let mut started: u64 = 0;
                 loop {
+                    // Lets the runtime run other tasks during a long batch,
+                    // including the users just started.
+                    if started > 0 && started.is_multiple_of(STARTS_PER_YIELD) {
+                        Yield::default().await;
+                    }
                     // A long batch of starts can reach the end, or a level
                     // change, partway.
                     let read = team.timer.now();
@@ -275,6 +292,7 @@ impl<E: HttpExecutor, T: Timer> ClosedLoad<E, T> {
                         },
                     };
                     spawn.spawn(seat.run(limit, end));
+                    started += 1;
                 }
             }
             first_wake = false;
