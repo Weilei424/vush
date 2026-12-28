@@ -425,7 +425,6 @@ impl Future for Yield {
 
 #[cfg(test)]
 mod tests {
-    use std::borrow::Cow;
     use std::num::{NonZeroU32, NonZeroU64};
     use std::pin::pin;
     use std::sync::atomic::{AtomicU32, Ordering};
@@ -441,7 +440,7 @@ mod tests {
     };
     use crate::protocol::http::{HttpHop, HttpRequest, HttpResponse};
     use crate::protocol::{Failure, JsonValue};
-    use crate::runner::render::Unset;
+    use crate::runner::render::{Got, Unset};
     use crate::runner::{ScenarioRunner, Scopes, UserState, Variables, Vu};
 
     /// Polls a future once. These plans start too few steps to yield, and
@@ -728,8 +727,18 @@ mod tests {
     /// A store that holds `name` as the string `value`.
     fn holding(name: &str, value: &str) -> Variables {
         let mut store = Variables::new();
-        store.set(name, JsonValue::String(value.to_owned()));
         store
+            .set(name, JsonValue::String(value.to_owned()))
+            .unwrap();
+        store
+    }
+
+    /// The scalar `got` holds, as these stores hold only scalars.
+    fn scalar(got: Got<'_>) -> JsonValue {
+        match got {
+            Got::Value(value) => value.into_owned(),
+            Got::Text(_) => panic!("these stores hold no list or object"),
+        }
     }
 
     /// A file or scenario hook's values read its own store for its own scope,
@@ -754,7 +763,7 @@ mod tests {
             },
         };
         let values = state.values();
-        let read = |var: VarRef| values.get(&var).map(Cow::into_owned);
+        let read = |var: VarRef| values.get(&var).map(scalar);
         assert_eq!(read(VarRef::Global("x".into())), string("g"));
         assert_eq!(read(VarRef::Env("E".into())), string("e"));
         for var in unset.iter().cloned().chain([VarRef::Scenario("x".into())]) {
@@ -774,7 +783,7 @@ mod tests {
             },
         };
         let values = state.values();
-        let read = |var: VarRef| values.get(&var).map(Cow::into_owned);
+        let read = |var: VarRef| values.get(&var).map(scalar);
         assert_eq!(read(VarRef::Scenario("x".into())), string("s"));
         assert_eq!(read(VarRef::Global("g".into())), string("g"));
         assert_eq!(read(VarRef::Env("E".into())), string("e"));
@@ -797,7 +806,7 @@ mod tests {
             },
         };
         let values = state.values();
-        let read = |var: VarRef| values.get(&var).map(Cow::into_owned);
+        let read = |var: VarRef| values.get(&var).map(scalar);
         assert_eq!(read(VarRef::Vu("x".into())), string("u"));
         assert_eq!(
             read(VarRef::VuId),
