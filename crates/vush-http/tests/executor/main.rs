@@ -16,6 +16,7 @@ mod http1;
 mod pools;
 mod redirects;
 mod retries;
+mod scale;
 mod scenarios;
 mod send;
 mod streams;
