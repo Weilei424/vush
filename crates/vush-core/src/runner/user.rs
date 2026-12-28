@@ -337,6 +337,7 @@ mod tests {
     use super::*;
     use crate::plan::ResourceLimits;
     use crate::protocol::JsonValue;
+    use crate::runner::Stored;
 
     #[test]
     fn the_count_stops_at_u64_max() {
@@ -361,15 +362,18 @@ mod tests {
     fn reset_restores_the_state_the_first_iteration_started_from() {
         let mut user = User::new(NonZeroU32::MIN, 0_u32);
         user.state.session = 7;
-        user.state.variables.set("a", text("1"));
+        user.state.variables.set("a", text("1")).unwrap();
         reset(&mut user);
         for _ in 0..2 {
             user.state.session = 9;
             user.state.variables.remove("a");
-            user.state.variables.set("b", text("2"));
+            user.state.variables.set("b", text("2")).unwrap();
             reset(&mut user);
             assert_eq!(user.state.session, 7);
-            assert_eq!(user.state.variables.get("a"), Some(&text("1")));
+            assert_eq!(
+                user.state.variables.get("a"),
+                Some(Stored::Scalar(&text("1")))
+            );
             assert_eq!(user.state.variables.get("b"), None);
         }
     }
@@ -379,11 +383,14 @@ mod tests {
         let mut user = User::new(NonZeroU32::MIN, 0_u32);
         user.reset_state(StatePolicy::Persist);
         user.state.session = 9;
-        user.state.variables.set("a", text("1"));
+        user.state.variables.set("a", text("1")).unwrap();
         user.reset_state(StatePolicy::Persist);
         assert!(user.saved.is_none());
         assert_eq!(user.state.session, 9);
-        assert_eq!(user.state.variables.get("a"), Some(&text("1")));
+        assert_eq!(
+            user.state.variables.get("a"),
+            Some(Stored::Scalar(&text("1")))
+        );
     }
 
     #[test]
@@ -395,7 +402,10 @@ mod tests {
         let value = text(&"v".repeat(size));
         let mut user = User::new(NonZeroU32::MIN, 0_u32);
         for i in 0..count {
-            user.state.variables.set(format!("v{i}"), value.clone());
+            user.state
+                .variables
+                .set(format!("v{i}"), value.clone())
+                .unwrap();
         }
         reset(&mut user);
         let expected = user.state.variables.clone();
@@ -403,9 +413,10 @@ mod tests {
             user.state.variables.remove(&format!("v{i}"));
             user.state
                 .variables
-                .set(format!("v{}", i + 10), text("over"));
+                .set(format!("v{}", i + 10), text("over"))
+                .unwrap();
         }
-        user.state.variables.set("extra", text("more"));
+        user.state.variables.set("extra", text("more")).unwrap();
         reset(&mut user);
         assert_eq!(user.state.variables, expected);
     }
