@@ -152,10 +152,8 @@ impl ScenarioRunner {
     ///   step with a reference that can't be filled fails as
     ///   `unset_variable`: nothing is sent, and its report has no record. A
     ///   reference can't be filled when its name has no value, when text is
-    ///   wanted and its value has none (a `null`, or a value that can't be
-    ///   written as JSON), when it would nest a `json` body past 128 levels,
-    ///   or when it is a whole `"${x}"` in `equals` or `not_equals` whose
-    ///   value nests past 128 levels or holds a number that isn't finite.
+    ///   wanted and its value is `null`, which has none, or when it would
+    ///   nest a `json` body past 128 levels.
     ///   A step whose request and `expect` text together would fill in more
     ///   than [`MAX_FILLED_SIZE`](crate::plan::MAX_FILLED_SIZE) from their
     ///   templates fails the same way, and nothing is sent.
