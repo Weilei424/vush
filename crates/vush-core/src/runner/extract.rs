@@ -6,6 +6,7 @@ use crate::protocol::http::HttpResponse;
 
 use super::check::distinct;
 use super::failure::StepFailure;
+use super::inputs::Slot;
 use super::read::{Found, NotJson, Want, read};
 
 /// What a step's `json_path`s found in the body.
@@ -22,6 +23,11 @@ pub(super) struct JsonFound {
 /// `max_variable_size`, the scenario's or, in a file hook, the file's: the
 /// most bytes a value may have, as the response sent it.
 ///
+/// A header gives a string. A `json_path` gives a string, number, boolean
+/// or `null` as a value, and a list or object as its text, as the response
+/// spelled it with no whitespace between its tokens, which is never longer
+/// than what `limit` counted.
+///
 /// Every extraction is judged before any value is copied or any header string
 /// is built, so one that fails copies nothing.
 ///
@@ -34,7 +40,7 @@ pub(super) fn extract(
     response: &HttpResponse,
     limit: u64,
     mut read: Option<JsonFound>,
-) -> Result<Vec<JsonValue>, StepFailure> {
+) -> Result<Vec<Slot>, StepFailure> {
     let mut headers = Vec::new();
     let mut judged = 0;
     for extraction in extractions {
@@ -46,7 +52,7 @@ pub(super) fn extract(
                     None => read.insert(json(extractions, response, limit)?),
                 };
                 match read.found[read.places[judged]] {
-                    Found::Value(_) => judged += 1,
+                    Found::Value(_) | Found::Text(_) => judged += 1,
                     Found::Missing | Found::TooLarge | Found::Unkeepable => {
                         return Err(StepFailure::Extract);
                     }
@@ -67,10 +73,11 @@ pub(super) fn extract(
         .map(|extraction| match &extraction.source {
             ExtractSource::Header(_) => {
                 let text = headers.next().expect("each header was judged");
-                JsonValue::String(text.to_owned())
+                Slot::Scalar(JsonValue::String(text.to_owned()))
             }
             ExtractSource::JsonPath(_) => match from_json.next() {
-                Some(Found::Value(value)) => value,
+                Some(Found::Value(value)) => Slot::Scalar(value),
+                Some(Found::Text(text)) => Slot::Text(text),
                 _ => unreachable!("each json_path's result was judged a value"),
             },
         })
