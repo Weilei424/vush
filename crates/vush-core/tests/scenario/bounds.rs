@@ -25,7 +25,7 @@ fn one_at_a_time() -> MutexGuard<'static, ()> {
 /// A user whose `name` holds the string `value`, moved in, not copied.
 fn holding(name: &str, value: String) -> UserState<()> {
     let mut variables = Variables::new();
-    variables.set(name, JsonValue::String(value));
+    variables.set(name, JsonValue::String(value)).unwrap();
     UserState {
         session: (),
         variables,
@@ -129,7 +129,7 @@ fn the_cap_is_64_mib() {
     assert_eq!(failures(&reports), [None]);
     assert!(reports[0].record.is_some());
     assert_eq!(end, IterationEnd::Completed);
-    assert_eq!(user.variables.get("token"), Some(&s("new")));
+    assert_eq!(user.variables.get("token"), Some(Stored::Scalar(&s("new"))));
     drop(fake);
 
     let longer = format!("{URL}x");
