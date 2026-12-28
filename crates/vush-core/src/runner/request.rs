@@ -131,8 +131,9 @@ fn write_or_clear(
 /// Everything it fills is taken from `budget` before it is copied: the URL,
 /// or the filled `base` and `path`, header names and values, a text body and
 /// `body_contains` by their bytes, `query` and `form` names and values at
-/// three bytes per byte, a `json` body by its compact JSON, and comparison
-/// text by its bytes. Going over is `Unset`.
+/// three bytes per byte, a `json` body by the bytes it writes (a stored list
+/// or object by its stored text), and comparison text by its bytes. Going
+/// over is `Unset`.
 fn build<'a>(
     step: &'a RequestStep,
     base: Option<&Template>,
