@@ -22,7 +22,8 @@ use vush_core::protocol::{
 };
 use vush_core::runner::{
     FileRunner, HookEnd, Iteration, IterationEnd, LoopEnd, RunnerError, ScenarioRunner, Scopes,
-    Shared, StepFailure, StepReport, Stop, Timer, User, UserNumbers, UserState, Variables, Vu,
+    Shared, StepFailure, StepReport, Stop, Stored, Timer, User, UserNumbers, UserState, Variables,
+    Vu,
 };
 
 #[path = "scenario/bounds.rs"]
@@ -656,7 +657,7 @@ fn collect(
 fn vars(pairs: &[(&str, JsonValue)]) -> Variables {
     let mut variables = Variables::new();
     for (name, value) in pairs {
-        variables.set(*name, value.clone());
+        variables.set(*name, value.clone()).unwrap();
     }
     variables
 }
