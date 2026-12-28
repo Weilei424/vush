@@ -4,12 +4,12 @@
 use std::collections::HashMap;
 
 use crate::plan::{Extraction, JsonPath};
-use crate::protocol::JsonValue;
 use crate::protocol::http::HttpResponse;
 
 use super::compare::{Expected, Judged, Seen};
 use super::extract::{JsonFound, extract, json_paths};
 use super::failure::StepFailure;
+use super::inputs::Slot;
 use super::read::{Found, NotJson, Want, read};
 
 /// A step's `expect` past its status, with its references filled in before
@@ -45,7 +45,7 @@ pub(super) fn judge(
     checks: &Checks<'_>,
     extractions: &[Extraction],
     limit: u64,
-) -> Result<Vec<JsonValue>, StepFailure> {
+) -> Result<Vec<Slot>, StepFailure> {
     if let Some(text) = &checks.body_contains {
         body_contains(response, text)?;
     }
@@ -158,6 +158,7 @@ fn seen(found: &Found) -> Seen<'_> {
         Found::List => Seen::List,
         Found::Object => Seen::Object,
         Found::TooLarge | Found::Unkeepable => Seen::Unheld,
+        Found::Text(_) => unreachable!("a check's path is never read with `Want::Keep`"),
     }
 }
 
@@ -178,9 +179,21 @@ mod tests {
     use super::super::compare::take_compared;
     use super::super::extract::take_copies;
     use super::super::read::{built, reads};
+    use super::super::render::Got;
     use super::*;
     use crate::plan::{ExtractSource, JsonNumber};
     use crate::protocol::http::WireVersion;
+    use crate::protocol::{JsonText, JsonValue};
+
+    /// `value` as an extraction keeps it: a list or object as its text.
+    fn kept(value: &JsonValue) -> Slot {
+        match value {
+            JsonValue::Array(_) | JsonValue::Object(_) => {
+                Slot::Text(JsonText::from_value(value).unwrap())
+            }
+            scalar => Slot::Scalar(scalar.clone()),
+        }
+    }
 
     /// A whole `200` whose body is `body`, with no header.
     fn response(body: &str) -> HttpResponse {
@@ -220,11 +233,11 @@ mod tests {
         let header = extraction("h", ExtractSource::Header("x".to_owned()));
 
         // A JSON check and a JSON extraction on one path.
-        let passes = checking(Expected::Equals(Cow::Borrowed(&seven)));
+        let passes = checking(Expected::Equals(Got::Value(Cow::Borrowed(&seven))));
         let extractions = [from_a.clone()];
         let judged = counted(&passes, &extractions);
-        assert_eq!(judged, (Ok(vec![seven.clone()]), 1));
-        let fails = checking(Expected::Equals(Cow::Owned(JsonValue::Null)));
+        assert_eq!(judged, (Ok(vec![kept(&seven)]), 1));
+        let fails = checking(Expected::Equals(Got::Value(Cow::Owned(JsonValue::Null))));
         let judged = counted(&fails, &extractions);
         assert_eq!(judged, (Err(StepFailure::Json), 1));
         // The check reads for the extraction after a header that fails.
@@ -241,7 +254,7 @@ mod tests {
         let extractions = [from_a.clone(), whole];
         let object = JsonValue::Object(vec![("a".to_owned(), seven.clone())]);
         let judged = counted(&none, &extractions);
-        assert_eq!(judged, (Ok(vec![seven, object]), 1));
+        assert_eq!(judged, (Ok(vec![kept(&seven), kept(&object)]), 1));
 
         // A header extraction that fails before any JSON path, with no JSON
         // check, spares the read.
@@ -253,7 +266,7 @@ mod tests {
     fn one_path_read_by_several_checks_is_built_once() {
         let a: JsonPath = "$.a".parse().unwrap();
         let x = JsonValue::String("x".to_owned());
-        let equals = || Expected::Equals(Cow::Borrowed(&x));
+        let equals = || Expected::Equals(Got::Value(Cow::Borrowed(&x)));
         let checks = Checks {
             body_contains: None,
             json: vec![(&a, Expected::Exists(true)), (&a, equals()), (&a, equals())],
@@ -261,7 +274,7 @@ mod tests {
         let extractions = [extraction("v", ExtractSource::JsonPath(a.clone()))];
         let before = built();
         let judged = judge(&response(r#"{"a":"x"}"#), &checks, &extractions, 64);
-        assert_eq!(judged, Ok(vec![x.clone()]));
+        assert_eq!(judged, Ok(vec![kept(&x)]));
         // One copy for the checks to look at, and one to keep.
         assert_eq!(built() - before, 2);
     }
@@ -276,8 +289,8 @@ mod tests {
         let checks = Checks {
             body_contains: None,
             json: vec![
-                (&a, Expected::Equals(Cow::Borrowed(&one))),
-                (&b, Expected::Equals(Cow::Borrowed(&two))),
+                (&a, Expected::Equals(Got::Value(Cow::Borrowed(&one)))),
+                (&b, Expected::Equals(Got::Value(Cow::Borrowed(&two)))),
                 (&a, Expected::Lt(JsonNumber::Int(2))),
             ],
         };
@@ -306,7 +319,7 @@ mod tests {
             };
             let response = response(r#"{"a":"x","b":"y"}"#);
             let judged = judge(&response, &checks, &extractions, 64);
-            assert_eq!(judged, Ok(vec![x.clone(), y.clone(), x.clone()]));
+            assert_eq!(judged, Ok(vec![kept(&x), kept(&y), kept(&x)]));
         }
     }
 
@@ -321,7 +334,7 @@ mod tests {
             body_contains: None,
             json: vec![
                 (&a, Expected::Exists(true)),
-                (&a, Expected::NotEquals(Cow::Borrowed(&list))),
+                (&a, Expected::NotEquals(Got::Value(Cow::Borrowed(&list)))),
             ],
         };
         let before = built();
@@ -333,7 +346,7 @@ mod tests {
             body_contains: None,
             json: vec![
                 (&a, Expected::Exists(true)),
-                (&a, Expected::Equals(Cow::Borrowed(&list))),
+                (&a, Expected::Equals(Got::Value(Cow::Borrowed(&list)))),
             ],
         };
         let before = built();
@@ -359,7 +372,7 @@ mod tests {
             };
             let before = built();
             let judged = judge(&response(r#"{"a":"x"}"#), &checks, &extractions, 64);
-            assert_eq!(judged, Ok(vec![x.clone(), x.clone()]));
+            assert_eq!(judged, Ok(vec![kept(&x), kept(&x)]));
             assert_eq!(built() - before, copies);
         }
     }
@@ -394,12 +407,12 @@ mod tests {
                 extraction(&format!("v{i}"), ExtractSource::JsonPath(path))
             })
             .collect();
-        let values: Vec<JsonValue> = order.iter().map(|&i| number(i)).collect();
+        let values: Vec<Slot> = order.iter().map(|&i| kept(&number(i))).collect();
         let each_equals = || {
             order
                 .iter()
                 .map(|&i| {
-                    let expected = Expected::Equals(Cow::Owned(number(i)));
+                    let expected = Expected::Equals(Got::Value(Cow::Owned(number(i))));
                     (&paths[i as usize], expected)
                 })
                 .collect()
@@ -450,7 +463,7 @@ mod tests {
 
     /// A body whose `a` is a list of 1,000 numbers, 64 extractions of it,
     /// and the value each gets.
-    fn many_extractions_of_one_list() -> (HttpResponse, Vec<Extraction>, JsonValue) {
+    fn many_extractions_of_one_list() -> (HttpResponse, Vec<Extraction>, Slot) {
         let a: JsonPath = "$.a".parse().unwrap();
         let body = format!(r#"{{"a":[{}]}}"#, vec!["1"; 1_000].join(","));
         let extractions = (0..64)
@@ -460,7 +473,7 @@ mod tests {
         (
             response(&body),
             extractions,
-            JsonValue::Array(vec![one; 1_000]),
+            kept(&JsonValue::Array(vec![one; 1_000])),
         )
     }
 
@@ -526,7 +539,7 @@ mod tests {
         let one = JsonValue::Number(JsonNumber::Int(1));
         let list = JsonValue::Array(vec![one; 1_000]);
         let body = format!(r#"{{"a":[{}]}}"#, vec!["1"; 1_000].join(","));
-        let checks = repeated(&a, || Expected::Equals(Cow::Borrowed(&list)));
+        let checks = repeated(&a, || Expected::Equals(Got::Value(Cow::Borrowed(&list))));
         take_compared();
         let judged = judge(&response(&body), &checks, &[], 65_536);
         assert_eq!(judged, Ok(vec![]));
@@ -547,7 +560,7 @@ mod tests {
         let b: JsonPath = "$.b".parse().unwrap();
         let x = JsonValue::String("xy".to_owned());
         let y = x.clone();
-        let equals = |want| Expected::Equals(Cow::Borrowed(want));
+        let equals = |want| Expected::Equals(Got::Value(Cow::Borrowed(want)));
         let contains = |text: &str| Expected::Contains(text.to_owned());
         let checks = Checks {
             body_contains: None,
