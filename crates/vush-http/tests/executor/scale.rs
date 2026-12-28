@@ -20,9 +20,16 @@ use http::Request;
 use http_body_util::BodyExt;
 use hyper::body::Incoming;
 use hyper_util::rt::TokioIo;
+use tokio::sync::Mutex as AsyncMutex;
 use vush_core::runner::IterationEnd;
 
 use crate::common::{Reply, all_completed, bind, boxed, reply, run, serve_auto};
+
+/// Each HTTP/1.1 test holds this for its whole run, so only one of them has
+/// its sockets open at a time: each has about 100, and two or three at once,
+/// beside the other tests, could pass the 256 open files a macOS runner may
+/// allow. The HTTP/2 tests hold few sockets and don't take it.
+static HTTP1_SOCKETS: AsyncMutex<()> = AsyncMutex::const_new(());
 
 /// One request, as the server's log keeps it: no token, cookie or body.
 #[derive(Clone, Copy, Debug)]
@@ -301,6 +308,7 @@ async fn many_users_share_one_http2_connection() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn http1_users_each_have_a_connection() {
+    let _alone = HTTP1_SOCKETS.lock().await;
     for state in STATES {
         let server = Server::spawn().await;
         let users = scenario("own", server.addr, state, &fixed(50), "");
@@ -315,6 +323,7 @@ async fn http1_users_each_have_a_connection() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn http1_users_share_a_pool() {
+    let _alone = HTTP1_SOCKETS.lock().await;
     for state in STATES {
         let server = Server::spawn().await;
         let users = scenario("shared", server.addr, state, &fixed(50), "");
@@ -327,6 +336,7 @@ async fn http1_users_share_a_pool() {
 /// The first scenario's users are 1 to 25, and the second's 26 to 50.
 #[tokio::test(flavor = "multi_thread")]
 async fn two_scenarios_keep_their_own_pools() {
+    let _alone = HTTP1_SOCKETS.lock().await;
     let server = Server::spawn().await;
     let scenarios =
         ["first", "second"].map(|name| scenario(name, server.addr, "persist", &fixed(25), ""));
