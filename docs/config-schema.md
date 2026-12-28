@@ -664,7 +664,7 @@ What a variable supplies is checked when the request is sent, with the same rule
 | The URL: a `url`, or `base_url` and `path` | its bytes |
 | `headers` names and values, and a `body` | their bytes |
 | `query` and `form` names and values | 3 bytes per byte, the most percent-encoding can make of them |
-| A `json` body | its written size, as the compact JSON that is sent |
+| A `json` body | its written size, the bytes that are sent: compact JSON, with a stored list or object as its stored text |
 | The texts its checks compare: `body_contains`, and `equals`, `not_equals` and `contains` | their bytes |
 
 A number or boolean that goes into text also counts its compact JSON while it is being filled in, on top of what it adds. A list or object counts the bytes of its stored text (see **As text**), which is what it adds. A whole `"${x}"` that a comparison uses in place, with no copy, doesn't count. A step that retries fills its values once, so it counts them once. An `if` has its own 64 MiB for the texts its `when` compares.
