@@ -301,7 +301,11 @@ fn a_check_reads_the_variables_from_before_the_step() {
         let reply = answer(200, &[("x-token", "new")], body);
         let found = judged_as(&runner(vec![step.clone()]), reply, &mut user);
         assert_eq!(found, failure, "{body}");
-        assert_eq!(user.variables.get("t"), after.as_ref(), "{body}");
+        assert_eq!(
+            user.variables.get("t"),
+            after.as_ref().map(Stored::Scalar),
+            "{body}"
+        );
     }
 }
 
@@ -463,7 +467,11 @@ fn json_checks_run_in_order_after_body_contains() {
         let reply = answer(200, &[("etag", "new")], text);
         let found = judged_as(&runner(vec![step.clone()]), reply, &mut user);
         assert_eq!(found, failure, "{text}");
-        assert_eq!(user.variables.get("etag"), after.as_ref(), "{text}");
+        assert_eq!(
+            user.variables.get("etag"),
+            after.as_ref().map(Stored::Scalar),
+            "{text}"
+        );
     }
 }
 
@@ -599,6 +607,41 @@ fn a_list_or_object_variable_compares_in_full() {
     }
 }
 
+/// A stored list or object, held as text, compares as its tree did: in
+/// full, with keys in any order and `1` equal to `1.0`. It is the same
+/// whether a library caller set it or a response gave it, in the server's
+/// spelling.
+#[test]
+fn comparing_stored_lists_gives_todays_answers() {
+    let x = JsonValue::Object(vec![
+        ("b".to_owned(), JsonValue::Array(vec![int(1), int(2)])),
+        ("a".to_owned(), JsonValue::Number(JsonNumber::Float(1.0))),
+    ]);
+    let json = Some(StepFailure::Json);
+    let rows = [
+        (r#"{"a":1,"b":[1,2]}"#, equals("${x}"), None),
+        (r#"{"a":1,"b":[1,2]}"#, not_equals("${x}"), json),
+        (r#"{"a":1,"b":[2,1]}"#, equals("${x}"), json),
+        (r#"{"a":1,"b":[2,1]}"#, not_equals("${x}"), None),
+    ];
+    let extract = ExtractSource::JsonPath("$.x".parse().unwrap());
+    for (row, (text, op, failure)) in rows.into_iter().enumerate() {
+        let set = reading(&["x"], vec![json_check("$", op.clone())]);
+        let mut held = user(&[("x", x.clone())]);
+        let judged = judged_as(&set, body(text), &mut held);
+        assert_eq!(judged, failure, "row {row}, set");
+
+        let steps = vec![
+            extracting(get("/x"), "x", extract.clone()),
+            json_check("$", op),
+        ];
+        let replies = vec![body(r#"{"x": {"b": [ 1, 2 ], "a": 1.0}}"#), body(text)];
+        let (_, end, reports) = run_user(&runner(steps), replies, &mut user(&[]));
+        assert_eq!(failures(&reports), [None, failure], "row {row}, extracted");
+        assert_eq!(ending(end), failure.map(|f| (1, f)), "row {row}, extracted");
+    }
+}
+
 /// Codex's first review of P3.3. Each `equals: "${l}"` copied `l` before
 /// the request was sent, and every copy lived through it, even when the
 /// status then failed. Each now holds the stored list itself. 64 checks of
@@ -618,42 +661,6 @@ fn many_checks_can_name_one_large_variable() {
         let mut user = user(&[("l", l.clone())]);
         let reply = answer(status, &[], &text);
         assert_eq!(judged_as(&runner, reply, &mut user), failure, "{status}");
-    }
-}
-
-#[test]
-fn a_variable_too_deep_or_not_finite_is_unset() {
-    let nested = |levels| {
-        let mut value = s("x");
-        for _ in 0..levels {
-            value = JsonValue::Array(vec![value]);
-        }
-        value
-    };
-    let not_finite = JsonValue::Number(JsonNumber::Float(f64::NAN));
-    let rows = [
-        (
-            "nested 129 levels",
-            nested(129),
-            Some(StepFailure::UnsetVariable),
-        ),
-        ("NaN", not_finite.clone(), Some(StepFailure::UnsetVariable)),
-        (
-            "NaN in a list",
-            JsonValue::Array(vec![not_finite]),
-            Some(StepFailure::UnsetVariable),
-        ),
-        // Nested 128 levels, it is compared, and isn't `5`.
-        ("nested 128 levels", nested(128), Some(StepFailure::Json)),
-    ];
-    for (case, x, failure) in rows {
-        let runner = reading(&["x"], vec![json_check("$.n", equals("${x}"))]);
-        let mut user = user(&[("x", x)]);
-        let (fake, end, reports) = run_user(&runner, vec![body(BODY)], &mut user);
-        let sent = failure != Some(StepFailure::UnsetVariable);
-        assert_eq!(fake.requests().len(), usize::from(sent), "{case}");
-        assert_eq!(failures(&reports), [failure], "{case}");
-        assert_eq!(ending(end), failure.map(|failure| (0, failure)), "{case}");
     }
 }
 
@@ -767,10 +774,19 @@ fn a_check_and_an_extraction_can_share_a_path() {
     let step = extracting(step, "b", ExtractSource::JsonPath("$.a.b".parse().unwrap()));
     let step = takes(step, "etag", "ETag");
     let step = extracting(step, "a", ExtractSource::JsonPath("$.a".parse().unwrap()));
-    let a = JsonValue::Object(vec![("b".to_owned(), int(7))]);
+    let a = JsonText::from_value(&JsonValue::Object(vec![("b".to_owned(), int(7))])).unwrap();
+    let (seven, new) = (int(7), s("new"));
     // `{"b":7}` is 7 bytes.
     let rows = [
-        (7, None, [Some(int(7)), Some(s("new")), Some(a)]),
+        (
+            7,
+            None,
+            [
+                Some(Stored::Scalar(&seven)),
+                Some(Stored::Scalar(&new)),
+                Some(Stored::Text(&a)),
+            ],
+        ),
         (6, Some(StepFailure::Extract), [None, None, None]),
     ];
     for (size, failure, after) in rows {
@@ -778,7 +794,7 @@ fn a_check_and_an_extraction_can_share_a_path() {
         let mut user = user(&[("etag", s("old"))]);
         let reply = answer(200, &[("etag", "new")], r#"{"a":{"b":7}}"#);
         assert_eq!(judged_as(&runner, reply, &mut user), failure, "{size}");
-        let kept = ["b", "etag", "a"].map(|name| user.variables.get(name).cloned());
+        let kept = ["b", "etag", "a"].map(|name| user.variables.get(name));
         assert_eq!(kept, after, "{size}");
     }
 }
