@@ -608,6 +608,31 @@ fn ifs_nested_1000_deep_run_on_a_small_stack() {
     }
 }
 
+/// An `if` comparing two stored objects, each held as text, judges them as
+/// their trees: the same members in another order are equal, and a key
+/// repeated in the response counts once, the last one.
+#[test]
+fn an_if_compares_two_stored_objects_as_today() {
+    let int = |n| JsonValue::Number(JsonNumber::Int(n));
+    let x = JsonValue::Object(vec![("a".to_owned(), int(1)), ("b".to_owned(), int(2))]);
+    let take_y = extracting(
+        get("/y"),
+        "y",
+        ExtractSource::JsonPath("$.y".parse().unwrap()),
+    );
+    let y = r#"{"y":{"b":2,"a":5,"a":1}}"#;
+    for (op, path) in [(equals("${y}"), "/then"), (not_equals("${y}"), "/else")] {
+        let runner = branching(vec![
+            take_y.clone(),
+            branch(when("x", op), vec![get("/then")], vec![get("/else")]),
+        ]);
+        let replies = vec![answer(200, &[], y), ok(200, Duration::ZERO)];
+        let ran = iterate(&runner, replies, &mut user(&[("x", x.clone())]));
+        assert_eq!(ran.paths, ["/y", path]);
+        assert_eq!(ran.end, IterationEnd::Completed, "{path}");
+    }
+}
+
 #[test]
 fn no_condition_shows_a_value() {
     let runner = branching(vec![
