@@ -22,8 +22,10 @@
 //!   inside, and the pass enters none past [`MAX_JSON_DEPTH`].
 //! - **Work.** At each key or item, the pass looks once at each path that
 //!   still leads there, so its work grows at most with the body's length
-//!   times the number of paths. Building a value is linear in its text, and
-//!   so is copying one, which reads its text twice.
+//!   times the number of paths. Building a value is linear in its text.
+//!   Copying one reads its text twice, and between the two sorts the objects
+//!   that repeat a key by where they start, so it takes a little more than
+//!   linear time when many objects repeat one.
 
 use std::borrow::Cow;
 use std::collections::HashSet;
@@ -186,10 +188,11 @@ fn keep(text: &str, limit: u64) -> Found {
 ///
 /// It reads the value twice. [`mark`] checks every number, string and key in
 /// it, even under a key that repeats later, and notes the objects that repeat
-/// a key. Then [`write`] copies each token as the body spells it, with no
-/// whitespace between tokens, and leaves out every member whose key comes
-/// again later in its object. So the copy is never longer than `text`, holds
-/// the values the tree would hold, and no tree is built.
+/// a key, as each one ends. They are sorted by where they start. Then
+/// [`write`] copies each token as the body spells it, with no whitespace
+/// between tokens, and leaves out every member whose key comes again later in
+/// its object. So the copy is never longer than `text`, holds the values the
+/// tree would hold, and no tree is built.
 fn copy(text: &str, limit: u64) -> Found {
     if too_large(text, limit) {
         return Found::TooLarge;
