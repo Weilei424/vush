@@ -633,6 +633,36 @@ fn an_if_compares_two_stored_objects_as_today() {
     }
 }
 
+/// An `if` whose expected text embeds a stored list uses its stored text, in
+/// the server's spelling, as a request does (decided after Codex's review of
+/// P4.5): `[ 1.0 , 2E1 ]`, extracted, makes `cart=${x}` read
+/// `cart=[1.0,2E1]`, not `cart=[1,20]`.
+#[test]
+fn an_ifs_text_embeds_a_stored_list_in_its_spelling() {
+    let take_x = extracting(
+        get("/x"),
+        "x",
+        ExtractSource::JsonPath("$.x".parse().unwrap()),
+    );
+    for (cart, path) in [("cart=[1.0,2E1]", "/then"), ("cart=[1,20]", "/else")] {
+        let runner = branching(vec![
+            take_x.clone(),
+            branch(
+                when("t", equals("cart=${x}")),
+                vec![get("/then")],
+                vec![get("/else")],
+            ),
+        ]);
+        let replies = vec![
+            answer(200, &[], r#"{"x": [ 1.0 , 2E1 ]}"#),
+            ok(200, Duration::ZERO),
+        ];
+        let ran = iterate(&runner, replies, &mut user(&[("t", s(cart))]));
+        assert_eq!(ran.paths, ["/x", path], "{cart}");
+        assert_eq!(ran.end, IterationEnd::Completed, "{cart}");
+    }
+}
+
 #[test]
 fn no_condition_shows_a_value() {
     let runner = branching(vec![
