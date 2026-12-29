@@ -642,6 +642,34 @@ fn comparing_stored_lists_gives_todays_answers() {
     }
 }
 
+/// A check's text that embeds a stored list or object uses its stored text,
+/// in the server's spelling, as a request does (decided after Codex's review
+/// of P4.5). So `[ 1.0 , 2E1 ]`, extracted, is found as `[1.0,2E1]`, and no
+/// longer as `[1,20]`, Vush's own spelling of it, in `body_contains` and in
+/// an `equals` with more text around it.
+#[test]
+fn a_checks_text_embeds_a_stored_list_in_its_spelling() {
+    let extract = ExtractSource::JsonPath("$.x".parse().unwrap());
+    let cart = || json_check("$.c", equals("cart=${x}"));
+    let rows = [
+        (looks_for("${x}"), "a=[1.0,2E1]", None),
+        (
+            looks_for("${x}"),
+            "a=[1,20]",
+            Some(StepFailure::BodyContains),
+        ),
+        (cart(), r#"{"c":"cart=[1.0,2E1]"}"#, None),
+        (cart(), r#"{"c":"cart=[1,20]"}"#, Some(StepFailure::Json)),
+    ];
+    for (row, (check, text, failure)) in rows.into_iter().enumerate() {
+        let steps = vec![extracting(get("/x"), "x", extract.clone()), check];
+        let replies = vec![body(r#"{"x": [ 1.0 , 2E1 ]}"#), body(text)];
+        let (_, end, reports) = run_user(&runner(steps), replies, &mut user(&[]));
+        assert_eq!(failures(&reports), [None, failure], "row {row}");
+        assert_eq!(ending(end), failure.map(|f| (1, f)), "row {row}");
+    }
+}
+
 /// Codex's first review of P3.3. Each `equals: "${l}"` copied `l` before
 /// the request was sent, and every copy lived through it, even when the
 /// status then failed. Each now holds the stored list itself. 64 checks of
