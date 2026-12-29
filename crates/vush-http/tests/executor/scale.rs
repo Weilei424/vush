@@ -8,6 +8,10 @@
 //! `/probe`, and the list back in the `json` body of `/echo`. `vu_teardown`
 //! sends the token to `/bye`.
 //!
+//! In the tests with a fixed load, the server holds each `/login` until a
+//! set number of users are in theirs at once, so they also show that the
+//! users run at the same time: users run one after another never get there.
+//!
 //! The HTTP/1.1 tests keep to about 100 sockets at once, client and server
 //! together, since a macOS runner may allow only 256 open files.
 
@@ -15,12 +19,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use http::Request;
 use http_body_util::BodyExt;
 use hyper::body::Incoming;
 use hyper_util::rt::TokioIo;
 use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::watch;
 use vush_core::runner::IterationEnd;
 
 use crate::common::{Reply, all_completed, bind, boxed, reply, run, serve_auto};
@@ -78,10 +84,70 @@ struct Log {
     users: BTreeMap<u32, Held>,
 }
 
+/// How long the `/login` gate waits for its users. A guard, not a timing:
+/// users that all start at once are in within milliseconds.
+const GATE_WAIT: Duration = Duration::from_secs(5);
+
+/// How the `/login` gate stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Opening {
+    /// It holds every `/login` that comes.
+    Shut,
+    /// Its users were all in `/login` at once.
+    Opened,
+    /// It waited [`GATE_WAIT`] for them in vain, and let every `/login` go.
+    GaveUp,
+}
+
+/// The `/login` gate: how many `/login`s came to it, and how it stands.
+#[derive(Clone, Copy, Debug)]
+struct Gate {
+    came: u32,
+    opening: Opening,
+}
+
+/// The server's log, and the gate every `/login` passes.
+struct State {
+    log: Mutex<Log>,
+    /// How many users must be in `/login` at once to open the gate, or 0 for
+    /// no gate.
+    together: u32,
+    gate: watch::Sender<Gate>,
+}
+
+impl State {
+    /// Holds a `/login` until `together` of them are in at once. It gives up
+    /// after [`GATE_WAIT`] and lets every `/login` go, so a run whose users
+    /// never were all in at once ends soon, and fails on the gate.
+    async fn hold_login(&self) {
+        if self.together == 0 {
+            return;
+        }
+        let mut gate = self.gate.subscribe();
+        self.gate.send_modify(|gate| {
+            gate.came += 1;
+            if gate.opening == Opening::Shut && gate.came == self.together {
+                gate.opening = Opening::Opened;
+            }
+        });
+        let open = gate.wait_for(|gate| gate.opening != Opening::Shut);
+        if tokio::time::timeout(GATE_WAIT, open).await.is_err() {
+            self.gate.send_if_modified(|gate| {
+                let shut = gate.opening == Opening::Shut;
+                if shut {
+                    gate.opening = Opening::GaveUp;
+                }
+                shut
+            });
+        }
+    }
+}
+
 /// Answers `/login?vu=N` with the cookie `user=N` and the body of
 /// [`login_body`], and every other request with an empty `200`. Each request
-/// is in flight from when this starts until it returns.
-async fn answer(request: Request<Incoming>, peer: SocketAddr, log: Arc<Mutex<Log>>) -> Reply {
+/// is in flight from when this starts until it returns, a `/login` also
+/// while the gate holds it.
+async fn answer(request: Request<Incoming>, peer: SocketAddr, state: Arc<State>) -> Reply {
     let (parts, body) = request.into_parts();
     let vu: u32 = parts
         .uri
@@ -106,7 +172,7 @@ async fn answer(request: Request<Incoming>, peer: SocketAddr, log: Arc<Mutex<Log
         .collect::<Vec<_>>()
         .join("; ");
     {
-        let mut log = log.lock().unwrap();
+        let mut log = state.log.lock().unwrap();
         log.arrivals.push(Arrival { route, vu, peer });
         let held = log.users.entry(vu).or_default();
         held.in_flight += 1;
@@ -118,12 +184,15 @@ async fn answer(request: Request<Incoming>, peer: SocketAddr, log: Arc<Mutex<Log
             _ => {}
         }
     }
+    if route == "/login" {
+        state.hold_login().await;
+    }
     // Lets a second request of this user, were one on its way, be counted
     // while this one is still in flight.
     tokio::task::yield_now().await;
     let body = body.collect().await.unwrap().to_bytes();
 
-    let mut log = log.lock().unwrap();
+    let mut log = state.log.lock().unwrap();
     let held = log.users.get_mut(&vu).expect("counted above");
     held.in_flight -= 1;
     if route == "/echo" {
@@ -150,30 +219,43 @@ fn echo_body(vu: u32) -> String {
     format!(r#"{{"items":[{vu},1.0E+2,"\u00e9",{{"k":"last"}}]}}"#)
 }
 
-/// The server, over HTTP/1.1 and HTTP/2, and its log.
+/// The server, over HTTP/1.1 and HTTP/2, and its state.
 struct Server {
     addr: SocketAddr,
-    log: Arc<Mutex<Log>>,
+    state: Arc<State>,
 }
 
 impl Server {
-    async fn spawn() -> Self {
-        let log = Arc::new(Mutex::new(Log::default()));
-        let shared = log.clone();
+    /// A server whose `/login` gate opens once `together` users are in
+    /// `/login` at once, or with no gate when `together` is 0.
+    async fn spawn(together: u32) -> Self {
+        let state = Arc::new(State {
+            log: Mutex::new(Log::default()),
+            together,
+            gate: watch::Sender::new(Gate {
+                came: 0,
+                opening: Opening::Shut,
+            }),
+        });
+        let shared = state.clone();
         let listener = bind().await;
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
             while let Ok((tcp, peer)) = listener.accept().await {
-                let log = shared.clone();
-                let handler = boxed(move |request| answer(request, peer, log.clone()));
+                let state = shared.clone();
+                let handler = boxed(move |request| answer(request, peer, state.clone()));
                 tokio::spawn(serve_auto(TokioIo::new(tcp), handler));
             }
         });
-        Self { addr, log }
+        Self { addr, state }
     }
 
     fn log(&self) -> Log {
-        self.log.lock().unwrap().clone()
+        self.state.log.lock().unwrap().clone()
+    }
+
+    fn gate(&self) -> Gate {
+        *self.state.gate.borrow()
     }
 }
 
@@ -270,7 +352,8 @@ fn assert_own_values(log: &Log, vu: u32) {
 }
 
 /// Runs the plan in `yaml`, whose users 1 to `users` each run 3 iterations,
-/// and checks what each of them sent. Gives the connections each one used.
+/// and checks that the server's gate opened and what each user sent. Gives
+/// the connections each one used.
 async fn three_iterations_each(
     server: &Server,
     yaml: &str,
@@ -278,6 +361,8 @@ async fn three_iterations_each(
 ) -> BTreeMap<u32, BTreeSet<SocketAddr>> {
     assert_eq!(run(yaml).await, all_completed(users, 3));
 
+    let gate = server.gate();
+    assert_eq!(gate.opening, Opening::Opened, "{gate:?}");
     let log = server.log();
     let numbers: Vec<u32> = log.users.keys().copied().collect();
     assert_eq!(numbers, (1..=users).collect::<Vec<_>>(), "{log:?}");
@@ -304,10 +389,12 @@ fn connections(peers: &BTreeMap<u32, BTreeSet<SocketAddr>>) -> BTreeSet<SocketAd
 
 const STATES: [&str; 2] = ["persist", "reset_each_iteration"];
 
+/// The gate opens at 100 users in `/login` at once, half the 200 streams the
+/// server's HTTP/2 lets one connection carry at once.
 #[tokio::test(flavor = "multi_thread")]
 async fn many_users_share_one_http2_connection() {
     for state in STATES {
-        let server = Server::spawn().await;
+        let server = Server::spawn(100).await;
         let users = scenario("many", server.addr, state, &fixed(1_000), "");
         let yaml = plan("http2", "shared", &[users]);
 
@@ -321,7 +408,7 @@ async fn many_users_share_one_http2_connection() {
 async fn http1_users_each_have_a_connection() {
     let _alone = HTTP1_SOCKETS.lock().await;
     for state in STATES {
-        let server = Server::spawn().await;
+        let server = Server::spawn(50).await;
         let users = scenario("own", server.addr, state, &fixed(50), "");
         let yaml = plan("http1", "vu", &[users]);
 
@@ -336,7 +423,7 @@ async fn http1_users_each_have_a_connection() {
 async fn http1_users_share_a_pool() {
     let _alone = HTTP1_SOCKETS.lock().await;
     for state in STATES {
-        let server = Server::spawn().await;
+        let server = Server::spawn(50).await;
         let users = scenario("shared", server.addr, state, &fixed(50), "");
         let yaml = plan("http1", "shared", &[users]);
 
@@ -344,11 +431,12 @@ async fn http1_users_share_a_pool() {
     }
 }
 
-/// The first scenario's users are 1 to 25, and the second's 26 to 50.
+/// The first scenario's users are 1 to 25, and the second's 26 to 50. The
+/// gate opens at all 50 in `/login` at once, so both scenarios run together.
 #[tokio::test(flavor = "multi_thread")]
 async fn two_scenarios_keep_their_own_pools() {
     let _alone = HTTP1_SOCKETS.lock().await;
-    let server = Server::spawn().await;
+    let server = Server::spawn(50).await;
     let scenarios =
         ["first", "second"].map(|name| scenario(name, server.addr, "persist", &fixed(25), ""));
     let yaml = plan("http1", "scenario", &scenarios);
@@ -365,7 +453,8 @@ async fn two_scenarios_keep_their_own_pools() {
 /// shorter than 200 ms can't skip either rise or the fall.
 #[tokio::test(flavor = "multi_thread")]
 async fn ramp_reuses_numbers_without_overlap() {
-    let server = Server::spawn().await;
+    // No gate: the ramp starts its users one at a time.
+    let server = Server::spawn(0).await;
     let load = "{ model: closed_vus, stages: [{ to: 50, over: 100ms }, \
                 { to: 50, over: 200ms }, \
                 { to: 10, over: 100ms }, { to: 10, over: 200ms }, \
