@@ -685,6 +685,8 @@ The count is checked before each copy. A request step that would go over fails a
 
 `query` and `form` values are then encoded as literal ones are. A value is data, so a `${` inside it is never read as a reference.
 
+This is the same in checks and `if`s. A text they compare that has a stored list or object inside, such as `body_contains: "${items}"` or `equals: "cart=${items}"`, has it in its stored spelling, as a request does. So a list extracted as `[ 1.0 , 2E1 ]` is found as `[1.0,2E1]`, and not as `[1,20]`.
+
 **In a `json` body.** A string that is exactly one reference, such as `"${id}"`, becomes the value itself, with its type. Any other string is text. A number is never turned into a string this way, so to send one as text, put it in a `body` or inside longer text. A list or object goes in as stored, as under **As text**. A whole reference whose value would make the body nest more than 128 levels where it is placed fails the step as `unset_variable`, and nothing is sent.
 
 **In a URL.** A value is percent-encoded once the path has started, so it can't add a path segment or a query. Percent-encoded means every byte except `A-Z a-z 0-9 - . _ ~`, the same set `query` uses, and a `%` in the value is encoded too.
