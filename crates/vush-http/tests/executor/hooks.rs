@@ -20,10 +20,10 @@ use vush_core::runner::{
     FileRunner, HookEnd, Iteration, IterationEnd, ScenarioRunner, Scopes, StepFailure, StepReport,
     Stored, UserState, Variables, Vu,
 };
-use vush_http::Executors;
+use vush_http::{Executors, Tokio};
 
 use crate::common::{
-    Frozen, NO_DIR, RealClock, expire, method, reply, spawn_h1, spawn_silent_after_head, until,
+    Frozen, NO_DIR, expire, method, reply, spawn_h1, spawn_silent_after_head, until,
 };
 
 fn template(text: &str) -> Template {
@@ -146,7 +146,7 @@ async fn iterate(
         },
     };
     runner
-        .run_iteration(executor, &RealClock, iteration, &mut |_: StepReport| {})
+        .run_iteration(executor, &Tokio, iteration, &mut |_: StepReport| {})
         .await
 }
 
@@ -209,7 +209,7 @@ async fn a_global_token_reaches_scenario_hooks_and_users_on_the_wire() {
     let end = file
         .run_setup(
             executors.file(),
-            &RealClock,
+            &Tokio,
             &env,
             &mut global,
             &mut |_: StepReport| {},
@@ -219,7 +219,7 @@ async fn a_global_token_reaches_scenario_hooks_and_users_on_the_wire() {
     let end = runner
         .run_setup(
             own,
-            &RealClock,
+            &Tokio,
             &env,
             &global,
             &mut scenario,
@@ -232,7 +232,7 @@ async fn a_global_token_reaches_scenario_hooks_and_users_on_the_wire() {
     let end = runner
         .run_teardown(
             own,
-            &RealClock,
+            &Tokio,
             &env,
             &global,
             &mut scenario,
@@ -243,7 +243,7 @@ async fn a_global_token_reaches_scenario_hooks_and_users_on_the_wire() {
     let end = file
         .run_teardown(
             executors.file(),
-            &RealClock,
+            &Tokio,
             &env,
             &mut global,
             &mut |_: StepReport| {},
@@ -307,7 +307,7 @@ async fn each_hook_run_has_its_own_cookie_jar_on_the_wire() {
     let end = file
         .run_setup(
             executors.file(),
-            &RealClock,
+            &Tokio,
             &env,
             &mut global,
             &mut |_: StepReport| {},
@@ -317,7 +317,7 @@ async fn each_hook_run_has_its_own_cookie_jar_on_the_wire() {
     let end = runner
         .run_setup(
             own,
-            &RealClock,
+            &Tokio,
             &env,
             &global,
             &mut scenario,
@@ -330,7 +330,7 @@ async fn each_hook_run_has_its_own_cookie_jar_on_the_wire() {
     let end = file
         .run_teardown(
             executors.file(),
-            &RealClock,
+            &Tokio,
             &env,
             &mut global,
             &mut |_: StepReport| {},
@@ -388,7 +388,7 @@ async fn a_slow_server_ends_a_setup_at_hook_timeout_on_the_wire() {
     let end = {
         let mut sink = |report| reports.push(report);
         let mut running =
-            pin!(file.run_setup(executors.file(), &RealClock, &env, &mut global, &mut sink));
+            pin!(file.run_setup(executors.file(), &Tokio, &env, &mut global, &mut sink));
         until(&mut running, silent.head_read()).await;
         expire(running, hook_timeout).await
     };
@@ -411,7 +411,7 @@ async fn a_slow_server_ends_a_setup_at_hook_timeout_on_the_wire() {
     let end = file
         .run_teardown(
             executors.file(),
-            &RealClock,
+            &Tokio,
             &env,
             &mut global,
             &mut |_: StepReport| {},
