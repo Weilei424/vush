@@ -12,6 +12,8 @@ mod failure;
 mod file;
 mod hook;
 mod inputs;
+#[cfg(test)]
+mod join;
 mod levels;
 mod numbers;
 mod read;
