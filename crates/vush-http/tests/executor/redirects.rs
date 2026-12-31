@@ -15,11 +15,11 @@ use vush_core::plan::HttpVersion;
 use vush_core::protocol::http::{HttpExecutor, HttpRequest};
 use vush_core::protocol::{FailureKind, FailureStage, Outcome};
 use vush_core::runner::{AttemptResult, Timer, run_attempt};
-use vush_http::Executor;
+use vush_http::{Executor, Tokio};
 
 use crate::common::{
-    BULK, BoxError, Echo, MIB, RealClock, ReplyFuture, TIMEOUT, TestCa, echo, executor, get,
-    json_a_1, method, pairs, redirecting, reply, spawn_gated_h1, spawn_h1, trusting,
+    BULK, BoxError, Echo, MIB, ReplyFuture, TIMEOUT, TestCa, echo, executor, get, json_a_1, method,
+    pairs, redirecting, reply, spawn_gated_h1, spawn_h1, trusting,
 };
 
 async fn attempt(executor: &Executor, request: HttpRequest, redirects: u32) -> AttemptResult {
@@ -34,15 +34,7 @@ async fn attempt_within(
     timeout: Duration,
 ) -> AttemptResult {
     let mut session = executor.new_session();
-    run_attempt(
-        executor,
-        &RealClock,
-        &mut session,
-        &request,
-        timeout,
-        redirects,
-    )
-    .await
+    run_attempt(executor, &Tokio, &mut session, &request, timeout, redirects).await
 }
 
 fn status(result: &AttemptResult) -> u16 {
