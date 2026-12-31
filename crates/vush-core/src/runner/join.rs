@@ -28,11 +28,15 @@
 //! queue keeps the caller's waker behind an `Arc`, which a future's wake
 //! copies under the lock and wakes after it, and a poll that brings a new
 //! waker drops the old one after letting the queue go.
+//!
+//! Only the join owns the queue. Each future's waker points at it weakly,
+//! so a caller's waker that holds one of them makes no cycle, and the
+//! caller's waker drops with the join; a wake after that does nothing.
 
 use std::collections::VecDeque;
 use std::mem;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::task::{Context, Poll, Wake, Waker};
 
 /// Futures of one type, run side by side inside one future, each with a
@@ -72,7 +76,7 @@ impl<F: Future> Join<F> {
             .map(|index| {
                 Waker::from(Arc::new(Slot {
                     index,
-                    woken: Arc::clone(&woken),
+                    woken: Arc::downgrade(&woken),
                 }))
             })
             .collect();
@@ -182,8 +186,10 @@ impl Woken {
 struct Slot {
     /// The future's place in the join.
     index: usize,
-    /// The queue it goes on.
-    woken: Arc<Woken>,
+    /// The queue it goes on. Only the join owns it: the waker the queue
+    /// keeps can hold a future's waker, and an owning one would make a
+    /// cycle that keeps both after the join drops.
+    woken: Weak<Woken>,
 }
 
 impl Wake for Slot {
@@ -194,10 +200,13 @@ impl Wake for Slot {
     /// Queues the future unless it is queued already, and only then wakes
     /// the join's latest waker, after the lock is let go. Its copy is the
     /// `Arc`'s, so neither the copy nor its drop runs the waker's code under
-    /// the lock.
+    /// the lock. A wake after the join has dropped does nothing.
     fn wake_by_ref(self: &Arc<Self>) {
+        let Some(woken) = self.woken.upgrade() else {
+            return;
+        };
         let parent = {
-            let mut queue = self.woken.lock();
+            let mut queue = woken.lock();
             if queue.queued[self.index] {
                 return;
             }
@@ -512,5 +521,23 @@ mod tests {
         finished
             .recv_timeout(Duration::from_secs(10))
             .expect("the join ended its poll");
+    }
+
+    #[test]
+    fn a_dropped_join_lets_go_of_a_parent_waker_that_holds_its_futures_waker() {
+        let (probes, mut join) = Probes::join(2);
+        let parent = Arc::new(WakesOnDrop(Mutex::new(None)));
+        let watch = Arc::downgrade(&parent);
+        let waker = Waker::from(parent);
+        let polled = Pin::new(&mut join).poll(&mut Context::from_waker(&waker));
+        assert_eq!(polled, Poll::Pending);
+        // The parent the join keeps holds probe 0's waker, which points
+        // back at the join's queue.
+        let woken = probes.seen[0].waker.lock().unwrap().clone();
+        *watch.upgrade().unwrap().0.lock().unwrap() = woken;
+        drop(waker);
+        drop(join);
+        drop(probes);
+        assert!(watch.upgrade().is_none(), "the parent waker was kept");
     }
 }
