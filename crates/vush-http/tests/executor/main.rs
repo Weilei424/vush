@@ -8,6 +8,7 @@ mod common;
 mod compression;
 mod contract;
 mod cookies;
+mod coordinator;
 mod diagnostics;
 mod failures;
 mod flows;
