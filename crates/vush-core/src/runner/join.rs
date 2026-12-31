@@ -401,6 +401,23 @@ mod tests {
         assert_eq!(probes.order(), [0, 1, 0]);
     }
 
+    /// Probe 0 wakes itself and ends in one poll, so its index stays queued.
+    /// The next poll skips it and goes on to probe 1.
+    #[test]
+    fn a_queued_future_that_has_ended_is_skipped() {
+        let parent = Arc::<Parent>::default();
+        let (probes, mut join) = Probes::join(2);
+        probes.wake_on_poll(0, 0);
+        probes.seen[0].ready.store(true, Ordering::Relaxed);
+        assert_eq!(poll(&mut join, &parent), Poll::Pending);
+        assert_eq!(probes.polls(), [1, 1]);
+
+        probes.ready();
+        probes.wake(1);
+        assert_eq!(poll(&mut join, &parent), Poll::Ready(vec![0, 1]));
+        assert_eq!(probes.polls(), [1, 2]);
+    }
+
     #[test]
     fn a_second_wake_before_the_poll_wakes_the_parent_once() {
         let parent = Arc::<Parent>::default();
