@@ -14,10 +14,10 @@ use vush_core::plan::{
 use vush_core::protocol::http::{HttpExecutor, HttpHop, HttpRequest};
 use vush_core::protocol::{FailureKind, FailureStage};
 use vush_core::runner::run_attempt;
-use vush_http::{Executor, Session};
+use vush_http::{Executor, Session, Tokio};
 
 use crate::common::{
-    CountingListener, Echo, LOCALHOST, MIB, NO_DIR, RealClock, ReplyFuture, TIMEOUT, TestCa,
+    CountingListener, Echo, LOCALHOST, MIB, NO_DIR, ReplyFuture, TIMEOUT, TestCa,
     cookie_then_cut_body, echo, executor, failure, get, header_values, method, pairs, raw_cookie,
     reply, response, settings, spawn_auto, spawn_gated_h1, spawn_h1, spawn_h1_cookie_dropper,
     spawn_raw, spawn_tls, trusting, within,
@@ -104,7 +104,7 @@ async fn a_cookie_set_on_a_302_reaches_the_next_hop() {
     let mut session = executor.new_session();
     let result = run_attempt(
         &executor,
-        &RealClock,
+        &Tokio,
         &mut session,
         &get(format!("http://{addr}/start")),
         TIMEOUT,
@@ -381,7 +381,7 @@ async fn a_redirected_trace_gets_cookies_only_as_a_get() {
         for (path, method, cookies) in [("/kept", "TRACE", vec![]), ("/seen", "GET", vec!["a=1"])] {
             let result = run_attempt(
                 &executor,
-                &RealClock,
+                &Tokio,
                 &mut session,
                 &trace(format!("http://{addr}{path}")),
                 TIMEOUT,
