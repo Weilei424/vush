@@ -14,13 +14,13 @@ use vush_core::plan::{HttpSettings, HttpVersion, ResourceLimits, RetryPolicy};
 use vush_core::protocol::http::{HttpBody, HttpExecutor, HttpHop, HttpRequest, RequestUrl};
 use vush_core::protocol::{FailureKind, FailureStage, JsonText, JsonValue, Outcome};
 use vush_core::runner::{StepPolicy, run_attempt, run_step};
-use vush_http::Executor;
+use vush_http::{Executor, Tokio};
 
 use crate::common::{
-    Frozen, LOCALHOST, MIB, NO_DIR, RealClock, TIMEOUT, TestCa, close_after_head, echo, executor,
-    expire, failure, garbage_status, get, hundred_and_one_headers, limited, one_503_then_gone,
-    pairs, redirecting, refused_port, reply, send, send_within, settings, spawn_body_stall,
-    spawn_h1, spawn_raw, spawn_silent_after_head, spawn_tls, trusting, until,
+    Frozen, LOCALHOST, MIB, NO_DIR, TIMEOUT, TestCa, close_after_head, echo, executor, expire,
+    failure, garbage_status, get, hundred_and_one_headers, limited, one_503_then_gone, pairs,
+    redirecting, refused_port, reply, send, send_within, settings, spawn_body_stall, spawn_h1,
+    spawn_raw, spawn_silent_after_head, spawn_tls, trusting, until,
 };
 
 const CANARY: &str = "vush-canary-7f3a";
@@ -309,7 +309,7 @@ async fn redirect_failures_never_show_the_canary() {
         );
         let result = run_attempt(
             &executor,
-            &RealClock,
+            &Tokio,
             &mut session,
             &request,
             TIMEOUT,
@@ -370,7 +370,7 @@ async fn retried_steps_never_show_the_canary() {
         }),
         deadline: None,
     };
-    let result = run_step(&executor, &RealClock, &mut session, request, &policy).await;
+    let result = run_step(&executor, &Tokio, &mut session, request, &policy).await;
 
     let attempts = result.record.attempts();
     assert_eq!(attempts.len(), 2);
