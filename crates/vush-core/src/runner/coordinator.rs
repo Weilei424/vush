@@ -139,12 +139,17 @@ impl<E: HttpExecutor, T: Timer> Coordinator<E, T> {
     /// at once, so an empty `setup` counts as started and its `teardown`
     /// runs.
     ///
-    /// A scenario's users end as [`ClosedLoad::run`] says, up to the longer
-    /// of an iteration and a `vu_setup`, plus a `vu_teardown`, after its end.
-    /// Its `teardown` then runs, and after every scenario's the file
-    /// `teardown`, each up to its `hook_timeout`. So the run can end up to
-    /// two `hook_timeout`s after the last scenario's users have ended, with
-    /// the timer waking on time.
+    /// How long it lasts, with the timer waking on time: each hook ends
+    /// within its `hook_timeout`, the file's for the file hooks and the
+    /// scenario's merged value for a scenario's hooks and its users'. A
+    /// scenario lasts at most its `setup`, then its load, then its
+    /// `teardown`. Its load starts as its `setup` completes, and its users
+    /// end as [`ClosedLoad::run`] says, up to the longer of an iteration and
+    /// a `vu_setup`, plus a `vu_teardown`, after its `duration` or last
+    /// stage. A scenario whose `setup` fails runs no load. The run lasts at
+    /// most the file `setup`, then the longest scenario, then the file
+    /// `teardown`, so a scenario still in its `setup` keeps it going
+    /// whatever the others have done.
     ///
     /// - **Taking the stores back.** The coordinator lends `global` to the
     ///   scenarios, and each scenario's store to its users, as an `Arc`.
