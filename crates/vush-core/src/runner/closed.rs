@@ -128,7 +128,9 @@ pub struct ClosedEnd {
 ///   reads the end (it checks before each start), and a user spawned just
 ///   before the end runs no hook and no iteration if the end has come by
 ///   the time its own stop reads the clock. An end too far to add to the
-///   clock is never reached.
+///   clock is never reached. The run itself returns before the end once
+///   every user has ended and none can start again (see
+///   [`run`](Self::run)).
 /// - **A level change during a batch.** The clock reading before each start
 ///   also shows whether the next level change has come. If it has, the batch
 ///   takes the new level from that reading, stops the places above it, and
@@ -162,6 +164,8 @@ pub struct ClosedLoad<E: HttpExecutor, T: Timer> {
     limit: Option<NonZeroU64>,
     /// Whether the load ramps. A fixed load starts users at time zero only.
     ramp: bool,
+    /// The size of the block: the load's peak users.
+    size: u64,
 }
 
 impl<E: HttpExecutor, T: Timer> ClosedLoad<E, T> {
@@ -178,6 +182,7 @@ impl<E: HttpExecutor, T: Timer> ClosedLoad<E, T> {
             .first_user_number(index)
             .ok_or(RunnerError::NoScenario)?;
         let levels = Levels::new(load);
+        let size = u64::from(team.runner.scenario().load.peak_users());
         let (limit, ramp) = match load {
             ClosedVusLoad::Fixed {
                 stop: ClosedStop::IterationsPerVu(count),
@@ -193,6 +198,7 @@ impl<E: HttpExecutor, T: Timer> ClosedLoad<E, T> {
             first,
             limit,
             ramp,
+            size,
         })
     }
 
@@ -210,12 +216,14 @@ impl<E: HttpExecutor, T: Timer> ClosedLoad<E, T> {
     /// starts at most 1,024 users. A reading that reaches the end ends the
     /// batch. One that reaches the next level change gives the batch its new
     /// level, and stops the places above it, before the batch goes on. It
-    /// returns once the end has passed, or at once for `iterations`, and
-    /// every user it started has ended, its `vu_teardown` included. So it
-    /// can return up to the longer of an iteration and a `vu_setup`, plus a
-    /// `vu_teardown`, after the end, with the timer waking on time. A hook
-    /// or iteration ends at its limit only once the timer wakes it, so each
-    /// late wake adds its lateness.
+    /// returns once every user it started has ended, its `vu_teardown`
+    /// included, and either the end has passed (at once for `iterations`) or
+    /// no user can start again: for a fixed load after its first wake, and
+    /// for a ramp once every place is retired by a failed `vu_setup` or an
+    /// unfinished user. So it can return up to the longer of an iteration
+    /// and a `vu_setup`, plus a `vu_teardown`, after the end, with the timer
+    /// waking on time. A hook or iteration ends at its limit only once the
+    /// timer wakes it, so each late wake adds its lateness.
     ///
     /// Dropping the future tells every user to stop: each finishes the
     /// `vu_setup` or iteration it is in on its own task, runs `vu_teardown`,
@@ -232,6 +240,7 @@ impl<E: HttpExecutor, T: Timer> ClosedLoad<E, T> {
             first,
             limit,
             ramp,
+            size,
         } = self;
         let signals = Arc::new(Signals::default());
         let _closing = Closing(&signals);
@@ -306,7 +315,11 @@ impl<E: HttpExecutor, T: Timer> ClosedLoad<E, T> {
             }
             first_wake = false;
             let passed = !bounded || end.is_some_and(|end| now >= end);
-            if passed && roster.is_empty() {
+            // No user can start again: a fixed load starts users on its first
+            // wake only, and a ramp starts none once every place of its block
+            // is retired.
+            let spent = !ramp || roster.retired == size;
+            if (passed || spent) && roster.is_empty() {
                 return ClosedEnd {
                     unfinished: roster.unfinished,
                     failed_setups: roster.failed_setups,
@@ -352,6 +365,9 @@ struct Roster {
     running: BTreeMap<NonZeroU32, Arc<AtomicBool>>,
     /// How many users were told to stop and haven't ended.
     stopping: u64,
+    /// How many users ended and kept their number, so their place stays
+    /// empty.
+    retired: u64,
     /// How many users ended without returning, as [`Guard`] tells it.
     unfinished: u64,
     /// How many users' `vu_setup` failed.
@@ -391,6 +407,8 @@ impl Roster {
         }
         if ending.returned && !ending.setup_failed {
             numbers.give_back(ending.id);
+        } else {
+            self.retired += 1;
         }
         self.unfinished += u64::from(!ending.returned);
         self.failed_setups += u64::from(ending.setup_failed);
