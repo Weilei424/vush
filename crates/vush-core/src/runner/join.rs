@@ -21,8 +21,16 @@
 //! wake that queued the future again already woke the caller's waker, which
 //! the join stored as the poll began. Every wake that queues a future wakes
 //! the stored waker, so none is lost.
+//!
+//! No waker is cloned, woken or dropped while the queue is held. A waker's
+//! own code can wake one of the join's futures, and so take the queue: a
+//! runtime's waker, for one, can run code as its last copy drops. So the
+//! queue keeps the caller's waker behind an `Arc`, which a future's wake
+//! copies under the lock and wakes after it, and a poll that brings a new
+//! waker drops the old one after letting the queue go.
 
 use std::collections::VecDeque;
+use std::mem;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll, Wake, Waker};
@@ -58,7 +66,7 @@ impl<F: Future> Join<F> {
         let woken = Arc::new(Woken(Mutex::new(Queue {
             order: (0..count).collect(),
             queued: vec![true; count],
-            parent: Waker::noop().clone(),
+            parent: Arc::new(Waker::noop().clone()),
         })));
         let wakers = (0..count)
             .map(|index| {
@@ -87,11 +95,7 @@ impl<F: Future> Future for Join<F> {
     /// poll (see the module doc).
     fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
         let join = &mut *self;
-        let turns = {
-            let mut queue = join.woken.lock();
-            queue.parent.clone_from(context.waker());
-            queue.order.len()
-        };
+        let turns = join.woken.turns(context.waker());
         for _ in 0..turns {
             // Only the join takes from the queue, so it holds `turns` at least.
             let Some(index) = join.woken.pop() else {
@@ -130,8 +134,9 @@ struct Queue {
     order: VecDeque<usize>,
     /// Whether each future's index is in `order`.
     queued: Vec<bool>,
-    /// The waker of the join's latest poll.
-    parent: Waker,
+    /// The waker of the join's latest poll. The `Arc` lets a wake copy it
+    /// under the lock without running the waker's own code there.
+    parent: Arc<Waker>,
 }
 
 impl Woken {
@@ -139,6 +144,29 @@ impl Woken {
     /// leaves it whole.
     fn lock(&self) -> MutexGuard<'_, Queue> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Makes `waker` the one every later wake tells, and gives how many
+    /// futures are queued then. A waker that wakes the same task as the one
+    /// stored is kept. A new one is copied, and the old one dropped, outside
+    /// the lock. A wake between the two locks tells the old waker, and the
+    /// future it queues is counted, since the count is read after the new
+    /// waker is stored.
+    fn turns(&self, waker: &Waker) -> usize {
+        {
+            let queue = self.lock();
+            if queue.parent.will_wake(waker) {
+                return queue.order.len();
+            }
+        }
+        let fresh = Arc::new(waker.clone());
+        let (old, turns) = {
+            let mut queue = self.lock();
+            let old = mem::replace(&mut queue.parent, fresh);
+            (old, queue.order.len())
+        };
+        drop(old);
+        turns
     }
 
     /// Takes the index of the future that woke first, if any.
@@ -164,7 +192,9 @@ impl Wake for Slot {
     }
 
     /// Queues the future unless it is queued already, and only then wakes
-    /// the join's latest waker, after the lock is let go.
+    /// the join's latest waker, after the lock is let go. Its copy is the
+    /// `Arc`'s, so neither the copy nor its drop runs the waker's code under
+    /// the lock.
     fn wake_by_ref(self: &Arc<Self>) {
         let parent = {
             let mut queue = self.woken.lock();
@@ -173,9 +203,9 @@ impl Wake for Slot {
             }
             queue.queued[self.index] = true;
             queue.order.push_back(self.index);
-            queue.parent.clone()
+            Arc::clone(&queue.parent)
         };
-        parent.wake();
+        parent.wake_by_ref();
     }
 }
 
@@ -183,6 +213,9 @@ impl Wake for Slot {
 mod tests {
     use std::future::poll_fn;
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::Duration;
 
     use super::*;
     use crate::runner::walk::Yield;
@@ -430,5 +463,54 @@ mod tests {
         assert_eq!(parent.wakes(), 1);
         assert_eq!(poll(&mut join, &parent), Poll::Pending);
         assert_eq!(probes.polls(), [2, 1]);
+    }
+
+    /// A waker that wakes another as it is woken, and as its last copy
+    /// drops, as a runtime's waker can run code then.
+    struct WakesOnDrop(Mutex<Option<Waker>>);
+
+    impl Wake for WakesOnDrop {
+        fn wake(self: Arc<Self>) {
+            if let Some(woken) = self.0.lock().unwrap().as_ref() {
+                woken.wake_by_ref();
+            }
+        }
+    }
+
+    impl Drop for WakesOnDrop {
+        fn drop(&mut self) {
+            let woken = self.0.lock().unwrap().take();
+            if let Some(woken) = woken {
+                woken.wake();
+            }
+        }
+    }
+
+    #[test]
+    fn a_parent_waker_that_wakes_a_future_as_it_drops_runs_unlocked() {
+        // On a thread of its own, so that a deadlock fails the test instead
+        // of hanging it. The wait is a guard, not a timing.
+        let (done, finished) = mpsc::channel();
+        thread::spawn(move || {
+            let parent = Arc::<Parent>::default();
+            let (probes, mut join) = Probes::join(2);
+            assert_eq!(poll(&mut join, &parent), Poll::Pending);
+            let woken = probes.seen[0].waker.lock().unwrap().clone();
+            let dropping = Waker::from(Arc::new(WakesOnDrop(Mutex::new(woken))));
+            let polled = Pin::new(&mut join).poll(&mut Context::from_waker(&dropping));
+            assert_eq!(polled, Poll::Pending);
+            // The join holds the only copy left. The next poll's waker takes
+            // its place, and dropping it wakes probe 0, which takes the
+            // queue's lock.
+            drop(dropping);
+            assert_eq!(poll(&mut join, &parent), Poll::Pending);
+            assert_eq!(parent.wakes(), 1);
+            assert_eq!(poll(&mut join, &parent), Poll::Pending);
+            assert_eq!(probes.polls(), [2, 1]);
+            done.send(()).unwrap();
+        });
+        finished
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the join ended its poll");
     }
 }
