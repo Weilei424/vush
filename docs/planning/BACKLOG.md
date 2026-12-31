@@ -773,7 +773,7 @@
   - [x] A private `Join` runs every scenario's lifecycle inside the run's one future, with a waker per scenario. A poll polls only the scenarios that woke, each at most once, and returns after one that woke itself, so one poll of the run starts at most 1,024 users.
   - [x] `vush_core::runner::Coordinator` takes the plan, the file's executor and one per scenario, the timer and `env`, and refuses what it can't run before anything is sent. `run` runs the file `setup`, every scenario side by side (its `setup`, its users through `ClosedLoad`, its `teardown`) and the file `teardown`, lends the stores read only and takes them back for the teardowns, and gives `RunEnd` and its `failed()`. Dropping it cancels the run, with no teardown.
   - [x] Both test-only `RealClock`s (`tests/executor/common.rs` and `executor.rs`'s unit tests) fold into `vush_http::Tokio`, and no test is loosened.
-  - [ ] `Executors::shared_file`. The shop flow runs through the coordinator, its two users at once, and a wire test runs two scenarios under `pool: scenario` with their own stores, user numbers and connections.
+  - [x] `Executors::shared_file`. The shop flow runs through the coordinator, its two users at once, and a wire test runs two scenarios under `pool: scenario` with their own stores, user numbers and connections.
   - [ ] CI green on all four runners after the user pushes.
 
 ## Phase 5 Execution Checklist — Open/load control and overload
