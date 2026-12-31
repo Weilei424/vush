@@ -34,6 +34,8 @@ mod checks;
 mod closed;
 #[path = "scenario/conditions.rs"]
 mod conditions;
+#[path = "scenario/coordinator.rs"]
+mod coordinator;
 #[path = "scenario/extraction.rs"]
 mod extraction;
 #[path = "scenario/hooks.rs"]
