@@ -861,7 +861,7 @@ mod tests {
     use tokio_rustls::TlsAcceptor;
     use vush_core::plan::{ByteSize, PoolScope};
     use vush_core::protocol::http::RequestUrl;
-    use vush_core::runner::{Timer, run_attempt};
+    use vush_core::runner::run_attempt;
 
     use super::*;
     use crate::clock::Frozen;
@@ -1067,24 +1067,6 @@ mod tests {
         );
     }
 
-    /// tokio's clock, the one the executor reads, for `run_attempt`, which
-    /// never waits.
-    struct RealClock;
-
-    impl Timer for RealClock {
-        async fn sleep(&self, _duration: Duration) {
-            unreachable!("run_attempt never waits")
-        }
-
-        async fn sleep_until(&self, _deadline: Instant) {
-            unreachable!("run_attempt never waits")
-        }
-
-        fn now(&self) -> Instant {
-            crate::clock::now()
-        }
-    }
-
     /// Keeps every response its executor gets, so a test sees the hops that
     /// `run_attempt` drops.
     struct Recording {
@@ -1152,7 +1134,7 @@ mod tests {
         );
         let attempt = run_attempt(
             &executor,
-            &RealClock,
+            &crate::Tokio,
             &mut session,
             &request,
             NAMED_TIMEOUT,
