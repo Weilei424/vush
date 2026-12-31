@@ -86,6 +86,12 @@ impl Executors {
         &self.file
     }
 
+    /// Like [`Executors::file`], for a caller that holds the executor
+    /// beside the scenarios', such as the run coordinator.
+    pub fn shared_file(&self) -> Arc<Executor> {
+        Arc::clone(&self.file)
+    }
+
     /// The executor for the scenario at `index`, in plan order: its steps
     /// and hooks.
     pub fn scenario(&self, index: usize) -> Option<&Executor> {
