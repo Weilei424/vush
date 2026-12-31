@@ -1865,29 +1865,44 @@ impl Drop for DropsTasks {
     }
 }
 
-#[test]
-fn a_waker_that_ends_users_as_it_drops_is_dropped_unlocked() {
-    // On a thread of its own, so that a deadlock fails the test instead of
-    // hanging it. The wait is a guard, not a timing.
+/// Runs `body` on a thread of its own, so that a deadlock fails the test
+/// instead of hanging it. The wait is a guard, not a timing.
+fn unlocked(body: impl FnOnce() + Send + 'static) {
     let (done, finished) = mpsc::channel();
     thread::spawn(move || {
+        body();
+        done.send(()).unwrap();
+    });
+    finished
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the run ended its poll, or its drop");
+}
+
+/// A run of two users on `sim`, whose tasks `kept` keeps, polled once with
+/// a [`DropsTasks`] waker. Both users have started, and the run holds the
+/// only copy of that waker.
+fn started<'a>(sim: &Sim, kept: &'a Kept) -> Pin<Box<impl Future<Output = ClosedEnd> + 'a>> {
+    let scenarios = vec![closed("s0", counted(2, 1), vec![wait(secs(1))])];
+    let load = ClosedLoad::new(team(scenarios, 0, sim)).unwrap();
+    let mut run = Box::pin(load.run(kept, Arc::new(Log::new(sim))));
+    let dropping = Waker::from(Arc::new(DropsTasks(Arc::clone(&kept.0))));
+    assert!(
+        run.as_mut()
+            .poll(&mut Context::from_waker(&dropping))
+            .is_pending()
+    );
+    assert_eq!(kept.0.lock().unwrap().len(), 2);
+    run
+}
+
+#[test]
+fn a_waker_that_ends_users_as_it_drops_is_dropped_unlocked() {
+    unlocked(|| {
         let sim = Sim::new();
         let kept = Kept::default();
-        let scenarios = vec![closed("s0", counted(2, 1), vec![wait(secs(1))])];
-        let load = ClosedLoad::new(team(scenarios, 0, &sim)).unwrap();
-        let mut run = pin!(load.run(&kept, Arc::new(Log::new(&sim))));
-
-        // The first poll starts both users and keeps this poll's waker.
-        let dropping = Waker::from(Arc::new(DropsTasks(Arc::clone(&kept.0))));
-        assert!(
-            run.as_mut()
-                .poll(&mut Context::from_waker(&dropping))
-                .is_pending()
-        );
-        assert_eq!(kept.0.lock().unwrap().len(), 2);
-        // The run holds the only copy left. The next poll's waker takes its
-        // place, and dropping it drops both users' tasks unrun.
-        drop(dropping);
+        let mut run = started(&sim, &kept);
+        // The next poll's waker takes the kept one's place, and dropping
+        // that drops both users' tasks unrun.
         let wakes = Arc::new(Wakes::default());
         let waker = Waker::from(Arc::clone(&wakes));
         let mut context = Context::from_waker(&waker);
@@ -1905,9 +1920,18 @@ fn a_waker_that_ends_users_as_it_drops_is_dropped_unlocked() {
                 failed_teardowns: 0
             }
         );
-        done.send(()).unwrap();
     });
-    finished
-        .recv_timeout(Duration::from_secs(10))
-        .expect("the run ended its poll");
+}
+
+#[test]
+fn cancelling_a_run_drops_its_waker_unlocked() {
+    unlocked(|| {
+        let sim = Sim::new();
+        let kept = Kept::default();
+        let run = started(&sim, &kept);
+        // Dropping the run drops the waker it kept, and that drops both
+        // users' tasks, whose guards take the run's lock.
+        drop(run);
+        assert!(kept.0.lock().unwrap().is_empty());
+    });
 }
