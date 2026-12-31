@@ -364,7 +364,10 @@ async fn run_shop(case: Case) -> Run {
         assert_eq!(Tokio.now() - started, Duration::from_secs(10));
         end
     } else {
-        run.await
+        // A lost wake fails the test here instead of hanging it.
+        tokio::time::timeout(Duration::from_secs(30), run)
+            .await
+            .expect("the shop run ends within 30 s")
     };
 
     let iterations = recorded.iterations.lock().unwrap().clone();
