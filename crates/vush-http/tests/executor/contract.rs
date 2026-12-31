@@ -13,13 +13,13 @@ use vush_core::plan::{HttpSettings, HttpVersion, PoolScope, ResourceLimits};
 use vush_core::protocol::http::{HttpBody, HttpExecutor, HttpHop};
 use vush_core::protocol::{Failure, FailureKind, FailureStage, Outcome};
 use vush_core::runner::{Timer, run_attempt};
-use vush_http::Executor;
+use vush_http::{Executor, Tokio};
 
 use crate::common::{
     BODY_DELAY, CountingListener, CountingServer, DropAt, Dropper, Echo, Frozen, HEAD_DELAY,
-    LOCALHOST, MIB, NO_DIR, RealClock, TIMEOUT, TestCa, after_two_arrivals, bad_content_length,
-    both_framings, close_after_head, early_hints_then_ok, echo, executor, expire, failure,
-    garbage_status, get, h2_16_103s_then_200, h2_101_alone, h2_101_then_200, h2_103_then_200,
+    LOCALHOST, MIB, NO_DIR, TIMEOUT, TestCa, after_two_arrivals, bad_content_length, both_framings,
+    close_after_head, early_hints_then_ok, echo, executor, expire, failure, garbage_status, get,
+    h2_16_103s_then_200, h2_101_alone, h2_101_then_200, h2_103_then_200,
     h2_103s_split_by_the_upload, h2_1000_103s_then_200, h2_data_on_stream_zero,
     h2_goaway_before_response, http_reply_to_tls, method, pairs, poll_once, redirecting,
     refused_port, response, send, send_within, settings, short_body_then_close, spawn_h1,
@@ -320,7 +320,7 @@ async fn a_send_keeps_to_the_deadline_it_is_given() {
     let server = CountingServer::spawn().await;
     let executor = executor(HttpVersion::Http1);
     let mut session = executor.new_session();
-    let deadline = RealClock.now() + Duration::from_secs(1);
+    let deadline = Tokio.now() + Duration::from_secs(1);
     tokio::time::advance(Duration::from_secs(2)).await;
     let late = get(format!("http://{}/late", server.addr));
     let hop = executor.send(&mut session, &late, deadline).await;
@@ -331,7 +331,7 @@ async fn a_send_keeps_to_the_deadline_it_is_given() {
 
     let mut silent = spawn_silent_after_head().await;
     let request = get(format!("http://{}/", silent.addr));
-    let deadline = RealClock.now() + Duration::from_millis(300);
+    let deadline = Tokio.now() + Duration::from_millis(300);
     tokio::time::advance(Duration::from_millis(100)).await;
     let mut hop = pin!(executor.send(&mut session, &request, deadline));
     until(&mut hop, silent.head_read()).await;
@@ -680,7 +680,7 @@ async fn every_failure_kind_has_a_real_cause() {
     let mut session = executor.new_session();
     let result = run_attempt(
         &executor,
-        &RealClock,
+        &Tokio,
         &mut session,
         &get(format!("http://{addr}/loop")),
         TIMEOUT,
