@@ -402,19 +402,24 @@ impl<E: HttpExecutor, T: Timer> ClosedLoad<E, T> {
 /// Waits until a user's task ends, or until `sleep` completes when there is
 /// one. Each poll leaves its own waker for the users' guards, so an end never
 /// wakes a waker from an earlier poll.
+///
+/// The waker is copied, and the one it replaces dropped, outside the lock.
+/// A waker's own code can end a user's task, as a runtime's waker can free
+/// a task as its last copy drops, and the task's guard takes the lock. The
+/// check for ended users and the store of the new waker share one hold of
+/// the lock, so no end falls between them.
 async fn wait<F: Future<Output = ()>>(signals: &Signals, sleep: Option<F>) {
     let mut sleep = pin!(sleep);
     poll_fn(|context| {
-        {
+        let fresh = context.waker().clone();
+        let old = {
             let mut ended = signals.ended();
             if !ended.users.is_empty() {
                 return Poll::Ready(());
             }
-            match &mut ended.waker {
-                Some(waker) => waker.clone_from(context.waker()),
-                slot @ None => *slot = Some(context.waker().clone()),
-            }
-        }
+            ended.waker.replace(fresh)
+        };
+        drop(old);
         match sleep.as_mut().as_pin_mut() {
             Some(sleep) => sleep.poll(context),
             None => Poll::Pending,
