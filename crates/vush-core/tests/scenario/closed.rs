@@ -2,13 +2,17 @@
 //! and stop, which numbers they hold, and how a run ends.
 
 use std::collections::BTreeSet;
+use std::mem;
 use std::ops::RangeInclusive;
-use std::sync::PoisonError;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{PoisonError, mpsc};
 use std::thread;
 
 use vush_core::plan::{QueuePolicy, RateSchedule, Scalar, Stage};
-use vush_core::runner::{ClosedEnd, ClosedLoad, IterationSink, StepId, StepSink, Team, UserSinks};
+use vush_core::runner::{
+    ClosedEnd, ClosedLoad, IterationSink, Spawn, StepId, StepSink, Team, UserSinks,
+};
 
 use super::sim::{Dropping, Sim};
 use super::*;
@@ -1819,4 +1823,91 @@ fn the_load_future_is_send() {
     let load = ClosedLoad::new(team(scenarios, 0, &sim)).unwrap();
     let future = load.run(&sim, Arc::new(Log::new(&sim)));
     is_send(&future);
+}
+
+/// The users' tasks, kept and never run.
+type Tasks = Arc<Mutex<Vec<Pin<Box<dyn Future<Output = ()> + Send>>>>>;
+
+/// A spawner that keeps each task it is given, and never runs one.
+#[derive(Default)]
+struct Kept(Tasks);
+
+impl Spawn for Kept {
+    fn spawn<F>(&self, task: F)
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        self.0.lock().unwrap().push(Box::pin(task));
+    }
+}
+
+/// A waker that drops the kept tasks as it is woken, and as its last copy
+/// drops, as a runtime's waker can free a task then. A user's task that
+/// drops tells its scheduler it ended, which takes the scheduler's lock.
+struct DropsTasks(Tasks);
+
+impl DropsTasks {
+    fn drop_tasks(&self) {
+        let tasks = mem::take(&mut *self.0.lock().unwrap());
+        drop(tasks);
+    }
+}
+
+impl Wake for DropsTasks {
+    fn wake(self: Arc<Self>) {
+        self.drop_tasks();
+    }
+}
+
+impl Drop for DropsTasks {
+    fn drop(&mut self) {
+        self.drop_tasks();
+    }
+}
+
+#[test]
+fn a_waker_that_ends_users_as_it_drops_is_dropped_unlocked() {
+    // On a thread of its own, so that a deadlock fails the test instead of
+    // hanging it. The wait is a guard, not a timing.
+    let (done, finished) = mpsc::channel();
+    thread::spawn(move || {
+        let sim = Sim::new();
+        let kept = Kept::default();
+        let scenarios = vec![closed("s0", counted(2, 1), vec![wait(secs(1))])];
+        let load = ClosedLoad::new(team(scenarios, 0, &sim)).unwrap();
+        let mut run = pin!(load.run(&kept, Arc::new(Log::new(&sim))));
+
+        // The first poll starts both users and keeps this poll's waker.
+        let dropping = Waker::from(Arc::new(DropsTasks(Arc::clone(&kept.0))));
+        assert!(
+            run.as_mut()
+                .poll(&mut Context::from_waker(&dropping))
+                .is_pending()
+        );
+        assert_eq!(kept.0.lock().unwrap().len(), 2);
+        // The run holds the only copy left. The next poll's waker takes its
+        // place, and dropping it drops both users' tasks unrun.
+        drop(dropping);
+        let wakes = Arc::new(Wakes::default());
+        let waker = Waker::from(Arc::clone(&wakes));
+        let mut context = Context::from_waker(&waker);
+        assert!(run.as_mut().poll(&mut context).is_pending());
+        assert!(kept.0.lock().unwrap().is_empty());
+        assert_eq!(wakes.0.load(Ordering::SeqCst), 1);
+        let Poll::Ready(end) = run.as_mut().poll(&mut context) else {
+            panic!("the run returns once both users have ended");
+        };
+        assert_eq!(
+            end,
+            ClosedEnd {
+                unfinished: 2,
+                failed_setups: 0,
+                failed_teardowns: 0
+            }
+        );
+        done.send(()).unwrap();
+    });
+    finished
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the run ended its poll");
 }
