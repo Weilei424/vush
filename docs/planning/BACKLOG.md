@@ -774,7 +774,8 @@
   - [x] `vush_core::runner::Coordinator` takes the plan, the file's executor and one per scenario, the timer and `env`, and refuses what it can't run before anything is sent. `run` runs the file `setup`, every scenario side by side (its `setup`, its users through `ClosedLoad`, its `teardown`) and the file `teardown`, lends the stores read only and takes them back for the teardowns, and gives `RunEnd` and its `failed()`. Dropping it cancels the run, with no teardown.
   - [x] Both test-only `RealClock`s (`tests/executor/common.rs` and `executor.rs`'s unit tests) fold into `vush_http::Tokio`, and no test is loosened.
   - [x] `Executors::shared_file`. The shop flow runs through the coordinator, its two users at once, and a wire test runs two scenarios under `pool: scenario` with their own stores, user numbers and connections.
-  - [ ] CI green on all four runners after the user pushes.
+  - [x] Fixes from Codex's review (2026-12-31): the join and the closed scheduler no longer clone, wake or drop a waker while they hold their lock, so a waker whose last copy wakes a scenario or ends a user's task as it drops can't deadlock the run, pinned by a test for each. The schema and the architecture notes split the users' stopping bound from the whole run's: the scenario's `teardown` and the file `teardown` can add a `hook_timeout` each, up to four in all. The shop tests' `Seen` prints only the method, the path and the lengths of the `Authorization` header, the cookie and the body, pinned by a canary test.
+  - [ ] CI green on all four runners after the user pushes. Run 52890380283 on `13b6bba`, 2026-12-31, passed before Codex's fixes.
 
 ## Phase 5 Execution Checklist — Open/load control and overload
 
