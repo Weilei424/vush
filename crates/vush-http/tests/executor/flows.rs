@@ -17,9 +17,9 @@ use vush_core::runner::{
     FileRunner, HookEnd, IterationEnd, LoopEnd, ScenarioRunner, Scopes, Shared, StepFailure,
     StepReport, Timer, User, UserNumbers, Variables, Vu,
 };
-use vush_http::Executors;
+use vush_http::{Executors, Tokio};
 
-use crate::common::{Frozen, NO_DIR, RealClock, Reply, expire, reply, spawn_h1, until};
+use crate::common::{Frozen, NO_DIR, Reply, expire, reply, spawn_h1, until};
 
 /// What the shop's server does differently from its usual answers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -139,7 +139,7 @@ enum Sleep {
     Until(Instant),
 }
 
-/// [`RealClock`], keeping a note of each wait the runner asks of it.
+/// [`Tokio`], keeping a note of each wait the runner asks of it.
 #[derive(Default)]
 struct Recorder {
     sleeps: Mutex<Vec<Sleep>>,
@@ -148,16 +148,16 @@ struct Recorder {
 impl Timer for Recorder {
     async fn sleep(&self, duration: Duration) {
         self.sleeps.lock().unwrap().push(Sleep::For(duration));
-        RealClock.sleep(duration).await;
+        Tokio.sleep(duration).await;
     }
 
     async fn sleep_until(&self, deadline: Instant) {
         self.sleeps.lock().unwrap().push(Sleep::Until(deadline));
-        RealClock.sleep_until(deadline).await;
+        Tokio.sleep_until(deadline).await;
     }
 
     fn now(&self) -> Instant {
-        RealClock.now()
+        Tokio.now()
     }
 }
 
@@ -247,9 +247,9 @@ async fn run_shop(case: Case) -> Run {
     let (hooks, iterations) = if case == Case::SlowCatalog {
         let mut running = pin!(run);
         until(&mut running, server.stalled.notified()).await;
-        let started = RealClock.now();
+        let started = Tokio.now();
         let done = expire(running, plan.limits().hook_timeout).await;
-        assert_eq!(RealClock.now() - started, Duration::from_secs(10));
+        assert_eq!(Tokio.now() - started, Duration::from_secs(10));
         done
     } else {
         run.await
