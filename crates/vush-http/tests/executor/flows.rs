@@ -2,6 +2,7 @@
 //! process: the file, scenario and per-user hooks, a cart, and what each kind
 //! of failure stops.
 
+use std::fmt;
 use std::num::NonZeroU32;
 use std::path::Path;
 use std::pin::pin;
@@ -35,13 +36,29 @@ enum Case {
 }
 
 /// One request as the server read it. An absent header is empty.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 struct Seen {
     method: String,
     path: String,
     authorization: String,
     cookie: String,
     body: String,
+}
+
+/// Shows the method and path, and only the length of the `Authorization`
+/// header, the cookie and the body, so a failed assertion that prints the
+/// log shows no credential, cookie or body. Equality still compares them in
+/// full.
+impl fmt::Debug for Seen {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Seen")
+            .field("method", &self.method)
+            .field("path", &self.path)
+            .field("authorization_len", &self.authorization.len())
+            .field("cookie_len", &self.cookie.len())
+            .field("body_len", &self.body.len())
+            .finish()
+    }
 }
 
 fn seen(method: &str, path: &str, authorization: &str, cookie: &str, body: &str) -> Seen {
@@ -52,6 +69,24 @@ fn seen(method: &str, path: &str, authorization: &str, cookie: &str, body: &str)
         cookie: cookie.to_owned(),
         body: body.to_owned(),
     }
+}
+
+#[test]
+fn a_seen_request_prints_no_credential_cookie_or_body() {
+    let login = seen(
+        "POST",
+        "/login",
+        "Bearer t-canary",
+        "sid=s-canary",
+        r#"{"password":"pw-canary"}"#,
+    );
+    let printed = format!("{login:?}");
+    assert!(!printed.contains("canary"), "{printed}");
+    assert!(printed.contains("/login"));
+    assert_ne!(
+        login,
+        seen("POST", "/login", "Bearer t-other", "sid=s-canary", "")
+    );
 }
 
 struct Server {
