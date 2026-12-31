@@ -334,9 +334,10 @@ impl<E: HttpExecutor, T: Timer> ClosedLoad<E, T> {
                 loop {
                     // Lets the runtime run other tasks, including the users
                     // just started, so one poll starts at most
-                    // `STARTS_PER_YIELD` users. A shared count may still be
-                    // full after the yield, when another scheduler of the
-                    // run's next poll filled it first.
+                    // `STARTS_PER_YIELD` users. The loop only guards against
+                    // a count still full after the yield: under the join, a
+                    // yield ends the run's poll, and the next one sets a
+                    // shared count back to 0 first.
                     while starts.full() {
                         Yield::default().await;
                         if shared.is_none() {
