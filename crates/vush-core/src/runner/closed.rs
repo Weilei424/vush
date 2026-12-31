@@ -519,8 +519,11 @@ struct Closing<'a>(&'a Signals);
 impl Drop for Closing<'_> {
     fn drop(&mut self) {
         self.0.stopped.store(true, Ordering::Release);
-        // Nothing polls the run any more.
-        self.0.ended().waker = None;
+        // Nothing polls the run any more. The waker drops after the lock is
+        // let go, since its own code can end a user's task, whose guard
+        // takes the lock.
+        let waker = self.0.ended().waker.take();
+        drop(waker);
     }
 }
 
