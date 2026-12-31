@@ -142,7 +142,8 @@ impl ScenarioRunner {
     ///   the clock that executor reads, tokio's for `vush_http`: every
     ///   deadline the runner gives `send` is an instant on `timer`'s clock.
     ///   The runner can't check any of these: a session from another
-    ///   executor fails `send` as `invalid_request`.
+    ///   executor fails `send` as `invalid_request`. [`Coordinator`] does
+    ///   this for a whole run.
     /// - **References.** A request's `${...}` references, and those of its
     ///   `expect` text, read the user's variables, `iteration.scopes` and
     ///   `iteration.vu`. The whole request and that text are filled in
@@ -218,6 +219,8 @@ impl ScenarioRunner {
     ///   stay with the sink.
     /// - **Threads.** The future is `Send` when the executor's and the
     ///   timer's futures are, and the sink is `Send`.
+    ///
+    /// [`Coordinator`]: super::Coordinator
     pub async fn run_iteration<E: HttpExecutor, T: Timer, S: StepSink>(
         &self,
         executor: &E,
@@ -249,6 +252,7 @@ impl ScenarioRunner {
     ///   plan's `base_url` and follow the scenario's merged `http.redirects`.
     ///   The other `http` settings, such as `timeout`, `cookies` and `pool`,
     ///   belong to the executor, which is why it must be the scenario's.
+    ///   [`Coordinator`] does this for a whole run.
     /// - **Values.** `${scenario.x}` reads `scenario`, the store passed in,
     ///   `${global.x}` reads `global`, read only, and `${env.X}` reads `env`.
     ///   A step reads `scenario` as it is when the step starts, so it sees
@@ -299,6 +303,8 @@ impl ScenarioRunner {
     ///   `scenario`.
     /// - **Threads.** The future is `Send` when the executor's and the
     ///   timer's futures are, and the sink is `Send`.
+    ///
+    /// [`Coordinator`]: super::Coordinator
     pub async fn run_setup<E: HttpExecutor, T: Timer, S: StepSink>(
         &self,
         executor: &E,
