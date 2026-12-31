@@ -215,30 +215,10 @@ pub fn json_a_1() -> HttpBody {
     HttpBody::Json(JsonText::from_value(&value).unwrap())
 }
 
-/// tokio's clock for core's runner: its now, as a std `Instant`, for the
-/// attempt's deadline, and its sleeps for a step's backoff and `wait`s, so a
-/// test that pauses the clock moves them all. It is the clock the executor
-/// reads, so a deadline set on it is one the executor keeps to.
-pub struct RealClock;
-
-impl Timer for RealClock {
-    async fn sleep(&self, duration: Duration) {
-        tokio::time::sleep(duration).await;
-    }
-
-    async fn sleep_until(&self, deadline: Instant) {
-        tokio::time::sleep_until(deadline.into()).await;
-    }
-
-    fn now(&self) -> Instant {
-        tokio::time::Instant::now().into_std()
-    }
-}
-
 /// A deadline `timeout` from now on tokio's clock, the clock the executor
 /// reads, for a `send`.
 pub fn within(timeout: Duration) -> Instant {
-    RealClock.now() + timeout
+    Tokio.now() + timeout
 }
 
 /// Sends `request` on a fresh session, within [`TIMEOUT`].
