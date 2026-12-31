@@ -2,6 +2,7 @@
 //! process: the file, scenario and per-user hooks, a cart, and what each kind
 //! of failure stops.
 
+use std::num::NonZeroU32;
 use std::path::Path;
 use std::pin::pin;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -10,12 +11,10 @@ use std::time::{Duration, Instant};
 
 use http_body_util::BodyExt;
 use rustls::RootCertStore;
-use vush_core::plan::{ClosedStop, ClosedVusLoad, LoadModel};
 use vush_core::protocol::JsonValue;
-use vush_core::protocol::http::HttpExecutor;
 use vush_core::runner::{
-    FileRunner, HookEnd, IterationEnd, LoopEnd, ScenarioRunner, Scopes, Shared, StepFailure,
-    StepReport, Timer, User, UserNumbers, Variables, Vu,
+    ClosedEnd, Coordinator, HookEnd, HookRun, IterationEnd, IterationSink, RunEnd, RunSinks,
+    ScenarioEnd, StepFailure, StepReport, StepSink, Timer, UserSinks, Variables, Vu,
 };
 use vush_http::{Executors, Tokio};
 
@@ -164,21 +163,91 @@ impl Timer for Recorder {
 /// An iteration's user and number, and its failed step and reason, if any.
 type Ending = (u32, u64, Option<(usize, StepFailure)>);
 
+/// A request step a user ran: the user's number, the step's, and why it
+/// failed, if it did.
+type UserStep = (u32, usize, Option<StepFailure>);
+
+/// What the users' sinks record. Hooks' step reports are dropped: the run's
+/// end gives how each hook ended.
+#[derive(Default)]
+struct Recorded {
+    iterations: Arc<Mutex<Vec<(u32, u64, IterationEnd)>>>,
+    steps: Arc<Mutex<Vec<UserStep>>>,
+}
+
+/// One user's step sink.
+struct Steps {
+    user: u32,
+    steps: Arc<Mutex<Vec<UserStep>>>,
+}
+
+impl StepSink for Steps {
+    fn report(&mut self, report: StepReport) {
+        let step = (self.user, report.step.index(), report.failure);
+        self.steps.lock().unwrap().push(step);
+    }
+}
+
+/// Every user's iteration sink.
+struct Ends(Arc<Mutex<Vec<(u32, u64, IterationEnd)>>>);
+
+impl IterationSink for Ends {
+    fn ended(&mut self, vu: Vu, end: IterationEnd) {
+        self.0
+            .lock()
+            .unwrap()
+            .push((vu.id.get(), vu.iteration, end));
+    }
+}
+
+impl UserSinks for Recorded {
+    type Steps = Steps;
+    type Ends = Ends;
+
+    fn sinks(&self, id: NonZeroU32) -> (Self::Steps, Self::Ends) {
+        let steps = Steps {
+            user: id.get(),
+            steps: self.steps.clone(),
+        };
+        (steps, Ends(self.iterations.clone()))
+    }
+}
+
+/// The run's sinks: every scenario's users record into one [`Recorded`].
+struct Sinks(Arc<Recorded>);
+
+impl RunSinks for Sinks {
+    type Hooks = fn(StepReport);
+    type Users = Recorded;
+
+    fn hook(&self, _: HookRun) -> Self::Hooks {
+        |_| {}
+    }
+
+    fn users(&self, _: usize) -> Arc<Self::Users> {
+        self.0.clone()
+    }
+}
+
 /// What one run of the shop did.
 struct Run {
-    /// Every hook run's end, in the order the hooks ran.
-    hooks: Vec<HookEnd>,
+    /// How every hook and the scenario's users ended.
+    end: RunEnd,
     /// Each iteration's end, with its user and iteration numbers.
     iterations: Vec<(u32, u64, IterationEnd)>,
+    /// Each request step the users ran, their `vu_setup` and `vu_teardown`
+    /// included.
+    user_steps: Vec<UserStep>,
     log: Vec<Seen>,
     /// Every wait the runner asked for, in order.
     sleeps: Vec<Sleep>,
 }
 
 impl Run {
-    /// How each iteration ended.
+    /// How each iteration ended, by user and then iteration.
     fn endings(&self) -> Vec<Ending> {
-        self.iterations
+        let mut endings: Vec<Ending> = self
+            .iterations
             .iter()
             .map(|(user, iteration, end)| {
                 let failed = match end {
@@ -187,16 +256,49 @@ impl Run {
                 };
                 (*user, *iteration, failed)
             })
-            .collect()
-    }
-
-    fn requests(&self) -> Vec<(&str, &str)> {
-        self.log
-            .iter()
-            .map(|seen| (seen.method.as_str(), seen.path.as_str()))
-            .collect()
+            .collect();
+        endings.sort_by_key(|&(user, iteration, _)| (user, iteration));
+        endings
     }
 }
+
+/// The method and path of each request of `log`.
+fn requests(log: &[Seen]) -> Vec<(&str, &str)> {
+    log.iter()
+        .map(|seen| (seen.method.as_str(), seen.path.as_str()))
+        .collect()
+}
+
+/// The requests of `log` that user `n` sent, in order: those whose body names
+/// it or that carry its token.
+fn of_user(log: &[Seen], n: u32) -> Vec<Seen> {
+    let name = format!(r#""shopper-{n}""#);
+    let token = format!("Bearer t-{n}");
+    log.iter()
+        .filter(|seen| seen.body.contains(&name) || seen.authorization == token)
+        .cloned()
+        .collect()
+}
+
+/// A run whose hooks all completed, the scenario's users ending as `users`.
+fn hooks_completed(users: ClosedEnd) -> RunEnd {
+    RunEnd {
+        file_setup: HookEnd::Completed,
+        scenarios: vec![ScenarioEnd {
+            setup: Some(HookEnd::Completed),
+            users: Some(users),
+            teardown: Some(HookEnd::Completed),
+        }],
+        file_teardown: HookEnd::Completed,
+    }
+}
+
+/// Every user ending cleanly, with its `vu_setup` and `vu_teardown`.
+const CLEAN: ClosedEnd = ClosedEnd {
+    unfinished: 0,
+    failed_setups: 0,
+    failed_teardowns: 0,
+};
 
 /// Every iteration of both users completing.
 const ALL_COMPLETED: [Ending; 4] = [(1, 0, None), (1, 1, None), (2, 0, None), (2, 1, None)];
@@ -210,11 +312,11 @@ const LOGOUT: (&str, &str) = ("POST", "/logout");
 const DROP_COUPON: (&str, &str) = ("DELETE", "/coupons/C-1");
 const RESET: (&str, &str) = ("POST", "/reset");
 
-/// Runs `examples/shop.yaml` once against a server of `case`: the file
-/// `setup`; if it completed, the scenario `setup`, then, if that completed,
-/// user 1 and then user 2, each with its `vu_setup`, two iterations if that
-/// completed, and its `vu_teardown`, and the scenario `teardown` either way;
-/// and last the file `teardown`.
+/// Runs `examples/shop.yaml` once, through the coordinator, against a server
+/// of `case`: the file `setup`; if it completed, the scenario `setup`, then,
+/// if that completed, users 1 and 2 at once, each with its `vu_setup`, two
+/// iterations if that completed, and its `vu_teardown`, and the scenario
+/// `teardown` either way; and last the file `teardown`.
 ///
 /// With [`Case::SlowCatalog`] the clock must be frozen: it moves the clock to
 /// the plan's `hook_timeout` once the server has read the catalog request.
@@ -242,109 +344,40 @@ async fn run_shop(case: Case) -> Run {
     let executors =
         Executors::with_roots(&plan, Path::new(NO_DIR), RootCertStore::empty()).unwrap();
 
-    let clock = Recorder::default();
-    let run = drive(plan.clone(), &executors, &env, &clock);
-    let (hooks, iterations) = if case == Case::SlowCatalog {
+    let clock = Arc::new(Recorder::default());
+    let recorded = Arc::new(Recorded::default());
+    let sinks = Sinks(recorded.clone());
+    let coordinator = Coordinator::new(
+        plan.clone(),
+        executors.shared_file(),
+        vec![executors.shared_scenario(0).unwrap()],
+        clock.clone(),
+        Arc::new(env),
+    )
+    .unwrap();
+    let run = coordinator.run(&Tokio, &sinks);
+    let end = if case == Case::SlowCatalog {
         let mut running = pin!(run);
         until(&mut running, server.stalled.notified()).await;
         let started = Tokio.now();
-        let done = expire(running, plan.limits().hook_timeout).await;
+        let end = expire(running, plan.limits().hook_timeout).await;
         assert_eq!(Tokio.now() - started, Duration::from_secs(10));
-        done
+        end
     } else {
         run.await
     };
 
+    let iterations = recorded.iterations.lock().unwrap().clone();
+    let user_steps = recorded.steps.lock().unwrap().clone();
     let log = server.log.lock().unwrap().clone();
     let sleeps = clock.sleeps.lock().unwrap().clone();
     Run {
-        hooks,
+        end,
         iterations,
+        user_steps,
         log,
         sleeps,
     }
-}
-
-/// The hooks and users of the shop, in P3.5's order and failure policy, and
-/// P4.4's per user. The hooks' ends are in the order the hooks ran: each
-/// user's `vu_setup` and `vu_teardown` come between the scenario's hooks.
-async fn drive(
-    plan: Arc<vush_core::plan::WorkloadPlan>,
-    executors: &Executors,
-    env: &Variables,
-    clock: &Recorder,
-) -> (Vec<HookEnd>, Vec<(u32, u64, IterationEnd)>) {
-    let LoadModel::ClosedVus(ClosedVusLoad::Fixed {
-        vus,
-        stop: ClosedStop::IterationsPerVu(limit),
-    }) = plan.scenarios()[0].load
-    else {
-        panic!("the shop example runs 2 iterations per user");
-    };
-    let mut numbers = UserNumbers::new(&plan, 0).unwrap();
-    let file = FileRunner::new(plan.clone());
-    let runner = ScenarioRunner::new(plan, 0).unwrap();
-    let own = executors.scenario(0).unwrap();
-    let mut global = Variables::new();
-    let mut scenario = Variables::new();
-    let mut hooks = Vec::new();
-    let mut iterations = Vec::new();
-    let mut sink = |_: StepReport| {};
-
-    let setup = file
-        .run_setup(executors.file(), clock, env, &mut global, &mut sink)
-        .await;
-    let file_ready = setup == HookEnd::Completed;
-    hooks.push(setup);
-
-    if file_ready {
-        let setup = runner
-            .run_setup(own, clock, env, &global, &mut scenario, &mut sink)
-            .await;
-        let ready = setup == HookEnd::Completed;
-        hooks.push(setup);
-        if ready {
-            let shared = Shared {
-                runner: &runner,
-                executor: own,
-                timer: clock,
-                scopes: Scopes {
-                    env,
-                    global: &global,
-                    scenario: &scenario,
-                },
-            };
-            let stop = AtomicBool::new(false);
-            let mut ends = |vu: Vu, end: IterationEnd| {
-                iterations.push((vu.id.get(), vu.iteration, end));
-            };
-            for _ in 0..vus.get() {
-                let id = numbers.take().expect("the block holds every user");
-                let mut user = User::new(id, own.new_session());
-                let setup = user.run_vu_setup(&shared, &mut sink).await;
-                let ready = setup == HookEnd::Completed;
-                hooks.push(setup);
-                if ready {
-                    let ended = user
-                        .run_closed(&shared, Some(limit), &stop, &mut sink, &mut ends)
-                        .await;
-                    assert_eq!(ended, LoopEnd::Limit);
-                }
-                hooks.push(user.run_vu_teardown(&shared, &mut sink).await);
-            }
-        }
-        hooks.push(
-            runner
-                .run_teardown(own, clock, env, &global, &mut scenario, &mut sink)
-                .await,
-        );
-    }
-
-    hooks.push(
-        file.run_teardown(executors.file(), clock, env, &mut global, &mut sink)
-            .await,
-    );
-    (hooks, iterations)
 }
 
 /// Each user logs in once, reads their profile and adds to their cart twice,
@@ -353,30 +386,41 @@ async fn drive(
 #[tokio::test(flavor = "multi_thread")]
 async fn the_shop_flow_runs_for_two_users() {
     let run = run_shop(Case::Normal).await;
-    assert_eq!(run.hooks, vec![HookEnd::Completed; 8]);
+    assert!(!run.end.failed());
+    assert_eq!(run.end, hooks_completed(CLEAN));
     assert_eq!(run.endings(), ALL_COMPLETED);
 
     let cart = r#"{"item":"sku-1","coupon":"C-1"}"#;
-    let mut expected = vec![
-        seen("GET", "/catalog", "", "", ""),
-        seen("POST", "/coupons", "", "", ""),
-    ];
     for user in [1, 2] {
         let login = format!(r#"{{"user":"shopper-{user}","password":"pw"}}"#);
         let token = format!("Bearer t-{user}");
         let sid = format!("sid=s-{user}");
         // The login has no cookie yet, and every later request sends the one
         // it set.
-        expected.push(seen("POST", "/login", "", "", &login));
+        let mut expected = vec![seen("POST", "/login", "", "", &login)];
         for _ in 0..2 {
             expected.push(seen("GET", "/profile", &token, &sid, ""));
             expected.push(seen("POST", "/cart", &token, &sid, cart));
         }
         expected.push(seen("POST", "/logout", &token, &sid, ""));
+        assert_eq!(of_user(&run.log, user), expected);
     }
-    expected.push(seen("DELETE", "/coupons/C-1", "", "", ""));
-    expected.push(seen("POST", "/reset", "", "", ""));
-    assert_eq!(run.log, expected);
+    // The two users interleave, so only the order across scopes is fixed.
+    assert_eq!(run.log.len(), 16, "{:?}", run.log);
+    assert_eq!(
+        run.log[..2],
+        [
+            seen("GET", "/catalog", "", "", ""),
+            seen("POST", "/coupons", "", "", ""),
+        ]
+    );
+    assert_eq!(
+        run.log[14..],
+        [
+            seen("DELETE", "/coupons/C-1", "", "", ""),
+            seen("POST", "/reset", "", "", ""),
+        ]
+    );
     assert_eq!(run.sleeps, []);
 }
 
@@ -386,52 +430,28 @@ async fn the_shop_flow_runs_for_two_users() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_bad_login_retires_only_that_user() {
     let run = run_shop(Case::BadLogin).await;
-    assert_eq!(run.hooks.len(), 8, "{:?}", run.hooks);
-    let [
-        file_setup,
-        scenario_setup,
-        user_1_setup,
-        user_1_teardown,
-        user_2_setup,
-        user_2_teardown,
-        scenario_teardown,
-        file_teardown,
-    ] = run.hooks.as_slice()
-    else {
-        unreachable!("the length is checked above");
-    };
-    for end in [
-        file_setup,
-        scenario_setup,
-        user_1_setup,
-        user_1_teardown,
-        user_2_teardown,
-        scenario_teardown,
-        file_teardown,
-    ] {
-        assert_eq!(*end, HookEnd::Completed, "{:?}", run.hooks);
-    }
-    let HookEnd::Failed { step, failure } = user_2_setup else {
-        panic!("expected user 2's vu_setup to fail, got {:?}", run.hooks);
-    };
-    assert_eq!((step.index(), *failure), (6, StepFailure::Status));
+    assert!(run.end.failed());
+    assert_eq!(
+        run.end,
+        hooks_completed(ClosedEnd {
+            failed_setups: 1,
+            ..CLEAN
+        })
+    );
+    assert!(
+        run.user_steps.contains(&(2, 6, Some(StepFailure::Status))),
+        "{:?}",
+        run.user_steps
+    );
     assert_eq!(run.endings(), [(1, 0, None), (1, 1, None)]);
     assert_eq!(
-        run.requests(),
-        [
-            CATALOG,
-            COUPON,
-            LOGIN,
-            PROFILE,
-            CART,
-            PROFILE,
-            CART,
-            LOGOUT,
-            LOGIN,
-            DROP_COUPON,
-            RESET,
-        ]
+        requests(&of_user(&run.log, 1)),
+        [LOGIN, PROFILE, CART, PROFILE, CART, LOGOUT]
     );
+    assert_eq!(requests(&of_user(&run.log, 2)), [LOGIN]);
+    assert_eq!(run.log.len(), 11, "{:?}", run.log);
+    assert_eq!(requests(&run.log[..2]), [CATALOG, COUPON]);
+    assert_eq!(requests(&run.log[9..]), [DROP_COUPON, RESET]);
 }
 
 /// A server error ends only the iteration that met it, before its cart, and
@@ -439,7 +459,8 @@ async fn a_bad_login_retires_only_that_user() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_server_error_stops_only_that_iteration() {
     let run = run_shop(Case::ProfileError).await;
-    assert_eq!(run.hooks, vec![HookEnd::Completed; 8]);
+    assert!(!run.end.failed());
+    assert_eq!(run.end, hooks_completed(CLEAN));
     assert_eq!(
         run.endings(),
         [
@@ -450,25 +471,16 @@ async fn a_server_error_stops_only_that_iteration() {
         ]
     );
     assert_eq!(
-        run.requests(),
-        [
-            CATALOG,
-            COUPON,
-            LOGIN,
-            PROFILE,
-            PROFILE,
-            CART,
-            LOGOUT,
-            LOGIN,
-            PROFILE,
-            CART,
-            PROFILE,
-            CART,
-            LOGOUT,
-            DROP_COUPON,
-            RESET,
-        ]
+        requests(&of_user(&run.log, 1)),
+        [LOGIN, PROFILE, PROFILE, CART, LOGOUT]
     );
+    assert_eq!(
+        requests(&of_user(&run.log, 2)),
+        [LOGIN, PROFILE, CART, PROFILE, CART, LOGOUT]
+    );
+    assert_eq!(run.log.len(), 15, "{:?}", run.log);
+    assert_eq!(requests(&run.log[..2]), [CATALOG, COUPON]);
+    assert_eq!(requests(&run.log[13..]), [DROP_COUPON, RESET]);
 }
 
 /// A catalog that never answers ends the file `setup` at `hook_timeout`, so no
@@ -477,43 +489,40 @@ async fn a_server_error_stops_only_that_iteration() {
 async fn a_slow_catalog_ends_the_file_setup_at_hook_timeout() {
     let _frozen = Frozen::new();
     let run = run_shop(Case::SlowCatalog).await;
-    let [HookEnd::Failed { step, failure }, teardown] = run.hooks.as_slice() else {
-        panic!(
-            "expected a failed setup and a teardown, got {:?}",
-            run.hooks
-        );
+    let HookEnd::Failed { step, failure } = &run.end.file_setup else {
+        panic!("expected a failed file setup, got {:?}", run.end);
     };
     assert_eq!(step.index(), 0);
     assert_eq!(*failure, StepFailure::Deadline);
-    assert_eq!(*teardown, HookEnd::Completed);
+    assert_eq!(run.end.file_teardown, HookEnd::Completed);
+    assert_eq!(
+        run.end.scenarios,
+        [ScenarioEnd {
+            setup: None,
+            users: None,
+            teardown: None,
+        }]
+    );
     assert!(run.iterations.is_empty());
-    assert_eq!(run.requests(), [CATALOG, RESET]);
+    assert_eq!(requests(&run.log), [CATALOG, RESET]);
 }
 
 /// A profile that says the cart is closed takes the `else` branch, which waits
 /// and sends nothing. Only the waits show the branch ran: two users' two
-/// iterations each wait 100 ms, one after another.
+/// iterations each wait 100 ms.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_closed_cart_takes_the_else_branch() {
     let run = run_shop(Case::ClosedCart).await;
     assert_eq!(run.sleeps, [Sleep::For(Duration::from_millis(100)); 4]);
-    assert_eq!(run.hooks, vec![HookEnd::Completed; 8]);
+    assert_eq!(run.end, hooks_completed(CLEAN));
     assert_eq!(run.endings(), ALL_COMPLETED);
-    assert_eq!(
-        run.requests(),
-        [
-            CATALOG,
-            COUPON,
-            LOGIN,
-            PROFILE,
-            PROFILE,
-            LOGOUT,
-            LOGIN,
-            PROFILE,
-            PROFILE,
-            LOGOUT,
-            DROP_COUPON,
-            RESET,
-        ]
-    );
+    for user in [1, 2] {
+        assert_eq!(
+            requests(&of_user(&run.log, user)),
+            [LOGIN, PROFILE, PROFILE, LOGOUT]
+        );
+    }
+    assert_eq!(run.log.len(), 12, "{:?}", run.log);
+    assert_eq!(requests(&run.log[..2]), [CATALOG, COUPON]);
+    assert_eq!(requests(&run.log[10..]), [DROP_COUPON, RESET]);
 }
