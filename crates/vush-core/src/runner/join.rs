@@ -1,14 +1,21 @@
 //! The join: futures of one type, run side by side inside one future, each
 //! with a waker of its own, so a wake polls only the futures that woke.
 //!
-//! A poll of the join polls each future that woke at most once, in the order
-//! they woke, and stops right after a future that woke again during its own
-//! poll. A scenario's poll is bounded by its own yields: a hook yields every
-//! 16 started steps and a closed scheduler every 1,024 starts, and both
-//! yield by waking themselves. So stopping after a self-wake keeps one poll
-//! of the run to about one such batch, however many scenarios run. A join
-//! that drained its queue would poll a yielding future again at once and
-//! undo its yield.
+//! A poll of the join polls only the futures queued as it began, each at
+//! most once, in the order they woke. A wake during the poll queues its
+//! future for the next poll, unless it is queued already. The poll ends right
+//! after a future that woke itself during its own poll, so a yield is never
+//! undone. A hook yields every 16 started steps and a closed scheduler every
+//! 1,024 starts, and both yield by waking themselves. A join that drained its
+//! queue would poll a yielding future again at once.
+//!
+//! The join alone doesn't bound how much one poll of the run does. A woken
+//! future that ends its poll without waking itself lets the poll go on, so
+//! one poll can hold about one batch per woken scenario. The run's bound of
+//! 1,024 starts a poll comes from the stop after a self-wake together with
+//! the count of starts the run's schedulers share: each yields before a start
+//! once that count reaches 1,024, and the coordinator sets it to 0 as each of
+//! its polls begins.
 //!
 //! When it stops, the join returns `Pending` without waking its caller: the
 //! wake that queued the future again already woke the caller's waker, which
