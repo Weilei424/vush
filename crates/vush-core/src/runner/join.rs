@@ -189,6 +189,9 @@ mod tests {
         ready: AtomicBool,
         /// The waker of the probe's latest poll.
         waker: Mutex<Option<Waker>>,
+        /// Another probe, whose latest waker this one wakes during its next
+        /// poll.
+        wakes: Mutex<Option<Arc<Seen>>>,
     }
 
     /// A future that counts its polls, notes its index in a poll order its
@@ -207,6 +210,14 @@ mod tests {
             self.seen.polls.fetch_add(1, Ordering::Relaxed);
             self.order.lock().unwrap().push(self.index);
             *self.seen.waker.lock().unwrap() = Some(context.waker().clone());
+            let other = self.seen.wakes.lock().unwrap().take();
+            if let Some(other) = other {
+                let waker = other.waker.lock().unwrap();
+                waker
+                    .as_ref()
+                    .expect("the other probe was polled")
+                    .wake_by_ref();
+            }
             if self.seen.ready.load(Ordering::Relaxed) {
                 Poll::Ready(self.index)
             } else {
@@ -252,6 +263,12 @@ mod tests {
         fn wake(&self, index: usize) {
             let waker = self.seen[index].waker.lock().unwrap();
             waker.as_ref().expect("the probe was polled").wake_by_ref();
+        }
+
+        /// Makes probe `waker` wake probe `woken`'s latest waker during its
+        /// next poll.
+        fn wake_on_poll(&self, waker: usize, woken: usize) {
+            *self.seen[waker].wakes.lock().unwrap() = Some(Arc::clone(&self.seen[woken]));
         }
 
         /// Makes every probe ready on its next poll.
@@ -357,6 +374,24 @@ mod tests {
         assert_eq!(b_polls.load(Ordering::Relaxed), 0);
 
         assert_eq!(poll(&mut join, &parent), Poll::Ready(vec![0, 1]));
+    }
+
+    /// Probe 1 wakes probe 0, which this poll has polled already. Probe 0
+    /// waits for the next poll, as one poll polls each woken future at most
+    /// once, and the wake still reaches the parent.
+    #[test]
+    fn a_future_woken_during_the_poll_waits_for_the_next() {
+        let parent = Arc::<Parent>::default();
+        let (probes, mut join) = Probes::join(2);
+        probes.wake_on_poll(1, 0);
+
+        assert_eq!(poll(&mut join, &parent), Poll::Pending);
+        assert_eq!(probes.polls(), [1, 1]);
+        assert_eq!(parent.wakes(), 1);
+
+        assert_eq!(poll(&mut join, &parent), Poll::Pending);
+        assert_eq!(probes.polls(), [2, 1]);
+        assert_eq!(probes.order(), [0, 1, 0]);
     }
 
     #[test]
