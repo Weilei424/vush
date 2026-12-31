@@ -1,5 +1,5 @@
-//! The scenario runner, the hook runs, their request driver, and the
-//! scheduler of a closed load's users.
+//! The scenario runner, the hook runs, their request driver, the scheduler
+//! of a closed load's users, and the coordinator that runs a whole file.
 
 mod attempt;
 mod build;
@@ -7,12 +7,12 @@ mod check;
 mod closed;
 mod compare;
 mod condition;
+mod coordinator;
 mod extract;
 mod failure;
 mod file;
 mod hook;
 mod inputs;
-#[cfg(test)]
 mod join;
 mod levels;
 mod numbers;
@@ -28,6 +28,7 @@ mod walk;
 pub use attempt::{AttemptResult, run_attempt};
 pub use build::RunnerError;
 pub use closed::{ClosedEnd, ClosedLoad, Spawn, Team, UserSinks};
+pub use coordinator::{Coordinator, CoordinatorError, HookRun, RunEnd, RunSinks, ScenarioEnd};
 pub use failure::StepFailure;
 pub use file::FileRunner;
 pub use inputs::{Iteration, Scopes, Stored, UserState, Variables, Vu};
