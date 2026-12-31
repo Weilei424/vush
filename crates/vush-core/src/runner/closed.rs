@@ -6,7 +6,7 @@ use std::future::poll_fn;
 use std::mem;
 use std::num::{NonZeroU32, NonZeroU64};
 use std::pin::pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Poll, Waker};
 use std::thread;
@@ -26,8 +26,34 @@ use crate::protocol::http::HttpExecutor;
 
 /// The run yields, before its next clock reading in a batch, once it has
 /// started this many users since it last yielded, whichever batches they
-/// were in.
+/// were in. Under the coordinator, the count is the run's (see [`Starts`]).
 const STARTS_PER_YIELD: u64 = 1_024;
+
+/// The users started in a run's current poll, by every scheduler of the run.
+/// The coordinator sets it to 0 as each of its polls begins, and each
+/// scheduler only adds to it, so one poll of the run starts at most
+/// [`STARTS_PER_YIELD`] users, however many scenarios start users at once.
+/// It is atomic so that the run's future, which holds it, is `Send`.
+#[derive(Default)]
+pub(super) struct Starts(AtomicU64);
+
+impl Starts {
+    /// Sets the count to 0, as a poll of the run begins.
+    pub(super) fn reset(&self) {
+        self.0.store(0, Ordering::Relaxed);
+    }
+
+    /// Counts one start.
+    fn add(&self) {
+        self.0.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Whether the count has reached [`STARTS_PER_YIELD`], so the next start
+    /// must wait for a later poll.
+    fn full(&self) -> bool {
+        self.0.load(Ordering::Relaxed) >= STARTS_PER_YIELD
+    }
+}
 
 /// Starts the scheduler's tasks on the caller's runtime, so core needs no
 /// runtime of its own.
@@ -142,7 +168,10 @@ pub struct ClosedEnd {
 ///   for a level change that has passed, lets the next batch come in the
 ///   same poll, and its starts count toward the same 1,024. So one poll
 ///   starts at most 1,024 users. The part after a yield takes its level
-///   from its first clock reading, as every start does.
+///   from its first clock reading, as every start does. Under a
+///   [`Coordinator`](super::Coordinator), every scheduler of the run counts
+///   into one count instead, which the coordinator sets to 0 as each of its
+///   polls begins, so one poll of the whole run starts at most 1,024 users.
 /// - **Users.** Each user is a new [`User`] with a new session from the
 ///   executor and no variables, even one that takes a number another user
 ///   left. Its sinks come from [`UserSinks`], and its step sink gets the
@@ -233,6 +262,37 @@ impl<E: HttpExecutor, T: Timer> ClosedLoad<E, T> {
     where
         T: 'static,
     {
+        self.drive(spawn, sinks, None).await
+    }
+
+    /// Runs the users as [`run`](Self::run) does, but counts each start into
+    /// `starts`, which every scheduler of the run shares, and yields before a
+    /// start while `starts` is at 1,024 or more. It never sets `starts` back
+    /// to 0: the coordinator does, as each poll of the run begins.
+    pub(super) async fn run_sharing<P: Spawn, U: UserSinks>(
+        self,
+        spawn: &P,
+        sinks: Arc<U>,
+        starts: &Starts,
+    ) -> ClosedEnd
+    where
+        T: 'static,
+    {
+        self.drive(spawn, sinks, Some(starts)).await
+    }
+
+    /// The run of [`run`](Self::run), counting its starts into `shared` when
+    /// it is given, and otherwise into a count of its own, which it sets back
+    /// to 0 after each of its yields.
+    async fn drive<P: Spawn, U: UserSinks>(
+        self,
+        spawn: &P,
+        sinks: Arc<U>,
+        shared: Option<&Starts>,
+    ) -> ClosedEnd
+    where
+        T: 'static,
+    {
         let Self {
             team,
             mut numbers,
@@ -254,8 +314,10 @@ impl<E: HttpExecutor, T: Timer> ClosedLoad<E, T> {
         let mut first_wake = true;
         // The users started since the run last yielded, counted across
         // batches: a wait that is already over lets the next wake, and its
-        // batch, come in the same poll.
-        let mut started: u64 = 0;
+        // batch, come in the same poll. Under the coordinator, the users the
+        // whole run started in its current poll.
+        let own = Starts::default();
+        let starts = shared.unwrap_or(&own);
         loop {
             mem::swap(&mut ended, &mut signals.ended().users);
             for ending in ended.drain(..) {
@@ -272,10 +334,14 @@ impl<E: HttpExecutor, T: Timer> ClosedLoad<E, T> {
                 loop {
                     // Lets the runtime run other tasks, including the users
                     // just started, so one poll starts at most
-                    // `STARTS_PER_YIELD` users.
-                    if started == STARTS_PER_YIELD {
+                    // `STARTS_PER_YIELD` users. A shared count may still be
+                    // full after the yield, when another scheduler of the
+                    // run's next poll filled it first.
+                    while starts.full() {
                         Yield::default().await;
-                        started = 0;
+                        if shared.is_none() {
+                            own.reset();
+                        }
                     }
                     // A long batch of starts can reach the end, or a level
                     // change, partway.
@@ -310,7 +376,7 @@ impl<E: HttpExecutor, T: Timer> ClosedLoad<E, T> {
                         },
                     };
                     spawn.spawn(seat.run(limit, end));
-                    started += 1;
+                    starts.add();
                 }
             }
             first_wake = false;
