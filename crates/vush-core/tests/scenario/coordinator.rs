@@ -945,20 +945,24 @@ fn sixteen_scenarios_run_side_by_side() {
     assert_eq!(ran.at, secs(2));
 }
 
-/// Polls by hand the run of `count` scenarios of `vus` users each, with no
-/// hooks, whose one step waits 1 ms, until every user has started, and gives
-/// how many users each poll started. Then it runs the rest on the simulated
+/// Polls by hand the run of one scenario for each of `counts`, of that many
+/// users, with no hooks, whose one step waits 1 ms, until every user has
+/// started, and gives how many users each poll started. Then it runs the rest on the simulated
 /// runtime, checks that every scenario ran cleanly, and gives how many users
 /// started in all.
-fn starts_per_poll(count: usize, vus: u32) -> (Vec<usize>, usize) {
+fn starts_per_poll(counts: &[u32]) -> (Vec<usize>, usize) {
     let sim = Sim::new();
     let sinks = Sinks::new(&sim);
-    let scenarios = SCOPES[..count]
+    let scenarios = SCOPES[..counts.len()]
         .iter()
-        .map(|name| closed(name, counted(vus, 1), vec![wait(ms(1))]))
+        .zip(counts)
+        .map(|(name, &vus)| closed(name, counted(vus, 1), vec![wait(ms(1))]))
         .collect();
     let (coordinator, _ledger) = coordinator(file_plan(vec![], vec![], scenarios), &sim);
-    let total = count * usize::try_from(vus).unwrap();
+    let total = counts
+        .iter()
+        .map(|&vus| usize::try_from(vus).unwrap())
+        .sum();
     let mut run = pin!(coordinator.run(&sim, &sinks));
     let wakes = Arc::new(Wakes::default());
     let waker = Waker::from(Arc::clone(&wakes));
@@ -976,7 +980,7 @@ fn starts_per_poll(count: usize, vus: u32) -> (Vec<usize>, usize) {
     // The last waits for the users.
     assert_eq!(wakes.0.load(Ordering::SeqCst), parts.len() - 1);
     let end = sim.run(run.as_mut());
-    assert_eq!(end.scenarios, vec![RAN; count]);
+    assert_eq!(end.scenarios, vec![RAN; counts.len()]);
     assert!(!end.failed());
     assert_eq!(sim.panics(), 0);
     (parts, sinks.started())
@@ -985,14 +989,24 @@ fn starts_per_poll(count: usize, vus: u32) -> (Vec<usize>, usize) {
 #[test]
 fn one_poll_of_the_run_starts_at_most_1024_users() {
     assert_eq!(
-        starts_per_poll(4, 1_025),
+        starts_per_poll(&[1_025; 4]),
         (vec![1_024, 1_024, 1_024, 1_024, 4], 4_100)
     );
 }
 
 #[test]
 fn scenarios_under_1024_users_share_one_poll_budget() {
-    assert_eq!(starts_per_poll(4, 600), (vec![1_024, 1_024, 352], 2_400));
+    assert_eq!(starts_per_poll(&[600; 4]), (vec![1_024, 1_024, 352], 2_400));
+}
+
+/// The first scenario yields with one user left, and the next poll resumes it
+/// before the second scenario. Its one start stays in that poll's count.
+#[test]
+fn a_resumed_scheduler_never_resets_the_shared_count() {
+    assert_eq!(
+        starts_per_poll(&[1_025, 2_000, 500]),
+        (vec![1_024, 1_024, 1_024, 453], 3_525)
+    );
 }
 
 #[test]
