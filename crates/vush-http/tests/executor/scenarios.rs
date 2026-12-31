@@ -22,9 +22,10 @@ use vush_core::runner::{
     Iteration, IterationEnd, ScenarioRunner, Scopes, StepFailure, StepReport, UserState, Variables,
     Vu,
 };
+use vush_http::Tokio;
 
 use crate::common::{
-    BULK, Frozen, MIB, NO_DIR, RealClock, executor, expire, gzip, limited, method, reply, settings,
+    BULK, Frozen, MIB, NO_DIR, executor, expire, gzip, limited, method, reply, settings,
     spawn_auto, spawn_h1, spawn_silent_after_head, until,
 };
 
@@ -124,7 +125,7 @@ async fn run_once(
         },
     };
     runner
-        .run_iteration(executor, &RealClock, iteration, &mut |report| {
+        .run_iteration(executor, &Tokio, iteration, &mut |report| {
             reports.push(report);
         })
         .await
@@ -218,7 +219,7 @@ async fn a_repeat_deadline_cuts_a_silent_response() {
     };
     let end = {
         let mut sink = |report| reports.push(report);
-        let mut running = pin!(runner.run_iteration(&executor, &RealClock, iteration, &mut sink));
+        let mut running = pin!(runner.run_iteration(&executor, &Tokio, iteration, &mut sink));
         until(&mut running, silent.head_read()).await;
         expire(running, deadline).await
     };
@@ -329,7 +330,7 @@ async fn run_as(
         },
     };
     runner
-        .run_iteration(executor, &RealClock, iteration, &mut |report| {
+        .run_iteration(executor, &Tokio, iteration, &mut |report| {
             reports.push(report);
         })
         .await
