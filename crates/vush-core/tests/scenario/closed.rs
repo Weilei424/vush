@@ -13,11 +13,11 @@ use vush_core::runner::{ClosedEnd, ClosedLoad, IterationSink, StepId, StepSink, 
 use super::sim::{Dropping, Sim};
 use super::*;
 
-fn ms(millis: u64) -> Duration {
+pub(super) fn ms(millis: u64) -> Duration {
     Duration::from_millis(millis)
 }
 
-fn secs(secs: u64) -> Duration {
+pub(super) fn secs(secs: u64) -> Duration {
     Duration::from_secs(secs)
 }
 
@@ -26,7 +26,7 @@ fn n(number: u32) -> NonZeroU32 {
 }
 
 /// A fixed load of `vus` users that each run `iterations`.
-fn counted(vus: u32, iterations: u64) -> ClosedVusLoad {
+pub(super) fn counted(vus: u32, iterations: u64) -> ClosedVusLoad {
     ClosedVusLoad::Fixed {
         vus: n(vus),
         stop: ClosedStop::IterationsPerVu(NonZeroU64::new(iterations).unwrap()),
@@ -34,7 +34,7 @@ fn counted(vus: u32, iterations: u64) -> ClosedVusLoad {
 }
 
 /// A fixed load of `vus` users for `duration`.
-fn timed(vus: u32, duration: Duration) -> ClosedVusLoad {
+pub(super) fn timed(vus: u32, duration: Duration) -> ClosedVusLoad {
     ClosedVusLoad::Fixed {
         vus: n(vus),
         stop: ClosedStop::Duration(duration),
@@ -53,7 +53,7 @@ fn ramp(start: u32, stages: &[(u32, Duration)]) -> ClosedVusLoad {
 }
 
 /// A scenario named `name` with `load` and `steps`.
-fn closed(name: &str, load: ClosedVusLoad, steps: Vec<Step>) -> Scenario {
+pub(super) fn closed(name: &str, load: ClosedVusLoad, steps: Vec<Step>) -> Scenario {
     Scenario {
         name: name.to_owned(),
         load: LoadModel::ClosedVus(load),
@@ -852,7 +852,8 @@ fn a_panicking_user_is_not_replaced() {
 fn a_user_that_panics_as_it_drops_is_not_replaced() {
     // The level falls to 0 at 1 s, so user 1 is told to stop, and its sink
     // panics as it drops at 2 s. The level rises to 1 again at 3 s, where
-    // user 1 still holds the only place.
+    // user 1 still holds the only place. The run returns at 2 s, when that
+    // place, the only one, is retired.
     let stages = [
         (1, secs(1)),
         (0, Duration::ZERO),
@@ -877,7 +878,7 @@ fn a_user_that_panics_as_it_drops_is_not_replaced() {
     );
     assert_eq!(starts(&ran.seen), [(Duration::ZERO, 1)]);
     assert_eq!(of(&ran.seen, 1), life(Duration::ZERO, &[secs(2)]));
-    assert_eq!(ran.at, secs(8));
+    assert_eq!(ran.at, secs(2));
 }
 
 #[test]
@@ -1345,7 +1346,7 @@ fn a_poll_that_chains_batches_yields_after_1024_starts_in_all() {
 
 /// A scenario of `load` and `steps` whose users run `vu_setup` and
 /// `vu_teardown`.
-fn hooked(
+pub(super) fn hooked(
     load: ClosedVusLoad,
     steps: Vec<Step>,
     vu_setup: Vec<Step>,
@@ -1360,7 +1361,7 @@ fn hooked(
 
 /// `found`, whose hooks have 1 s each, so that a `wait` of 5 s fails one as
 /// `deadline` at 1 s. A `wait` of 1 s ends at the limit, and passes.
-fn short_hooks(mut found: Scenario) -> Scenario {
+pub(super) fn short_hooks(mut found: Scenario) -> Scenario {
     found.limits.hook_timeout = secs(1);
     found
 }
@@ -1513,6 +1514,68 @@ fn every_users_setup_failing_ends_the_run() {
             "user {id}"
         );
     }
+}
+
+#[test]
+fn a_fixed_duration_load_ends_once_every_user_is_retired() {
+    // Every vu_setup fails at 1 s and every vu_teardown ends at 2 s, long
+    // before the load's 60 s end.
+    let found = short_hooks(hooked(
+        timed(3, secs(60)),
+        vec![wait(secs(1))],
+        vec![wait(secs(5))],
+        vec![wait(secs(1))],
+    ));
+    let ran = run_scenario(found);
+    assert_eq!(
+        ran.end,
+        ClosedEnd {
+            unfinished: 0,
+            failed_setups: 3,
+            failed_teardowns: 0
+        }
+    );
+    assert_eq!(ran.at, secs(2));
+}
+
+#[test]
+fn a_ramp_ends_once_every_place_is_retired() {
+    let found = short_hooks(hooked(
+        ramp(2, &[(2, secs(60))]),
+        vec![wait(secs(1))],
+        vec![wait(secs(5))],
+        vec![wait(secs(1))],
+    ));
+    let ran = run_scenario(found);
+    assert_eq!(ran.end.failed_setups, 2);
+    assert_eq!(
+        starts(&ran.seen),
+        [(Duration::ZERO, 1), (Duration::ZERO, 2)]
+    );
+    assert_eq!(ran.at, secs(2));
+}
+
+#[test]
+fn a_ramp_at_level_0_with_a_live_place_waits_for_its_end() {
+    // User 1 is told to stop at 1 s and ends soon after. Its place is
+    // free, not retired, so the ramp waits for its end at 10 s.
+    let stages = [(1, secs(1)), (0, Duration::ZERO), (0, secs(9))];
+    let ran = run_one(ramp(1, &stages), vec![wait(ms(500))]);
+    assert_eq!(ran.at, secs(10));
+}
+
+#[test]
+fn a_fixed_duration_load_with_a_live_user_waits_for_its_end() {
+    // Only user 2's vu_setup fails; user 1 runs until the end at 10 s.
+    let found = short_hooks(hooked(
+        timed(2, secs(10)),
+        vec![wait(secs(1))],
+        by_user(2, vec![wait(secs(5))], vec![]),
+        vec![],
+    ));
+    let ran = run_scenario(found);
+    assert_eq!(ran.end.failed_setups, 1);
+    assert_eq!(ran.at, secs(10));
 }
 
 #[test]
