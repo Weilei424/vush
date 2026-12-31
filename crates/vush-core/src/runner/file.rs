@@ -83,7 +83,8 @@ impl FileRunner {
     ///   them or with the `teardown`. Its requests join the plan's
     ///   `base_url` and follow the file-level `http.redirects`. The other
     ///   `http` settings, such as `timeout`, `cookies` and `pool`, belong to
-    ///   the executor, which is why it must be the file's.
+    ///   the executor, which is why it must be the file's. [`Coordinator`]
+    ///   does this for a whole run.
     /// - **Values.** `${global.x}` reads `global`, the store passed in, and
     ///   `${env.X}` reads `env`. A step reads `global` as it is when the step
     ///   starts, so it sees what earlier steps wrote or cleared. A step that
@@ -134,6 +135,7 @@ impl FileRunner {
     ///   timer's futures are, and the sink is `Send`.
     ///
     /// [`ScenarioRunner::run_iteration`]: super::ScenarioRunner::run_iteration
+    /// [`Coordinator`]: super::Coordinator
     pub async fn run_setup<E: HttpExecutor, T: Timer, S: StepSink>(
         &self,
         executor: &E,
