@@ -1556,6 +1556,22 @@ fn a_ramp_ends_once_every_place_is_retired() {
 }
 
 #[test]
+fn a_ramp_with_one_place_retired_waits_for_its_end() {
+    // Only user 2's vu_setup fails. User 1 is told to stop at 5 s and frees
+    // its place, so the ramp waits for its end at 10 s.
+    let stages = [(2, secs(5)), (0, Duration::ZERO), (0, secs(5))];
+    let found = short_hooks(hooked(
+        ramp(2, &stages),
+        vec![wait(ms(500))],
+        by_user(2, vec![wait(secs(5))], vec![]),
+        vec![],
+    ));
+    let ran = run_scenario(found);
+    assert_eq!(ran.end.failed_setups, 1);
+    assert_eq!(ran.at, secs(10));
+}
+
+#[test]
 fn a_ramp_at_level_0_with_a_live_place_waits_for_its_end() {
     // User 1 is told to stop at 1 s and ends soon after. Its place is
     // free, not retired, so the ramp waits for its end at 10 s.
