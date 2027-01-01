@@ -985,13 +985,11 @@ impl Wake for Wakes {
     }
 }
 
-#[test]
-fn a_long_loop_yields_every_16_steps() {
-    let looped = runner(vec![repeat(
-        100,
-        Duration::from_secs(60),
-        vec![wait(Duration::ZERO)],
-    )]);
+/// Polls one iteration of `steps`, on the fake executor's timer, until it
+/// ends: the timer's sleeps as each pending poll returned, how many times
+/// the iteration woke its waker, and the sleeps at the end.
+fn yields(steps: Vec<Step>) -> (Vec<usize>, usize, usize) {
+    let walked = runner(steps);
     let fake = Fake::new(vec![]);
     let timer = fake.timer();
     let mut user = UserState::new(());
@@ -1009,7 +1007,7 @@ fn a_long_loop_yields_every_16_steps() {
         },
     };
     let mut sink = |_: StepReport| {};
-    let mut future = pin!(looped.run_iteration(&fake, &timer, iteration, &mut sink));
+    let mut future = pin!(walked.run_iteration(&fake, &timer, iteration, &mut sink));
     let wakes = Arc::new(Wakes::default());
     let waker = Waker::from(Arc::clone(&wakes));
     let mut context = Context::from_waker(&waker);
@@ -1021,10 +1019,25 @@ fn a_long_loop_yields_every_16_steps() {
         notes.push(timer.sleeps().len());
         assert!(notes.len() <= 100, "the walk yields without end");
     };
-    assert_eq!(notes, [15, 31, 47, 63, 79, 95]);
-    assert_eq!(wakes.0.load(Ordering::SeqCst), 6);
-    assert_eq!(timer.sleeps().len(), 100);
     assert_eq!(end, IterationEnd::Completed);
+    (notes, wakes.0.load(Ordering::SeqCst), timer.sleeps().len())
+}
+
+#[test]
+fn a_long_loop_yields_every_16_steps() {
+    let looped = vec![repeat(
+        100,
+        Duration::from_secs(60),
+        vec![wait(Duration::ZERO)],
+    )];
+    assert_eq!(yields(looped), (vec![15, 31, 47, 63, 79, 95], 6, 100));
+}
+
+#[test]
+fn a_walk_yields_only_before_its_17th_step() {
+    let steps = |count| vec![wait(Duration::ZERO); count];
+    assert_eq!(yields(steps(16)), (vec![], 0, 16));
+    assert_eq!(yields(steps(17)), (vec![16], 1, 17));
 }
 
 #[test]
