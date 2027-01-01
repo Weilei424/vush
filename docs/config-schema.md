@@ -250,6 +250,8 @@ Each hook run ends within its `hook_timeout`: the file's for the file `setup` an
 - **A scenario** lasts at most its `setup`, then its load, then its `teardown`. Its load starts once its `setup` completes, and ends once its users have. Under `duration` or `stages`, with iterations shorter than the scenario's `hook_timeout`, the users end at most two of them after `duration` or the last stage (see [Stopping](#closed_vus)). So such a scenario lasts at most its `duration`, or its stages' total, plus four of its `hook_timeout`s. One whose `setup` fails runs no load and lasts at most two. A load with `iterations` ends once its users have run them, which only each step's own limits bound.
 - **The run** lasts at most the file `setup`, then the longest scenario, then the file `teardown`: the longest scenario plus two of the file's `hook_timeout`s. So the run lasts at least as long as its slowest scenario: one still in its `setup` keeps it going after every other scenario's users have ended.
 
+These bounds also take every scenario as starting the moment the file `setup` ends. The run takes turns among its scenarios, in file order, and a turn ends early once the run has started 1,024 users or a hook has run 16 steps. So a scenario starts only once each scenario before it in the file has had a turn. That takes as long as the users those turns started take to begin, longer on a busy machine, and, as with a late wake, that time adds to the bounds.
+
 ### Failures
 
 - **File `setup` fails:** no scenario starts, so no scenario `setup` or `teardown` runs. The file `teardown` runs, and the run fails.
