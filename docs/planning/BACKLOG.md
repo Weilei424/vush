@@ -1,6 +1,6 @@
 # Backlog — Vush
 
-> **Status:** MVP planning baseline, 2026-11-01. Phase 0 complete 2026-11-01 (CI green on all four targets); Phase 1 complete 2026-11-11 (CI green on all four targets); Phase 2 complete 2026-12-12 (CI green on all four targets); Phase 3 complete 2026-12-23 (CI green on all four targets); Phases 4–8 remain baseline planning. `IMPLEMENTATION_PLAN.md` defines phase goals and acceptance criteria; `ARCHITECTURE_NOTES.md` is the architecture reference. This is a phase/task checklist, **not** a substitute for phase-specific design specs/plans.
+> **Status:** MVP planning baseline, 2026-11-01. Phase 0 complete 2026-11-01 (CI green on all four targets); Phase 1 complete 2026-11-11 (CI green on all four targets); Phase 2 complete 2026-12-12 (CI green on all four targets); Phase 3 complete 2026-12-23 (CI green on all four targets); Phase 4 complete 2026-12-31 (CI green on all four targets); Phases 5–8 remain baseline planning. `IMPLEMENTATION_PLAN.md` defines phase goals and acceptance criteria; `ARCHITECTURE_NOTES.md` is the architecture reference. This is a phase/task checklist, **not** a substitute for phase-specific design specs/plans.
 
 ## Status legend
 
@@ -761,7 +761,7 @@
   - [x] Measured once outside CI, before and after: 1,000 waiting users with state under `persist` and `reset_each_iteration`, a 64 KiB list sent in a `json` body, and 100,000 users starting at once with a 1 ms ticker. One run had the ticker 10.3 ms late, so the scheduler now yields every 1,024 starts, counted across batches, and one poll starts at most 1,024 users. Recorded in the architecture notes.
   - [x] Fixes from Codex's review (2026-12-29): a check's or `if`'s text with a stored list in it keeps the list's stored spelling, by the user's call, pinned by tests in `checks` and `conditions` and written into the schema doc. The fixed-load scale tests hold each `/login` until 100 users (HTTP/2) or 50 (HTTP/1.1) are in at once, so users run one at a time fail them. The reader's doc counts the sort of objects that repeat a key, and the architecture notes say the yield was judged across both builds and that the runs can't tell whether the long poll adds to late wakes.
   - [x] CI green on all four runners after the user pushes. Run 52576576295 on `6a7e1a3`, 2026-12-29, covering every fix through Codex's review.
-- [ ] P4.6 Run the file-level and scenario hooks around the users, in P3.5's order and with its failure policy. (design approved 2026-12-29)
+- [x] P4.6 Run the file-level and scenario hooks around the users, in P3.5's order and with its failure policy. (design approved 2026-12-29, finished 2026-12-31)
   - From P3.5: lend the store the file `setup` filled to every scenario's hooks and users, and each scenario's store to its users, read only. Run a teardown once its setup started. Give each hook its scope's executor: `Executors::file()` for a `FileRunner`, `Executors::scenario(index)` for a scenario's hooks.
   - From P3.6: the test-only driver in `crates/vush-http/tests/executor/flows.rs` stands in for the coordinator. Run the shop flow through the coordinator instead.
   - From P4.2 (moved from P4.4): fold the test-only `RealClock` in `crates/vush-http/tests/executor/common.rs` into `vush_http::Tokio`, which ends a passed deadline at once. It has 42 uses across 9 test files.
@@ -778,7 +778,7 @@
   - [x] Fixes from Codex's second review (2026-12-31): a cancelled closed load drops its waker after letting its lock go, so a waker that ends users as it drops can't deadlock the cancel, pinned by a test. Each of the join's slot wakers points at its queue weakly, so a caller's waker that holds one of them no longer keeps itself and the queue alive after the join drops, pinned by a test. The schema's new "How long a run lasts" section, the architecture notes and `Coordinator::run`'s docs bound each scenario (its `setup`, its load, its users' two `hook_timeout`s, its `teardown`) and the whole run (the file `setup`, the longest scenario, the file `teardown`), naming which level's `hook_timeout` each hook uses.
   - [x] Fixes from Codex's third review (2026-12-31): the schema, the architecture notes and `Coordinator::run`'s docs say the run's bound counts every scenario from the file `setup`'s end, and that the run reaching a scenario, one poll per scenario before it at most, adds its time as a late wake does. The join's docs say a wake already under way as the join drops keeps the queue until it returns and may still wake the caller's waker once; only a wake that starts after does nothing.
   - [x] Fixes from Codex's fourth review (2026-12-31): the schema and the join's docs say a hook yields before a step once the steps it has started are a positive multiple of 16, so one of exactly 16 never yields, pinned by a test of 16 and 17 steps. The join's docs and the architecture notes say each wake that reaches the queue holds it, so overlapping wakes keep it until the last of them returns.
-  - [ ] CI green on all four runners after the user pushes. Run 52890380283 on `13b6bba` passed before any of Codex's fixes, and run 53050343999 on `14d7663` after only the first round.
+  - [x] CI green on all four runners after the user pushes. Run 53090096357 on `fe6809b`, 2026-12-31, covering every fix through Codex's fourth review. Phase 4 is marked complete here, in `IMPLEMENTATION_PLAN.md` and in `ARCHITECTURE_NOTES.md`.
 
 ## Phase 5 Execution Checklist — Open/load control and overload
 
@@ -793,6 +793,7 @@
   - From Phase 2 (Codex's thirty-sixth review): a host lookup on the system's resolver can't be cancelled, and dropping a runtime waits for the lookups still running on its blocking pool, past every connect's limit. Bound that wait when a run shuts its runtime down, for example with `Runtime::shutdown_timeout`, and document that a lookup still running then is left to finish on its own thread.
   - From P4.2: a stopping closed user finishes its running iteration, bounded only by that iteration's own limits. Add a configurable stop limit for every model here.
 - [ ] P5.7 Verify queue conservation, fairness, slow-target behavior, deadlines and abnormal shutdown.
+  - From P4.6: core's join and closed scheduler run no waker code under a lock, since a waker can wake a scenario or drop a task, which takes that lock. Three places in `vush-http`'s pool still swap a waker while they hold one: `client/handoff.rs` (the taker's poll) and `client/gate.rs` (`poll_idle` and `Take`'s poll). Move each swap outside its lock, with a test whose waker takes that lock as it drops.
 
 ## Phase 6 Execution Checklist — Metrics and reporting
 
