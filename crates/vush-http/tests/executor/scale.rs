@@ -449,10 +449,14 @@ async fn two_scenarios_keep_their_own_pools() {
 }
 
 /// The level goes up to 50, down to 10, up to 50 and down to 0, so numbers
-/// past 10 are handed out twice. It holds at each 50 and at 10, so a stall
-/// shorter than 200 ms can't skip either rise or the fall.
+/// past 10 are most often handed out twice. Every number's users follow one
+/// another, each logging in with no cookie and sending only its own values.
+/// A stall past the hold at 10 skips the fall and the rise, as a late wake
+/// catches up in one step, so this test needs no number handed out again;
+/// `a_user_that_takes_a_left_number_starts_afresh`, in core's closed tests,
+/// pins that on the simulated clock (from Codex's review of Phase 4).
 #[tokio::test(flavor = "multi_thread")]
-async fn ramp_reuses_numbers_without_overlap() {
+async fn ramp_users_never_overlap_on_a_number() {
     // No gate: the ramp starts its users one at a time.
     let server = Server::spawn(0).await;
     let load = "{ model: closed_vus, stages: [{ to: 50, over: 100ms }, \
@@ -479,13 +483,11 @@ async fn ramp_reuses_numbers_without_overlap() {
         routes.entry(arrival.vu).or_default().push(arrival.route);
     }
     assert!(routes.keys().all(|vu| (1..=50).contains(vu)), "{log:?}");
-    let mut most_lives = 0;
     let mut iterations = 0;
     for (&vu, sent) in &routes {
         // One user's life after another: a `/login`, then its iterations,
         // then a `/bye`, and only then the next user's `/login`.
         let mut rest = sent.as_slice();
-        let mut lives = 0;
         while !rest.is_empty() {
             assert_eq!(rest[0], "/login", "user {vu}: {sent:?}");
             rest = &rest[1..];
@@ -495,12 +497,9 @@ async fn ramp_reuses_numbers_without_overlap() {
             }
             assert_eq!(rest.first(), Some(&"/bye"), "user {vu}: {sent:?}");
             rest = &rest[1..];
-            lives += 1;
         }
-        most_lives = most_lives.max(lives);
         assert_own_values(&log, vu);
     }
-    assert!(most_lives >= 2, "{log:?}");
     // Else the checks of the endings and of each iteration pass on nothing.
     assert!(iterations > 0, "{log:?}");
     assert_eq!(endings.len(), iterations, "{log:?}");
