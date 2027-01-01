@@ -9,7 +9,10 @@ use std::num::NonZeroU32;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use http::Request;
+use hyper::body::Incoming;
 use rustls::RootCertStore;
+use tokio::sync::Barrier;
 use vush_config::Format;
 use vush_core::plan::WorkloadPlan;
 use vush_core::runner::{
@@ -18,7 +21,7 @@ use vush_core::runner::{
 };
 use vush_http::{Executors, Tokio};
 
-use crate::common::{Ignored, NO_DIR, after_arrivals, echo, spawn_h1, spawn_peer_log};
+use crate::common::{Ignored, NO_DIR, Reply, after_arrivals, echo, reply, spawn_h1};
 
 /// The plan in `yaml`, and its executors.
 fn prepared(yaml: &str) -> (Arc<WorkloadPlan>, Executors) {
@@ -102,13 +105,61 @@ scenarios:
     );
 }
 
-/// Ten iterations run on at most three users, which share a pool. Each user
-/// logs in once, and its later requests carry its own cookie and no other.
-/// The queue waits long enough that a slow machine expires no arrival.
+/// One `/probe`: the user it named, and the `Cookie` it carried. It has no
+/// `Debug`, so no assertion can print the cookie.
+struct Probe {
+    vu: String,
+    cookie: String,
+}
+
+/// Answers `/login?vu=<id>` by setting the cookie `user=<id>`, and records
+/// each `/probe?vu=<id>`. It holds the first three `/probe`s until all three
+/// have arrived, and answers every later one at once.
+async fn login_shop(
+    request: Request<Incoming>,
+    held: Arc<Barrier>,
+    probes: Arc<Mutex<Vec<Probe>>>,
+) -> Reply {
+    let vu = request
+        .uri()
+        .query()
+        .and_then(|query| query.strip_prefix("vu="))
+        .expect("every request names its user")
+        .to_owned();
+    if request.uri().path() == "/login" {
+        let cookie = format!("user={vu}");
+        return reply(200, &[("set-cookie", &cookie)], "");
+    }
+    let cookie = request
+        .headers()
+        .get("cookie")
+        .map(|value| value.to_str().unwrap().to_owned())
+        .unwrap_or_default();
+    let before = {
+        let mut probes = probes.lock().unwrap();
+        probes.push(Probe { vu, cookie });
+        probes.len() - 1
+    };
+    // Only three wait: a later one would wait for two more that may never
+    // come.
+    if before < 3 {
+        held.wait().await;
+    }
+    reply(200, &[], "")
+}
+
+/// Ten iterations run on three users, which share a pool. Each user logs in
+/// once, and its later requests carry its own cookie and no other. The first
+/// three probes are held until all three have arrived, so three users are
+/// live at once: otherwise one user could take every arrival, and no cookie
+/// could cross. The queue waits long enough that a slow machine expires no
+/// arrival.
 #[tokio::test(flavor = "multi_thread")]
 async fn reused_users_keep_their_own_cookies() {
-    let server = spawn_peer_log().await;
-    let addr = server.addr;
+    let held = Arc::new(Barrier::new(3));
+    let probes = Arc::new(Mutex::new(Vec::new()));
+    let seen = probes.clone();
+    let addr = spawn_h1(move |request| login_shop(request, held.clone(), seen.clone())).await;
     let yaml = format!(
         r#"
 schema_version: 1
@@ -118,8 +169,8 @@ scenarios:
   - name: logins
     load:
       model: iteration_rate
-      rate: 50/s
-      duration: 200ms
+      rate: 20/s
+      duration: 500ms
       max_vus: 3
       queue: {{ max_wait: 10s }}
     vu_setup:
@@ -140,17 +191,27 @@ scenarios:
     let end = coordinate(&yaml).await;
 
     assert!(!end.failed());
-    assert_eq!(arrivals_of(&end).started, 10);
-    let seen = server.seen();
-    let probes: Vec<_> = seen.iter().filter(|r| r.path == "/probe").collect();
-    assert_eq!(probes.len(), 10, "{seen:?}");
-    // `assert!`, so a failure prints no cookie.
-    assert!(
-        probes.iter().all(|r| r.cookie == format!("user={}", r.vu)),
-        "{seen:?}"
+    assert_eq!(
+        arrivals_of(&end),
+        ArrivalEnd {
+            started: 10,
+            queue_full: 0,
+            expired_before_start: 0,
+            no_users: 0,
+            users: 3,
+            unfinished: 0,
+            failed_setups: 0,
+            failed_teardowns: 0,
+        }
     );
-    let users: HashSet<&str> = probes.iter().map(|r| r.vu.as_str()).collect();
-    assert!(users.len() <= 3, "{seen:?}");
+    let probes = probes.lock().unwrap();
+    assert_eq!(probes.len(), 10);
+    let users: HashSet<&str> = probes.iter().map(|probe| probe.vu.as_str()).collect();
+    assert_eq!(users.len(), 3, "{users:?}");
+    for probe in probes.iter() {
+        let own = probe.cookie == format!("user={}", probe.vu);
+        assert!(own, "user {} carried a cookie not its own", probe.vu);
+    }
 }
 
 /// Sinks that record the times of every iteration's arrival.
