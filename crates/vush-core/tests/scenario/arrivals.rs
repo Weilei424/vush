@@ -28,7 +28,7 @@ const NOTHING: ArrivalEnd = ArrivalEnd {
 
 /// A fixed `rate` for `duration`, on at most `max_vus` users, with a queue
 /// of `capacity` whose arrivals wait at most `max_wait`.
-fn arriving(
+pub(super) fn arriving(
     rate: &str,
     duration: Duration,
     max_vus: u32,
