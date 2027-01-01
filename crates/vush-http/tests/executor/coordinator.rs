@@ -3,44 +3,15 @@
 
 use std::collections::HashSet;
 use std::net::SocketAddr;
-use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::time::Duration;
 
 use rustls::RootCertStore;
 use vush_config::Format;
-use vush_core::runner::{
-    ClosedEnd, Coordinator, HookEnd, HookRun, IterationEnd, LoadEnd, RunEnd, RunSinks, ScenarioEnd,
-    StepReport, UserSinks, Variables, Vu,
-};
+use vush_core::runner::{ClosedEnd, Coordinator, HookEnd, LoadEnd, RunEnd, ScenarioEnd, Variables};
 use vush_http::{Executors, Tokio};
 
-use crate::common::{NO_DIR, Seen, spawn_peer_log};
-
-/// Sinks that drop every report and ending.
-struct Ignored;
-
-impl UserSinks for Ignored {
-    type Steps = fn(StepReport);
-    type Ends = fn(Vu, IterationEnd);
-
-    fn sinks(&self, _: NonZeroU32) -> (Self::Steps, Self::Ends) {
-        (|_| {}, |_, _| {})
-    }
-}
-
-impl RunSinks for Ignored {
-    type Hooks = fn(StepReport);
-    type Users = Ignored;
-
-    fn hook(&self, _: HookRun) -> Self::Hooks {
-        |_| {}
-    }
-
-    fn users(&self, _: usize) -> Arc<Self::Users> {
-        Arc::new(Ignored)
-    }
-}
+use crate::common::{Ignored, NO_DIR, Seen, spawn_peer_log};
 
 /// A file whose `setup` stores a token, with two scenarios of three users who
 /// each run two iterations, each scenario storing a tag of its own.
