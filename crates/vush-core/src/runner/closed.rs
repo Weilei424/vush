@@ -199,12 +199,18 @@ pub struct ClosedLoad<E: HttpExecutor, T: Timer> {
 
 impl<E: HttpExecutor, T: Timer> ClosedLoad<E, T> {
     /// The scheduler of the runner's scenario. A scenario whose load isn't
-    /// `closed_vus` gives [`RunnerError::NotClosed`].
+    /// `closed_vus` gives [`RunnerError::NotClosed`]; then one that a
+    /// `max_request_rate` applies to, at file level or its own, gives
+    /// [`RunnerError::RequestRate`], since no budget keeps to one until
+    /// Phase 5. It runs nothing, reads no clock and sends nothing.
     pub fn new(team: Team<E, T>) -> Result<Self, RunnerError> {
         let LoadModel::ClosedVus(load) = &team.runner.scenario().load else {
             return Err(RunnerError::NotClosed);
         };
         let plan = team.runner.plan();
+        if plan.max_request_rate().is_some() || team.runner.scenario().max_request_rate.is_some() {
+            return Err(RunnerError::RequestRate);
+        }
         let index = team.runner.index();
         let numbers = UserNumbers::new(plan, index)?;
         let first = plan
