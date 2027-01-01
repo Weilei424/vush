@@ -785,8 +785,13 @@
 
 ## Phase 5 Execution Checklist — Open/load control and overload
 
-- [ ] P5.1 Approve explicit request-start rate semantics for workflows, global/per-scenario budgets and retry accounting.
+- [ ] P5.1 Approve explicit request-start rate semantics for workflows, global/per-scenario budgets and retry accounting. (design approved 2027-01-01)
   - From Phase 4 (Codex's review): `Coordinator::new` and `ClosedLoad::new` both refuse a file or scenario `max_request_rate`. Lift both refusals in the item that builds the budget, with a test at each level that the rate is kept. Removing `RunnerError::RequestRate` or `CoordinatorError::RequestRate` breaks an exhaustive match, so mark that commit with `!`.
+  - Decisions: `max_request_rate` is a ceiling on what the server receives, so every request in its scope counts and waits for its turn, retries, redirect hops and hook requests included (the user's call, A). A wait for a turn never counts toward `timeout`, so a redirect's deadline moves later by its wait, while `repeat`'s `deadline` and `hook_timeout` count every wait (the user's call, A). Under `request_rate`, nothing starts at or after the schedule's end, and an iteration still running stops there, which isn't a failure (the user's call, A). A `request_rate` load's `rate` paces only its users' iteration steps. The caps and the load's rate follow one rule: at most one request at once after a quiet spell, no catch-up, first come, first served at each level, and the load's turn before the scenario's cap before the file's. P5.1 is docs only (the user's call, approach 1). P5.3 builds the budget and lifts both refusals.
+  - Spec: `docs/superpowers/specs/2027-01-01-phase-5-1-request-rate-semantics-design.md` · Plan: `docs/superpowers/plans/2027-01-01-phase-5-1-request-rate-semantics.md` (local only).
+  - [ ] `docs/config-schema.md` states the rules in a new **Pacing** section under "How requests are sent", linked from `limits`, `request_rate`, `timeout`, `retry`, `repeat`, the hook limits, the run's bounds and the `iteration_rate` queue, and nothing about rates, retries or bursts is left "not specified yet".
+  - [ ] `ARCHITECTURE_NOTES.md` §4.2 records the decisions in place of "do not pretend these are resolved".
+  - [ ] P5.3 and P5.6 carry what each builds from the rules, and the Phase 5 line under "Known architectural questions" records what was decided.
 - [ ] P5.2 Implement fixed/ramping scenario-iteration arrival, independent of completion.
 - [ ] P5.3 Implement request-start pacing; report target vs achieved rate and scheduler lateness.
   - Decide a rate ceiling from measurements. P1.3 sets none, so until then rate arithmetic must not overflow for any `u64` rate. Durations are capped at `720h`.
