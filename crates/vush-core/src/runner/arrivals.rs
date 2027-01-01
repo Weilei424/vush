@@ -42,19 +42,25 @@ pub struct ArrivalEnd {
     /// Queued arrivals dropped because no user took them within `max_wait`
     /// of when they were made.
     pub expired_before_start: u64,
-    /// Arrivals that no user was left to take.
+    /// Arrivals that no user was left to take: those queued or still to be
+    /// made once every place of the block was retired, or once the end had
+    /// passed and every user had ended.
     pub no_users: u64,
     /// How many users started.
     pub users: u64,
     /// How many users didn't end cleanly: their task panicked, also as the
     /// user's session or sinks dropped after its hooks and iterations
-    /// returned, or the spawner dropped it. Only a bug can do this.
+    /// returned, or the spawner dropped it. Only a bug can do this. Such a
+    /// user's place is retired: its number isn't handed out again in the
+    /// run.
     pub unfinished: u64,
     /// How many users' `vu_setup` ended [`HookEnd::Failed`], whatever
-    /// happened after it. Such a user ran no iteration.
+    /// happened after it, so one user can count here and in `unfinished`.
+    /// Such a user ran no iteration, and its place is retired.
     pub failed_setups: u64,
     /// How many users' `vu_teardown` ended [`HookEnd::Failed`], whatever
-    /// happened after it.
+    /// happened after it, so one user can count here, in `failed_setups` and
+    /// in `unfinished`. A failed `vu_teardown` alone retires no place.
     pub failed_teardowns: u64,
 }
 
@@ -87,6 +93,8 @@ pub struct ArrivalEnd {
 ///   free, and the reading is before the end. The run checks after each
 ///   user's news and after each arrival it makes. So only the users the
 ///   demand needs are started, and nothing is sized by `max_vus` up front.
+///   A user's place is its number: a retired place's number is never free
+///   again.
 /// - **A user that becomes free**, as its `vu_setup` completes or its
 ///   iteration ends, takes the oldest queued arrival at the run's next
 ///   wake, before any new arrival is made, so a new arrival never overtakes
@@ -107,12 +115,22 @@ pub struct ArrivalEnd {
 ///   dropped before its task began, it runs [`User::run_vu_setup`], then
 ///   the iterations it is handed, one at a time, and then
 ///   [`User::run_vu_teardown`]. It keeps its session, its connections and,
-///   under `persist`, its variables between iterations, and its number for
-///   the rest of the run. `state: reset_each_iteration` and `vu.iteration`
-///   work as under a closed load. One whose `vu_setup` fails runs no
-///   iteration and still runs `vu_teardown`. Its iteration sink gets each
-///   iteration's [`Arrival`] through [`IterationSink::arrived`], whose start
-///   the user's task reads as the iteration begins.
+///   under `persist`, its variables between iterations, and its number
+///   until it ends. `state: reset_each_iteration` and `vu.iteration` work as
+///   under a closed load. Its iteration sink gets each iteration's
+///   [`Arrival`] through [`IterationSink::arrived`], whose start the user's
+///   task reads as the iteration begins.
+/// - **Retired places.** A user whose `vu_setup` fails runs no iteration,
+///   still runs `vu_teardown`, and retires its place for the rest of the
+///   run: its number isn't handed out again. The arrival that started it
+///   isn't bound to it: it stays queued for another user, for which a new
+///   one starts if a number is free, or it expires. A user whose task
+///   doesn't end cleanly (see [`ArrivalEnd::unfinished`]) retires its place
+///   too. Any other user gives its number back as it ends, which only
+///   happens once no user can start. Once every place of the block is
+///   retired, no arrival can ever start, so the run returns at that wake,
+///   without waiting for the end, and counts every queued arrival and every
+///   arrival the schedule still has before the end as `no_users`.
 /// - **The end and the drain.** No arrival is scheduled at or after the
 ///   end, but one scheduled before it and made at or after it, by a late
 ///   wake or after a yield, is made as usual. No user starts once the run's
@@ -121,7 +139,11 @@ pub struct ArrivalEnd {
 ///   arrival is made and the queue is empty, idle users are told to stop:
 ///   each runs `vu_teardown` and ends. A busy user finishes its iteration
 ///   first, and one in `vu_setup` finishes it, then takes a queued arrival
-///   if one is left. No stop cuts a hook or an iteration short.
+///   if one is left. No stop cuts a hook or an iteration short. Once the
+///   run's reading has reached the end and every user has ended, as when
+///   the last user's `vu_setup` fails after the end, no user is left to take
+///   an arrival: the run returns, and counts the queued arrivals and any
+///   arrival still to be made as `no_users`.
 /// - **Yields.** Each arrival handed to a user, each arrival queued and
 ///   each user started counts toward 1,024 per poll of the run, and a
 ///   single drop doesn't. At 1,024 the run yields before the next, and goes
@@ -138,6 +160,8 @@ pub struct ArrivalLoad<E: HttpExecutor, T: Timer> {
     capacity: usize,
     /// How long a queued arrival can wait for a user, from when it was made.
     max_wait: Duration,
+    /// The size of the block: `max_vus`.
+    size: u64,
 }
 
 impl<E: HttpExecutor, T: Timer> ArrivalLoad<E, T> {
@@ -161,12 +185,14 @@ impl<E: HttpExecutor, T: Timer> ArrivalLoad<E, T> {
         let schedule = Schedule::new(schedule);
         let capacity = usize::try_from(queue.capacity.get()).unwrap_or(usize::MAX);
         let max_wait = queue.max_wait;
+        let size = u64::from(team.runner.scenario().load.peak_users());
         Ok(Self {
             team: Arc::new(team),
             numbers,
             schedule,
             capacity,
             max_wait,
+            size,
         })
     }
 
@@ -175,10 +201,12 @@ impl<E: HttpExecutor, T: Timer> ArrivalLoad<E, T> {
     /// counted (see [`ArrivalEnd`]).
     ///
     /// The run sleeps on the timer until the next arrival, the end or a
-    /// user's news, whichever is first. It returns once the end has passed,
-    /// every arrival before it is made, and every user it started has ended,
-    /// its `vu_teardown` included. With the timer waking on time, every
-    /// iteration starts before the end plus `max_wait`, and a user in
+    /// user's news, whichever is first. It returns once the end has passed
+    /// and every user it started has ended, its `vu_teardown` included, or
+    /// at the wake that sees every place retired, before the end. Either way
+    /// every arrival before the end is counted by then: the ones still
+    /// queued or to be made as `no_users`. With the timer waking on time,
+    /// every iteration starts before the end plus `max_wait`, and a user in
     /// `vu_setup` at the end ends it within `hook_timeout`, so users end at
     /// most the longer of `max_wait` plus one iteration and one
     /// `hook_timeout`, plus one `vu_teardown`, after the end. A hook or
@@ -231,6 +259,9 @@ impl<E: HttpExecutor, T: Timer> ArrivalLoad<E, T> {
             // Read after the news is taken, so each user's news came before
             // the reading.
             let now = run.team.timer.now();
+            if run.spent(now) {
+                return run.counts;
+            }
             if run.pass(now, spawn, &*sinks).is_err() {
                 // Lets the runtime run other tasks, including the users just
                 // handed work or started. The next pass reads the clock
@@ -240,9 +271,6 @@ impl<E: HttpExecutor, T: Timer> ArrivalLoad<E, T> {
             }
             if run.drained(now) {
                 run.roster.stop_idle();
-            }
-            if run.passed(now) && run.made == run.total && run.roster.live.is_empty() {
-                return run.counts;
             }
             // Waits for a user's news, or until the next arrival or the end
             // when there is one.
@@ -264,6 +292,7 @@ struct Run<'a, E: HttpExecutor, T: Timer> {
     schedule: Schedule,
     capacity: usize,
     max_wait: Duration,
+    size: u64,
     /// The handouts, queued arrivals and starts of the run's current poll.
     starts: &'a Starts,
     /// Time zero.
@@ -294,6 +323,7 @@ impl<'a, E: HttpExecutor, T: Timer> Run<'a, E, T> {
             schedule,
             capacity,
             max_wait,
+            size,
         } = load;
         Run {
             team,
@@ -305,6 +335,7 @@ impl<'a, E: HttpExecutor, T: Timer> Run<'a, E, T> {
             schedule,
             capacity,
             max_wait,
+            size,
             made: 0,
             queue: VecDeque::new(),
             roster: Roster {
@@ -312,6 +343,7 @@ impl<'a, E: HttpExecutor, T: Timer> Run<'a, E, T> {
                 live: BTreeMap::new(),
                 in_setup: BTreeSet::new(),
                 idle: BTreeSet::new(),
+                retired: 0,
             },
             counts: ArrivalEnd {
                 started: 0,
@@ -329,8 +361,11 @@ impl<'a, E: HttpExecutor, T: Timer> Run<'a, E, T> {
     /// Takes one user's news. A user whose `vu_setup` completed, or whose
     /// iteration ended, is free, and joins the idle users: no user is idle
     /// while arrivals are queued, so the free users of one wake take the
-    /// queue lowest number first. One that ended leaves the roster, and
-    /// keeps its number.
+    /// queue lowest number first. One that ended leaves the roster. If it
+    /// returned, as [`Guard`] tells it, and its `vu_setup` didn't fail, it
+    /// gives its number back; any other keeps it, and its place is retired.
+    /// One that didn't return counts as unfinished, and each failed hook
+    /// counts whether it returned or not.
     fn take(&mut self, news: News) {
         let roster = &mut self.roster;
         match news {
@@ -348,6 +383,11 @@ impl<'a, E: HttpExecutor, T: Timer> Run<'a, E, T> {
                 roster.live.remove(&id);
                 roster.in_setup.remove(&id);
                 roster.idle.remove(&id);
+                if ending.returned && !ending.setup_failed {
+                    self.numbers.give_back(id);
+                } else {
+                    roster.retired += 1;
+                }
                 let counts = &mut self.counts;
                 let add =
                     |total: &mut u64, one: bool| *total = total.saturating_add(u64::from(one));
@@ -356,6 +396,26 @@ impl<'a, E: HttpExecutor, T: Timer> Run<'a, E, T> {
                 add(&mut counts.failed_teardowns, ending.teardown_failed);
             }
         }
+    }
+
+    /// Whether no user can take an arrival ever again, at the reading `now`,
+    /// after the news: every place of the block is retired, or `now` has
+    /// reached the end and no user is live, so none can start. If so, it
+    /// drops the expired arrivals, and counts the queued ones and every one
+    /// still to be made as `no_users`, in one step at any rate.
+    fn spent(&mut self, now: Instant) -> bool {
+        let retired = self.roster.retired == self.size;
+        if !retired && !(self.passed(now) && self.roster.live.is_empty()) {
+            return false;
+        }
+        self.expire(now);
+        let queued = u64::try_from(self.queue.len()).unwrap_or(u64::MAX);
+        let left = u64::try_from(self.total - self.made).unwrap_or(u64::MAX);
+        let counts = &mut self.counts;
+        counts.no_users = counts.no_users.saturating_add(queued).saturating_add(left);
+        self.queue.clear();
+        self.made = self.total;
+        true
     }
 
     /// One pass at the reading `now`, after the news: it drops the expired
@@ -552,6 +612,9 @@ struct Roster {
     in_setup: BTreeSet<NonZeroU32>,
     /// The users that are free and hold no work.
     idle: BTreeSet<NonZeroU32>,
+    /// How many users ended and kept their number, so their place stays
+    /// empty for the rest of the run.
+    retired: u64,
 }
 
 impl Roster {
