@@ -10,7 +10,7 @@ use std::time::Duration;
 use rustls::RootCertStore;
 use vush_config::Format;
 use vush_core::runner::{
-    ClosedEnd, Coordinator, HookEnd, HookRun, IterationEnd, RunEnd, RunSinks, ScenarioEnd,
+    ClosedEnd, Coordinator, HookEnd, HookRun, IterationEnd, LoadEnd, RunEnd, RunSinks, ScenarioEnd,
     StepReport, UserSinks, Variables, Vu,
 };
 use vush_http::{Executors, Tokio};
@@ -108,11 +108,11 @@ async fn two_scenarios_keep_their_stores_and_pools_apart() {
     assert!(!end.failed());
     let clean = ScenarioEnd {
         setup: Some(HookEnd::Completed),
-        users: Some(ClosedEnd {
+        users: Some(LoadEnd::Closed(ClosedEnd {
             unfinished: 0,
             failed_setups: 0,
             failed_teardowns: 0,
-        }),
+        })),
         teardown: Some(HookEnd::Completed),
     };
     assert_eq!(
