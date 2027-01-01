@@ -14,8 +14,8 @@ use http_body_util::BodyExt;
 use rustls::RootCertStore;
 use vush_core::protocol::JsonValue;
 use vush_core::runner::{
-    ClosedEnd, Coordinator, HookEnd, HookRun, IterationEnd, IterationSink, RunEnd, RunSinks,
-    ScenarioEnd, StepFailure, StepReport, StepSink, Timer, UserSinks, Variables, Vu,
+    ClosedEnd, Coordinator, HookEnd, HookRun, IterationEnd, IterationSink, LoadEnd, RunEnd,
+    RunSinks, ScenarioEnd, StepFailure, StepReport, StepSink, Timer, UserSinks, Variables, Vu,
 };
 use vush_http::{Executors, Tokio};
 
@@ -321,7 +321,7 @@ fn hooks_completed(users: ClosedEnd) -> RunEnd {
         file_setup: HookEnd::Completed,
         scenarios: vec![ScenarioEnd {
             setup: Some(HookEnd::Completed),
-            users: Some(users),
+            users: Some(LoadEnd::Closed(users)),
             teardown: Some(HookEnd::Completed),
         }],
         file_teardown: HookEnd::Completed,
