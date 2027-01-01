@@ -120,7 +120,7 @@ File-level `setup` runs once, before any scenario. File-level `teardown` runs on
 |---|---|---|---|
 | `version` | `auto`, `http1` or `http2` | `auto` | `auto` negotiates the version with the server |
 | `pool` | `shared`, `scenario` or `vu` | `shared` | Where connections are kept. A request uses its pool's HTTP/2 connection to its server if there is one, and otherwise an idle HTTP/1.1 connection when one is free, and otherwise opens a new one. An HTTP/2 connection, made under `http2` or negotiated under `auto`, carries as many requests at once as the server allows. Past that, the next request waits for a stream to come free, when a request ends or the server raises its limit, instead of opening another connection: if its `timeout` runs out first, it fails as `timeout` in the `connect` stage, with nothing sent. Under `http2`, a request that finds a connection to its server still being made waits for it too. `shared`: one pool for every part of the file with the same `version` and TLS trust (the system's roots, the same `tls.ca_file`, or `tls.insecure`); parts that differ never share a connection. `scenario`: one pool per scenario, used by its steps and hooks, and one for the file-level hooks. `vu`: one pool per user, used by its `vu_setup`, iterations and `vu_teardown`, and one per file or scenario hook run, each with its own TLS session cache. A user's connections last across its iterations, also under `state: reset_each_iteration`. A connection idle for 90 s is closed by the next request to the same server, or by a sweep that runs every 90 s. Sharing a pool never shares cookies or credentials |
-| `timeout` | duration | `30s` | For one physical attempt, including every redirect it follows, the time between its requests and the time spent preparing each request. When it runs out during a request, the attempt fails as `timeout` in the stage that request reached, such as `connect` for a redirect to a server that is slow to accept or to finish the TLS handshake, or `body` for a response still arriving. When it runs out after a response has arrived, while Vush works out whether it redirects or before the next request starts, the attempt fails as `timeout` in the `prepare` stage, and no further request is sent, even when that response would have ended the attempt. A request that fails another way once the time has run out fails the attempt as `timeout` too, in the stage it failed in. The request's own errors win over `timeout`: `invalid_request`, a redirect that can't be followed (`invalid_redirect`) and one past the `redirects` limit (`too_many_redirects`) end the attempt as themselves even after the time ran out, so a `retry` block never retries them. Longer than zero |
+| `timeout` | duration | `30s` | For one physical attempt, including every redirect it follows, the time between its requests and the time spent preparing each request. When it runs out during a request, the attempt fails as `timeout` in the stage that request reached, such as `connect` for a redirect to a server that is slow to accept or to finish the TLS handshake, or `body` for a response still arriving. When it runs out after a response has arrived, while Vush works out whether it redirects or before the next request starts, the attempt fails as `timeout` in the `prepare` stage, and no further request is sent, even when that response would have ended the attempt. A request that fails another way once the time has run out fails the attempt as `timeout` too, in the stage it failed in. The request's own errors win over `timeout`: `invalid_request`, a redirect that can't be followed (`invalid_redirect`) and one past the `redirects` limit (`too_many_redirects`) end the attempt as themselves even after the time ran out, so a `retry` block never retries them. The time a request waits for its turn under `max_request_rate` or a `request_rate` load isn't counted: a request gets its full time once its turn comes, so a redirect that waits for its turn moves the attempt's end later by that wait (see [Pacing](#pacing)). Longer than zero |
 | `redirects` | integer, 0 to 20 | `5` | The most redirects one attempt follows. Only `301`, `302`, `303`, `307` and `308` with a `Location` are followed. When a chain needs more, the attempt fails with `too_many_redirects`. `0` means don't follow, and then the `3xx` is the response. A redirect that changes the method to `GET`, and a `303` after `HEAD`, drops the body, its `Content-*`, `Digest`, `Repr-Digest` and `Last-Modified` headers, and `Expect`. `307` and `308` keep the body and those headers. A redirect to another origin drops `Authorization`, `Proxy-Authorization`, `Cookie` and `Host` |
 | `cookies` | boolean | `true` | Whether each user keeps cookies. Cookies are always per user, its `vu_setup` and `vu_teardown` included, and per file or scenario hook run. See [Cookies](#cookies) |
 | `max_response_size` | size, at most 64MiB | `1MiB` | Upper bound on the response body kept. A longer body is still read to the end, so its connection is reused, but only its first `max_response_size` bytes are kept. The response is marked `truncated` and still counts as a response. If the hop's `timeout` runs out while the rest is read, the hop fails with `timeout` |
@@ -189,7 +189,7 @@ A body Vush doesn't decode, for any of these reasons, is still in the coding its
 
 | Key | Type | Default | Notes | Runs |
 |---|---|---|---|---|
-| `max_request_rate` | rate | none | At file level, a budget across all scenarios. On a scenario, that scenario's own budget. Both can apply at once. A scenario does not inherit the file-level value as its own. Above zero | 5 |
+| `max_request_rate` | rate | none | At file level, a budget across all scenarios. On a scenario, that scenario's own budget. Both can apply at once. A scenario does not inherit the file-level value as its own. A ceiling on request starts, retries, redirects and hook requests included. See [Pacing](#pacing). Above zero | 5 |
 | `max_variables` | integer | `256` | Per user. `vush validate` counts the distinct names a scenario's `vu_setup`, `steps` and `vu_teardown` extract, and refuses more. A scenario's value overrides the file's | 3 |
 | `max_variable_size` | size | `64KiB` | Per variable value, counted as its bytes in the response, without a string's quotes. A larger value fails the step. A list or object is kept as its text, so it also takes about that much memory. It also bounds the copy of a list or object compared in full with a variable in `equals` or `not_equals` (see [Comparisons](#comparisons)). A scenario's value overrides the file's | 3 |
 | `max_cookies` | integer, 0 to 3000 | `64` | Per user and per file or scenario hook run. A scenario's value overrides the file's. `0` keeps none. A full jar drops expired cookies first, then the one least recently sent or set | 2 |
@@ -197,7 +197,7 @@ A body Vush doesn't decode, for any of these reasons, is still in the coding its
 
 These defaults are provisional. They can change as measurements come in.
 
-Whether `max_request_rate` is a strict cap or a target, and how bursts are handled, is not specified yet.
+`max_request_rate` is a ceiling: no request under it starts before its turn, and a run that falls behind never makes up for it. [Pacing](#pacing) gives the rules.
 
 ```yaml
 limits:
@@ -247,10 +247,10 @@ A scenario's hooks read `global.` values but never write them, and write only th
 
 Each hook run ends within its `hook_timeout`: the file's for the file `setup` and `teardown`, and the scenario's for its `setup`, `teardown`, `vu_setup` and `vu_teardown`, where a scenario's value overrides the file's. With the clock waking on time:
 
-- **A scenario** lasts at most its `setup`, then its load, then its `teardown`. Its load starts once its `setup` completes, and ends once its users have. Under `duration` or `stages`, with iterations shorter than the scenario's `hook_timeout`, the users end at most two of them after `duration` or the last stage (see [Stopping](#closed_vus)). So such a scenario lasts at most its `duration`, or its stages' total, plus four of its `hook_timeout`s. One whose `setup` fails runs no load and lasts at most two. A load with `iterations` ends once its users have run them, which only each step's own limits bound.
+- **A scenario** lasts at most its `setup`, then its load, then its `teardown`. Its load starts once its `setup` completes, and ends once its users have. Under `duration` or `stages`, with iterations shorter than the scenario's `hook_timeout`, the users end at most two of them after `duration` or the last stage (see [Stopping](#closed_vus)). So such a scenario lasts at most its `duration`, or its stages' total, plus four of its `hook_timeout`s. One whose `setup` fails runs no load and lasts at most two. An iteration's time includes its requests' waits for their turns (see [Pacing](#pacing)). A load with `iterations` ends once its users have run them, which only each step's own limits, and its requests' waits for their turns, bound.
 - **The run** lasts at most the file `setup`, then the longest scenario, then the file `teardown`: the longest scenario plus two of the file's `hook_timeout`s. So the run lasts at least as long as its slowest scenario: one still in its `setup` keeps it going after every other scenario's users have ended.
 
-These bounds also take every scenario as starting the moment the file `setup` ends. The run takes turns among its scenarios, in file order, and a turn ends early once the run has started 1,024 users, or once a hook that has started 16 steps, or a multiple of 16, comes to start another. So a scenario starts only once each scenario before it in the file has had a turn. That takes as long as the users those turns started take to begin, longer on a busy machine, and, as with a late wake, that time adds to the bounds.
+These bounds also take every scenario as starting the moment the file `setup` ends. The run gives its scenarios a go each, in file order, and a go ends early once the run has started 1,024 users, or once a hook that has started 16 steps, or a multiple of 16, comes to start another. So a scenario starts only once each scenario before it in the file has had a go. That takes as long as the users started before it take to begin, longer on a busy machine, and, as with a late wake, that time adds to the bounds.
 
 ### Failures
 
@@ -271,6 +271,7 @@ Each file or scenario hook run has its own session, so its own cookie jar. Such 
 - A step due with no time left doesn't start.
 - A request step the limit cuts short that would fail fails as `deadline`, required or not. One that passed stays passed.
 - A `wait` is cut short at the limit.
+- A request whose turn falls past the limit fails as `deadline` at once and sends nothing (see [Pacing](#pacing)).
 - A step that ends after the limit ends the run as `deadline`, unless it is a required step that failed on its own, which ends the run with its own failure. One that ends exactly at the limit doesn't end the run.
 
 A run that hits the limit ends as `deadline`. It names the outermost `repeat` whose own `deadline` has passed. If none has, it names the step of the hook's own list that was running or due, which may be a request, a `wait`, a `repeat` or an `if`.
@@ -362,7 +363,7 @@ When the level falls to `k`, the users numbered past the first `k` stop, the hig
 ### `iteration_rate`
 
 - `max_vus` (1 or more) is required. It is the most users that can run iterations at once.
-- `queue` is optional, with `capacity` (1 or more, default `1000`) and `max_wait` (a duration, default `1s`, can be `0s`). An iteration waits in the queue until a user is free. When the queue is full, the newest arrival is dropped. Anything that waits longer than `max_wait` expires and never runs late. With `max_wait: 0s`, an arrival is dropped when no user is free.
+- `queue` is optional, with `capacity` (1 or more, default `1000`) and `max_wait` (a duration, default `1s`, can be `0s`). An iteration waits in the queue until a user is free. When the queue is full, the newest arrival is dropped. Anything that waits longer than `max_wait` expires and never runs late. With `max_wait: 0s`, an arrival is dropped when no user is free. A wait for a request's turn inside an iteration doesn't count toward `max_wait`, which covers only the wait before the iteration starts (see [Pacing](#pacing)).
 - Fixed: `rate` (above zero) and `duration` (longer than zero).
 - Ramping: `stages` (a non-empty list of `{ to: <rate>, over: <duration> }`) and an optional `start` (a rate, default `0/s`).
 
@@ -386,7 +387,7 @@ load:
 ### `request_rate`
 
 - `vus` (1 or more) is required. These are the users that generate the requests.
-- `rate` counts physical HTTP request starts. How retries count against it is not specified yet. It is a target, and the run reports it against what was achieved. A flow whose steps depend on each other may not be able to reach the target.
+- `rate` counts request starts as under [Pacing](#pacing), so each retry and each redirect counts. It paces only the users' iteration steps. Their `vu_setup` and `vu_teardown`, and the scenario's `setup` and `teardown`, are paced only by `max_request_rate`. It is a target, and the run reports it against what was achieved. A flow whose steps depend on each other may not be able to reach the target.
 - Fixed: `rate` (above zero) and `duration` (longer than zero).
 - Ramping: `stages` and an optional `start`, the same as for `iteration_rate`.
 
@@ -403,6 +404,12 @@ load:
   stages:
     - { to: 500/s, over: 5m }
 ```
+
+**Users.** The `vus` users all start at time zero, when the scenario's `setup` completed, and run iterations back to back, as `closed_vus` users do, with `vu_setup` first and `vu_teardown` last (see [Per-user hooks](#per-user-hooks)). Each request in an iteration waits for the load's next turn. The load never adds a user, and a user retired by its `vu_setup` leaves its place empty. When every user is busy, turns pass unused and are lost, so the rate achieved falls below the target.
+
+**The end.** No request starts at or after `duration` or the last stage's end, a retry or a redirect included. Requests already sent finish: their responses are read, and their steps' checks and `extract` run. An iteration stops when its next request's turn would come at or after the end, or at the end itself when it is in a `wait` or in any step other than a request already sent. A stop isn't a failure. The step refused its turn ends as a stop, and its report keeps the attempts it made. The user then runs `vu_teardown`, paced only by `max_request_rate`. When a turn is past both the end and a `repeat`'s `deadline`, whichever comes first decides: the end stops the iteration, and the deadline fails the step as `deadline`.
+
+These rules take effect in Phase 5.
 
 ## Steps
 
@@ -437,7 +444,7 @@ A failed required step ends the current iteration at once, wherever it is. Nothi
 | `backoff` | duration, can be `0s`. A fixed delay between attempts | no | `100ms` |
 | `allow_non_idempotent` | boolean. Must be `true` to retry any method other than `GET`, `HEAD`, `PUT`, `DELETE`, `OPTIONS` and `TRACE` | no | `false` |
 
-Retries are off unless you add a `retry` block. An attempt is retried when it ends with a `5xx` response or a status from 600 to 999, which RFC 9110 §15 treats as a server error, or fails for any reason except `invalid_request`, `invalid_redirect` and `too_many_redirects`. A status from 600 to 999 is kept as it arrived, never changed to a `5xx`. Each attempt gets the full `timeout`, but no more than the time left before a `repeat`'s deadline. A delay that would reach that deadline is cut to the time left, and no attempt follows it. Each attempt starts again from the original request, and follows its redirects again. `backoff` is waited between attempts, never after the last one. Every attempt counts as a physical request attempt. A retry that starts just as a `repeat`'s deadline passes can be refused before it sends anything, and it still counts as an attempt, one that failed with `timeout`. Any method other than `CONNECT` is allowed, so a custom method is not retried unless `allow_non_idempotent` is `true`. The request's own method decides, even when a redirect changed it.
+Retries are off unless you add a `retry` block. An attempt is retried when it ends with a `5xx` response or a status from 600 to 999, which RFC 9110 §15 treats as a server error, or fails for any reason except `invalid_request`, `invalid_redirect` and `too_many_redirects`. A status from 600 to 999 is kept as it arrived, never changed to a `5xx`. Each attempt gets the full `timeout`, but no more than the time left before a `repeat`'s deadline. A delay that would reach that deadline is cut to the time left, and no attempt follows it. Each attempt starts again from the original request, and follows its redirects again. `backoff` is waited between attempts, never after the last one. Under `max_request_rate` or a `request_rate` load, a retry then waits for its turn, and counts as a request start (see [Pacing](#pacing)). Every attempt counts as a physical request attempt. A retry that starts just as a `repeat`'s deadline passes can be refused before it sends anything, and it still counts as an attempt, one that failed with `timeout`. Any method other than `CONNECT` is allowed, so a custom method is not retried unless `allow_non_idempotent` is `true`. The request's own method decides, even when a redirect changed it.
 
 #### `expect`
 
@@ -611,7 +618,7 @@ A step in a branch keeps every rule it has elsewhere: `required`, retries, check
 | `deadline` | duration, longer than zero. A time limit for the whole loop | no | `60s` |
 | `steps` | non-empty step list | yes | |
 
-`deadline` is a hard limit, timed from the loop's start. Every attempt, retry delay and `wait` inside the loop gets at most the time left. Nothing starts once it has run out. A request step it cuts short that would fail fails as `deadline`, and the iteration ends. A step that passed stays passed. A step that ends after the deadline ends the iteration too, even the loop's last step, unless it is a required step that failed on its own, which ends the iteration with its own failure. One that ends exactly at the deadline doesn't, so a loop whose last step ends exactly at its limit finishes normally. In nested loops, the earliest deadline applies.
+`deadline` is a hard limit, timed from the loop's start. Every attempt, retry delay and `wait` inside the loop gets at most the time left. So does every wait for a request's turn: a request whose turn falls past the deadline fails as `deadline` at once and sends nothing (see [Pacing](#pacing)). Nothing starts once it has run out. A request step it cuts short that would fail fails as `deadline`, and the iteration ends. A step that passed stays passed. A step that ends after the deadline ends the iteration too, even the loop's last step, unless it is a required step that failed on its own, which ends the iteration with its own failure. One that ends exactly at the deadline doesn't, so a loop whose last step ends exactly at its limit finishes normally. In nested loops, the earliest deadline applies.
 
 ## How requests are sent
 
@@ -724,6 +731,45 @@ Two limits:
 Under HTTP/2, a `204` or `304` response may declare a `Content-Length` above 0. For a request other than `HEAD`, it must then end with its head: one that ends with an empty `DATA` frame instead fails as `protocol`, because the HTTP/2 library refuses it. A `HEAD` request's `204` or `304` may end either way. A `204` or `304` has no content and no trailers, so under HTTP/2 one that sends either fails as `protocol` in the `body` stage.
 
 Vush never asks a server to switch protocols, so a `101 Switching Protocols` answer fails as `protocol` in the `headers` stage: under HTTP/1.1 when it is the response, and under HTTP/2, which has no `101`, even when a final response follows it. Other interim responses, such as `100` and `103`, are skipped, and the response after them is the request's. Under HTTP/2, a server may send up to 16 of them before its response, and more fail the request as `protocol` in the `headers` stage.
+
+### Pacing
+
+`max_request_rate` and a `request_rate` load set when requests may start. These rules take effect in Phase 5. Until then, `vush validate` accepts both, and nothing keeps to them.
+
+**What counts.** One request start is one request sent: the first request of each attempt, retries included, and each redirect Vush follows.
+
+**Which requests each limit counts.**
+
+- A file-level `max_request_rate` counts every request the run sends: the file `setup` and `teardown`, every scenario's `setup` and `teardown`, and every user's `vu_setup`, iteration steps and `vu_teardown`.
+- A scenario's `max_request_rate` counts the same requests for its own scenario only. It doesn't count the file-level hooks or another scenario's requests.
+- A [`request_rate`](#request_rate) load's `rate` paces only its users' iteration steps, their retries and redirects included. Its users' `vu_setup` and `vu_teardown`, and its scenario's `setup` and `teardown`, are paced only by `max_request_rate`.
+- Both `max_request_rate` values apply at once when both are set, under every load model. So the users of a `closed_vus` or `iteration_rate` load wait for their turns inside their iterations.
+
+**Turns.** A request waits for its turn, the earliest moment it may start, and no request starts before its turn. Both rules below let at most one request go at once after a quiet spell, and a turn nobody used is lost, never made up later.
+
+- Under `max_request_rate`, turns are one interval apart: the rate's time unit divided by its count, so 100ms for `10/s` and 12 minutes for `5/h`. A request's turn is the later of now and one interval after the previous turn that limit gave.
+- Under a `request_rate` load, turns follow the load's running count of requests: the area under its rate from time zero, which is when the scenario's `setup` completed. The k-th turn comes at the moment that count moves past k − 1. A request takes the earliest turn nobody has taken, but never one earlier than the latest turn that has already come. So after a quiet spell one request goes at once, on the latest turn, and the turns before it are lost.
+  - A fixed `10/s` for `1s` gives turns at 0, 100ms, …, 900ms: at most ten requests.
+  - A ramp from `0/s` to `10/s` over `1s` has an area of 5, with turns at 0 and about 447ms, 632ms, 775ms and 894ms: at most five.
+  - A stretch at `0/s` gives no turn. The next one comes only once the rate rises above zero.
+- A turn never comes early, even by rounding, so neither rule is exceeded by its own arithmetic. A request that a busy machine wakes late starts late, and the next turn doesn't move, so starts can bunch by up to that lateness. No request starts before its turn.
+
+**Waits and time limits.**
+
+- A request's `timeout` never counts its wait for a turn. A request waits, then gets its full time, so a redirect that waits for its turn moves the attempt's end later by that wait. A slow limit never shows as a `timeout`.
+- A `repeat`'s `deadline` and `hook_timeout` count every wait. A request whose turn falls past one of them fails its step as `deadline` at once: it doesn't wait, doesn't take the turn, and sends nothing.
+- A retry waits out its `backoff`, then waits for its turn.
+- A wait for a turn inside an `iteration_rate` iteration never counts toward the queue's `max_wait`, which covers only the wait before the iteration starts.
+
+**Order and sharing.**
+
+- A request passes, in order, its `request_rate` load's turn (for an iteration step), its scenario's `max_request_rate`, then the file's. It asks for each turn only once it has passed the one before, so a scenario that its own limit holds back never books file-level turns it can't use yet, which would hold the other scenarios back.
+- At each level, turns go first come, first served, in the order requests ask. So scenarios share a file-level `max_request_rate` in proportion to their demand. There are no per-scenario shares.
+- A turn passed at one level counts as used there, even when a later level makes the request start later. So a scenario's `max_request_rate` below its `request_rate` load's `rate` holds the scenario to the limit.
+
+**A cancelled wait.** A wait cancelled after it took its turn, for example when a run is cancelled, doesn't give the turn back. This can only lower the rate, never raise it.
+
+**One rule.** No setting makes a limit strict or makes it a target: `max_request_rate` and a `request_rate` load's `rate` follow the same rules. A load's `rate` is also reported as its target against the rate achieved. `vush validate` accepts a `max_request_rate` below a load's `rate`.
 
 ## `thresholds`
 
