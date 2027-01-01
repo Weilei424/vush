@@ -11,9 +11,12 @@ pub enum RunnerError {
     NoScenario,
     /// The scenario's load isn't `closed_vus`, so a closed load can't run it.
     NotClosed,
+    /// The scenario's load isn't `iteration_rate`, so an arrival load can't
+    /// run it.
+    NotArrivals,
     /// A `max_request_rate` applies to the scenario, at file level or its
-    /// own, and no budget keeps to one until Phase 5, so a closed load
-    /// refuses to run it rather than run past it.
+    /// own, and no budget keeps to one until Phase 5, so a closed or an
+    /// arrival load refuses to run it rather than run past it.
     RequestRate,
 }
 
@@ -22,6 +25,7 @@ impl fmt::Display for RunnerError {
         match self {
             Self::NoScenario => f.write_str("the plan has no scenario at that index"),
             Self::NotClosed => f.write_str("the scenario's load isn't closed_vus"),
+            Self::NotArrivals => f.write_str("the scenario's load isn't iteration_rate"),
             Self::RequestRate => f.write_str(
                 "a max_request_rate applies to the scenario, and no budget can keep to it yet",
             ),
