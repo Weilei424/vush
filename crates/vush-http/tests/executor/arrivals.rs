@@ -59,6 +59,11 @@ fn arrivals_of(end: &RunEnd) -> ArrivalEnd {
 /// The server holds all eight requests until the eighth arrives, so only
 /// users that run at once pass: an arrival that waited for an earlier
 /// iteration would never be sent before its hop's `timeout`.
+///
+/// The arrivals are 125 ms apart, so each is well clear of the end. At
+/// `80/s` over `100ms`, the last would fall 12.5 ms before it: a late wake
+/// could make that one after the end, when no user starts, so it would wait
+/// for a held user and expire.
 #[tokio::test(flavor = "multi_thread")]
 async fn arrivals_dont_wait_for_iterations() {
     let addr = spawn_h1(after_arrivals(8)).await;
@@ -69,7 +74,7 @@ name: open
 http: {{ timeout: 5s }}
 scenarios:
   - name: together
-    load: {{ model: iteration_rate, rate: 80/s, duration: 100ms, max_vus: 8 }}
+    load: {{ model: iteration_rate, rate: 8/s, duration: 1s, max_vus: 8 }}
     steps:
       - request:
           method: GET
