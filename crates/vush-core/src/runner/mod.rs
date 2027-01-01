@@ -35,7 +35,9 @@ pub use arrivals::{ArrivalEnd, ArrivalLoad};
 pub use attempt::{AttemptResult, run_attempt};
 pub use build::RunnerError;
 pub use closed::{ClosedEnd, ClosedLoad, Spawn, Team, UserSinks};
-pub use coordinator::{Coordinator, CoordinatorError, HookRun, RunEnd, RunSinks, ScenarioEnd};
+pub use coordinator::{
+    Coordinator, CoordinatorError, HookRun, LoadEnd, RunEnd, RunSinks, ScenarioEnd,
+};
 pub use failure::StepFailure;
 pub use file::FileRunner;
 pub use inputs::{Iteration, Scopes, Stored, UserState, Variables, Vu};
