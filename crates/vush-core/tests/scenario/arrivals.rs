@@ -1,12 +1,15 @@
 //! The arrival scheduler, on the simulated runtime: when iterations start,
 //! which users take them, the queue, lateness, and the drain at the end.
 
+use std::pin::Pin;
 use std::sync::PoisonError;
 
 use vush_core::plan::{QueuePolicy, RateSchedule, Stage};
 use vush_core::runner::{Arrival, ArrivalEnd, ArrivalLoad, IterationSink, StepSink, UserSinks};
 
-use super::closed::{counted, ms, n, secs, team, team_in};
+use super::closed::{
+    DropsTasks, Kept, by_user, counted, ms, n, secs, short_hooks, team, team_in, unlocked,
+};
 use super::sim::Sim;
 use super::*;
 
@@ -104,13 +107,15 @@ enum Seen {
 /// Each sighting: the time since zero, the user number and what was seen.
 type Sightings = Vec<(Duration, u32, Seen)>;
 
-/// A recording [`UserSinks`], with the simulated time of each sighting.
+/// A recording [`UserSinks`], with the simulated time of each sighting. It
+/// can be told to panic as one user's first iteration ends.
 #[derive(Clone)]
 struct Log {
     sim: Sim,
     /// Time zero on the simulated clock.
     zero: Instant,
     seen: Arc<Mutex<Sightings>>,
+    panic_on: Option<u32>,
 }
 
 impl Log {
@@ -119,6 +124,7 @@ impl Log {
             sim: sim.clone(),
             zero: sim.now() - sim.elapsed(),
             seen: Arc::default(),
+            panic_on: None,
         }
     }
 
@@ -169,6 +175,9 @@ impl IterationSink for Ends {
 
     fn arrived(&mut self, vu: Vu, arrival: Arrival, end: IterationEnd) {
         let log = &self.log;
+        if log.panic_on == Some(self.id) && vu.iteration == 0 {
+            panic!("user {} panics as its first iteration ends", self.id);
+        }
         let handed = Seen::Handed {
             scheduled: log.since(arrival.scheduled),
             made: log.since(arrival.made),
@@ -208,7 +217,8 @@ struct Ran {
 /// Runs the only scenario, `found`, on `sim` to its return, with users
 /// logged into `log`. [`Sim::run`] runs the tasks on after that, so this
 /// checks that they left the clock and the log as they were, so no user ran
-/// after the run returned, and that no task panicked.
+/// after the run returned, and that no task panicked but the one `log` was
+/// told to make.
 fn run_open(sim: &Sim, log: &Log, found: Scenario) -> Ran {
     let load = ArrivalLoad::new(team(vec![found], 0, sim)).unwrap();
     let ran = sim.run(async {
@@ -221,7 +231,7 @@ fn run_open(sim: &Sim, log: &Log, found: Scenario) -> Ran {
     });
     assert_eq!(sim.elapsed(), ran.at, "users ran after the run returned");
     assert_eq!(log.seen(), ran.seen, "users ran after the run returned");
-    assert_eq!(sim.panics(), 0);
+    assert_eq!(sim.panics(), usize::from(log.panic_on.is_some()));
     ran
 }
 
@@ -244,6 +254,14 @@ fn handed(seen: &Sightings) -> Vec<(u32, Duration, Duration, Duration)> {
             } => Some((id, scheduled, made, started)),
             _ => None,
         })
+        .collect()
+}
+
+/// What was seen of number `id`, in order.
+fn of(seen: &Sightings, id: u32) -> Vec<(Duration, Seen)> {
+    seen.iter()
+        .filter(|(_, number, _)| *number == id)
+        .map(|&(at, _, what)| (at, what))
         .collect()
 }
 
@@ -671,4 +689,344 @@ fn the_load_future_is_send() {
     let load = ArrivalLoad::new(team(vec![found], 0, &sim)).unwrap();
     let future = load.run(&sim, Arc::new(Log::new(&sim)));
     is_send(&future);
+}
+
+/// `found`, whose users run `vu_setup` and `vu_teardown`.
+fn with_hooks(found: Scenario, vu_setup: Vec<Step>, vu_teardown: Vec<Step>) -> Scenario {
+    Scenario {
+        vu_setup,
+        vu_teardown,
+        ..found
+    }
+}
+
+#[test]
+fn a_failed_vu_setup_retires_its_place_and_another_user_covers_the_queue() {
+    // User 1's setup runs until its 1 s limit fails it. At 100 ms two
+    // arrivals are queued and one user is in vu_setup, so user 2 starts, and
+    // it takes every arrival, the first two late. Number 1 is retired, and
+    // no third user starts.
+    let load = arriving("10/s", secs(2), 2, 1_000, secs(2));
+    let found = short_hooks(with_hooks(
+        open(load, vec![wait(ms(50))]),
+        by_user(1, vec![wait(secs(5))], vec![]),
+        vec![],
+    ));
+    let ran = run_plain(found);
+    assert_eq!(
+        sightings(&ran.seen, Seen::Start),
+        [(ms(0), 1), (ms(100), 2)]
+    );
+    assert_eq!(
+        of(&ran.seen, 1),
+        [(Duration::ZERO, Seen::Start), (secs(1), Seen::End)]
+    );
+    let mut expected = vec![(2, ms(0), ms(0), ms(100)), (2, ms(100), ms(100), ms(150))];
+    expected.extend((2..20).map(|k| (2, ms(100 * k), ms(100 * k), ms(100 * k))));
+    assert_eq!(handed(&ran.seen), expected);
+    assert_eq!(
+        ran.end,
+        ArrivalEnd {
+            started: 20,
+            users: 2,
+            failed_setups: 1,
+            ..NOTHING
+        }
+    );
+    assert_eq!(ran.at, secs(2));
+    assert_conserved(&ran.end, 20);
+}
+
+#[test]
+fn every_place_retired_ends_the_load_with_no_users() {
+    // Both users' setups fail at their 1 s limits, at 1 s and 1.1 s. Then no
+    // arrival can ever start, so the load ends at once, not at 10 s: the 11
+    // queued arrivals and the 89 still to come count as no_users.
+    let load = arriving("10/s", secs(10), 2, 1_000, secs(5));
+    let found = short_hooks(with_hooks(
+        open(load, vec![wait(ms(10))]),
+        vec![wait(secs(5))],
+        vec![],
+    ));
+    let ran = run_plain(found);
+    assert_eq!(
+        sightings(&ran.seen, Seen::Start),
+        [(ms(0), 1), (ms(100), 2)]
+    );
+    assert_eq!(
+        sightings(&ran.seen, Seen::End),
+        [(secs(1), 1), (ms(1_100), 2)]
+    );
+    assert!(handed(&ran.seen).is_empty());
+    assert_eq!(ran.at, ms(1_100));
+    assert_eq!(
+        ran.end,
+        ArrivalEnd {
+            no_users: 100,
+            users: 2,
+            failed_setups: 2,
+            ..NOTHING
+        }
+    );
+    assert_conserved(&ran.end, 100);
+}
+
+#[test]
+fn queued_arrivals_no_user_can_take_after_the_end_count_as_no_users() {
+    // The queue of one holds the arrival at 0, and one user is in vu_setup
+    // for it, so no second user starts, and the nine after it are dropped.
+    // That user's setup fails at 1.5 s, past the end, when no user can start
+    // for the queued arrival.
+    let load = arriving("10/s", secs(1), 2, 1, secs(5));
+    let mut found = with_hooks(open(load, vec![wait(ms(10))]), vec![wait(secs(5))], vec![]);
+    found.limits.hook_timeout = ms(1_500);
+    let ran = run_plain(found);
+    assert_eq!(sightings(&ran.seen, Seen::Start), [(ms(0), 1)]);
+    assert_eq!(
+        of(&ran.seen, 1),
+        [(Duration::ZERO, Seen::Start), (ms(1_500), Seen::End)]
+    );
+    assert_eq!(ran.at, ms(1_500));
+    assert_eq!(
+        ran.end,
+        ArrivalEnd {
+            queue_full: 9,
+            no_users: 1,
+            users: 1,
+            failed_setups: 1,
+            ..NOTHING
+        }
+    );
+    assert_conserved(&ran.end, 10);
+}
+
+#[test]
+fn a_user_that_panics_retires_its_place() {
+    // User 1 panics at 150 ms, as its first iteration ends. The arrival at
+    // 200 ms finds user 2 busy, so a user starts for it, on number 3: number
+    // 1 isn't handed out again.
+    let sim = Sim::new();
+    let log = Log {
+        panic_on: Some(1),
+        ..Log::new(&sim)
+    };
+    let load = arriving("10/s", secs(1), 3, 1_000, secs(1));
+    let ran = run_open(&sim, &log, open(load, vec![wait(ms(150))]));
+    assert_eq!(
+        sightings(&ran.seen, Seen::Start),
+        [(ms(0), 1), (ms(100), 2), (ms(200), 3)]
+    );
+    assert_eq!(
+        of(&ran.seen, 1),
+        [(Duration::ZERO, Seen::Start), (ms(150), Seen::End)]
+    );
+    assert_eq!(
+        ran.end,
+        ArrivalEnd {
+            started: 10,
+            users: 3,
+            unfinished: 1,
+            ..NOTHING
+        }
+    );
+    assert_conserved(&ran.end, 10);
+}
+
+#[test]
+fn failing_logins_under_a_full_queue_still_add_up() {
+    // User 2's setup fails at 1 s while the queue of two is full. Users 1
+    // and 3 keep serving, before and after it, and every arrival is counted
+    // once.
+    let load = arriving("20/s", secs(2), 3, 2, ms(500));
+    let found = short_hooks(with_hooks(
+        open(load, vec![wait(ms(300))]),
+        by_user(2, vec![wait(secs(5))], vec![]),
+        vec![],
+    ));
+    let ran = run_plain(found);
+    assert_eq!(ran.end.failed_setups, 1);
+    assert_eq!(ran.end.users, 3);
+    assert!(ran.end.queue_full > 0, "{:?}", ran.end);
+    let served = handed(&ran.seen);
+    assert!(served.iter().all(|&(id, ..)| id != 2), "{served:?}");
+    assert!(
+        served.iter().any(|&(_, _, _, started)| started > secs(1)),
+        "{served:?}"
+    );
+    assert_conserved(&ran.end, 40);
+}
+
+#[test]
+fn a_failed_vu_teardown_counts() {
+    // The user is stopped at the end, and its teardown fails at its 1 s
+    // limit.
+    let load = arriving("10/s", secs(1), 1, 1_000, secs(1));
+    let found = short_hooks(with_hooks(
+        open(load, vec![wait(ms(10))]),
+        vec![],
+        vec![wait(secs(5))],
+    ));
+    let ran = run_plain(found);
+    assert_eq!(sightings(&ran.seen, Seen::End), [(secs(2), 1)]);
+    assert_eq!(ran.at, secs(2));
+    assert_eq!(
+        ran.end,
+        ArrivalEnd {
+            started: 10,
+            users: 1,
+            failed_teardowns: 1,
+            ..NOTHING
+        }
+    );
+}
+
+#[test]
+fn dropping_the_run_stops_every_user() {
+    // The run is dropped at 500 ms, with its three users busy. Each
+    // finishes its iteration, runs its 100 ms teardown, and ends.
+    let sim = Sim::new();
+    let log = Log::new(&sim);
+    let load = arriving("10/s", secs(10), 5, 1_000, secs(1));
+    let found = with_hooks(open(load, vec![wait(ms(300))]), vec![], vec![wait(ms(100))]);
+    let load = ArrivalLoad::new(team(vec![found], 0, &sim)).unwrap();
+    let end = sim.run_until(load.run(&sim, Arc::new(log.clone())), ms(500));
+    assert_eq!(end, None);
+    assert_eq!(sim.panics(), 0);
+    assert_eq!(sim.elapsed(), ms(800));
+    let seen = log.seen();
+    let handed_at = |at: u64| Seen::Handed {
+        scheduled: ms(at),
+        made: ms(at),
+        started: ms(at),
+    };
+    let lives = [
+        (1, [0, 300], [ms(300), ms(600)], ms(700)),
+        (2, [100, 400], [ms(400), ms(700)], ms(800)),
+    ];
+    for (id, arrivals, ends, end) in lives {
+        assert_eq!(
+            of(&seen, id),
+            [
+                (ms(arrivals[0]), Seen::Start),
+                (ends[0], handed_at(arrivals[0])),
+                (ends[0], Seen::Iteration(0)),
+                (ends[1], handed_at(arrivals[1])),
+                (ends[1], Seen::Iteration(1)),
+                (end, Seen::End),
+            ],
+            "user {id}"
+        );
+    }
+    assert_eq!(
+        of(&seen, 3),
+        [
+            (ms(200), Seen::Start),
+            (ms(500), handed_at(200)),
+            (ms(500), Seen::Iteration(0)),
+            (ms(600), Seen::End),
+        ]
+    );
+    assert_eq!(
+        sightings(&seen, Seen::End),
+        [(ms(600), 3), (ms(700), 1), (ms(800), 2)]
+    );
+}
+
+#[test]
+fn dropping_the_run_during_vu_setup_runs_no_iteration() {
+    // With a queue of one, only user 1 starts, at 0, and the run is dropped
+    // at 500 ms while its setup runs. It finishes the setup at 1 s, takes no
+    // arrival, and runs its teardown.
+    let sim = Sim::new();
+    let log = Log::new(&sim);
+    let load = arriving("10/s", secs(10), 3, 1, secs(5));
+    let found = with_hooks(
+        open(load, vec![wait(ms(10))]),
+        vec![wait(secs(1))],
+        vec![wait(ms(100))],
+    );
+    let load = ArrivalLoad::new(team(vec![found], 0, &sim)).unwrap();
+    // It returns only once no task is left.
+    let end = sim.run_until(load.run(&sim, Arc::new(log.clone())), ms(500));
+    assert_eq!(end, None);
+    assert_eq!(sim.panics(), 0);
+    assert_eq!(sim.elapsed(), ms(1_100));
+    assert_eq!(
+        log.seen(),
+        [(Duration::ZERO, 1, Seen::Start), (ms(1_100), 1, Seen::End)]
+    );
+}
+
+/// A run of two users on `sim`, whose tasks `kept` keeps unrun, last polled
+/// at its end with a [`DropsTasks`] waker. Every arrival is made by then and
+/// the run waits with no sleep, so it holds the only copy of that waker: a
+/// sleep on the simulated clock would keep one, and drop it under the
+/// clock's lock, which the users' sinks take as they drop.
+fn started<'a>(sim: &Sim, kept: &'a Kept) -> Pin<Box<impl Future<Output = ArrivalEnd> + 'a>> {
+    let load = arriving("10/s", secs(1), 2, 1_000, secs(1));
+    let found = open(load, vec![wait(ms(10))]);
+    let load = ArrivalLoad::new(team(vec![found], 0, sim)).unwrap();
+    let mut run = Box::pin(load.run(kept, Arc::new(Log::new(sim))));
+    let waker = Waker::from(Arc::new(Wakes::default()));
+    let mut context = Context::from_waker(&waker);
+    // At time zero, user 1 starts for the first arrival.
+    assert!(run.as_mut().poll(&mut context).is_pending());
+    assert_eq!(kept.0.lock().unwrap().len(), 1);
+    // At 100 ms two arrivals are queued and one user is in vu_setup, so
+    // user 2 starts.
+    sim.advance(ms(100));
+    assert!(run.as_mut().poll(&mut context).is_pending());
+    assert_eq!(kept.0.lock().unwrap().len(), 2);
+    // At the end the other eight arrivals are queued, and no user starts.
+    sim.advance(ms(900));
+    let dropping = Waker::from(Arc::new(DropsTasks(Arc::clone(&kept.0))));
+    assert!(
+        run.as_mut()
+            .poll(&mut Context::from_waker(&dropping))
+            .is_pending()
+    );
+    assert_eq!(kept.0.lock().unwrap().len(), 2);
+    run
+}
+
+#[test]
+fn a_waker_that_ends_users_as_it_drops_is_dropped_unlocked() {
+    unlocked(|| {
+        let sim = Sim::new();
+        let kept = Kept::default();
+        let mut run = started(&sim, &kept);
+        // The next poll's waker takes the kept one's place, and dropping
+        // that drops both users' tasks unrun.
+        let wakes = Arc::new(Wakes::default());
+        let waker = Waker::from(Arc::clone(&wakes));
+        let mut context = Context::from_waker(&waker);
+        assert!(run.as_mut().poll(&mut context).is_pending());
+        assert!(kept.0.lock().unwrap().is_empty());
+        assert_eq!(wakes.0.load(Ordering::SeqCst), 1);
+        let Poll::Ready(end) = run.as_mut().poll(&mut context) else {
+            panic!("the run returns once both places are retired");
+        };
+        assert_eq!(
+            end,
+            ArrivalEnd {
+                no_users: 10,
+                users: 2,
+                unfinished: 2,
+                ..NOTHING
+            }
+        );
+    });
+}
+
+#[test]
+fn cancelling_a_run_drops_its_waker_unlocked() {
+    unlocked(|| {
+        let sim = Sim::new();
+        let kept = Kept::default();
+        let run = started(&sim, &kept);
+        // Dropping the run drops the waker it kept, and that drops both
+        // users' tasks, whose guards take the run's lock.
+        drop(run);
+        assert!(kept.0.lock().unwrap().is_empty());
+    });
 }
