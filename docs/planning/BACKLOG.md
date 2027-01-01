@@ -793,7 +793,15 @@
   - [x] `ARCHITECTURE_NOTES.md` §4.2 records the decisions in place of "do not pretend these are resolved".
   - [x] P5.3 and P5.6 carry what each builds from the rules, and the Phase 5 line under "Known architectural questions" records what was decided.
   - Final review fixes: the architecture notes' other open rate questions (§4.1's request start, §4.6's retry accounting, two rows of §7) now record the decisions. The `request_rate` end rule covers only an iteration's requests: a running `vu_setup` finishes under P4.4's rule, and a step waiting out its `backoff` stops at the end. P5.3's carry-forwards also name `run_step`'s time bound and every request refused its turn, a retry or a redirect hop included.
-- [ ] P5.2 Implement fixed/ramping scenario-iteration arrival, independent of completion.
+- [ ] P5.2 Implement fixed/ramping scenario-iteration arrival, independent of completion, with its queue and drain. (design approved 2027-01-01)
+  - Decisions: P5.2 builds the whole `iteration_rate` model, P5.4's queue, drop-newest, expiry and counts, and emptying the queue at the end from P5.6, so nothing runs under a rule the schema doesn't state (the user's call, A). Users are created on demand, up to `max_vus`, while fewer are in `vu_setup` than arrivals are queued, and kept and reused until the end (the user's call, A). `max_wait` counts from when the scheduler makes an arrival, never its lateness, which is recorded apart as scheduled against made (the user's call, B). Arrival k comes when the area under the rate passes k − 1, P5.1's rule, exact to the nanosecond and never early. The lowest idle user takes each arrival; freed users take queued arrivals before new ones are made. No user starts at or after the end; queued arrivals drain after it, and idle users then stop. A load whose every place is retired ends then. Every arrival counts once: started, `queue_full`, `expired_before_start` or `no_users`. A new scheduler beside `ClosedLoad` alone holds the queue, the idle users and the counts (the user's call, approach 1). The coordinator runs `iteration_rate` and still refuses `request_rate` and every `max_request_rate` until P5.3.
+  - Spec: `docs/superpowers/specs/2027-01-01-phase-5-2-iteration-arrival-design.md` · Plan: `docs/superpowers/plans/2027-01-01-phase-5-2-iteration-arrival.md` (local only).
+  - [ ] `vush_core::runner::Schedule` gives exact arrival times from a rate schedule, with 256-bit integer arithmetic, for every `u64` rate, unit and stage.
+  - [ ] `ArrivalLoad` runs arrivals, users on demand, the queue, expiry, lateness and the drain, at most 1,024 handouts and starts per poll, with each iteration's scheduled, made and start times reaching its sink.
+  - [ ] Failed `vu_setup`s retire their places, every place retired ends the load, and cancelling stops every user with no waker code under a lock.
+  - [ ] The coordinator runs `iteration_rate` scenarios, with `ScenarioEnd` holding either load's end and `request_rate` refused by name (breaking changes marked `!`).
+  - [ ] Wire tests show arrivals that don't wait for iterations, reused users keeping their own cookies, and arrivals made in order on tokio's timer.
+  - [ ] `docs/config-schema.md`, `ARCHITECTURE_NOTES.md` and this file state the rules; P5.4 closes as folded in.
 - [ ] P5.3 Implement request-start pacing; report target vs achieved rate and scheduler lateness.
   - Decide a rate ceiling from measurements. P1.3 sets none, so until then rate arithmetic must not overflow for any `u64` rate. Durations are capped at `720h`.
   - From P5.1: build the turns, the file and scenario `max_request_rate` and the `request_rate` model by the rules in `docs/config-schema.md`'s Pacing section, under every load model. Lift both Phase 4 refusals (see P5.1), with a test at each level that the rate is kept, in a commit marked `!`.
@@ -803,6 +811,7 @@
   - From P5.1: record each request's turn and its start, so wait and lateness can be reported, and each `request_rate` load's target and achieved counts.
   - From P5.1: update the schema's "How long a run lasts" for a `request_rate` load, whose users end with the requests already out and a `vu_teardown` after its end.
 - [ ] P5.4 Implement bounded queue/active budget, drop-newest overload, configurable expiry and detailed reason counters.
+  - Folded into P5.2 (2027-01-01, the user's call): `iteration_rate`'s queue, drops, expiry and counts are built there, and this item closes with it.
 - [ ] P5.5 Implement sampled bounded drop-event sink with separate event-loss counter; **no automatic replay**.
 - [ ] P5.6 Stop arrivals on deadline, drain accepted non-expired queue, finish/timeout in-flight work, run teardown.
   - From P3.5: decide how a stop signal cuts a hook run short. A cancelled run keeps the values it already wrote, so its teardown can still use them.
