@@ -738,6 +738,38 @@ fn a_failed_vu_setup_retires_its_place_and_another_user_covers_the_queue() {
 }
 
 #[test]
+fn a_failed_vu_setup_with_queued_arrivals_starts_a_replacement() {
+    // The queue of one holds the arrival at 0 while user 1 is in vu_setup
+    // for it, so the nine after it are dropped. User 1's setup fails at 1 s
+    // and leaves that arrival uncovered, so user 2 starts on the free place
+    // and takes it. The arrival at 1 s finds the queue full too.
+    let load = arriving("10/s", secs(2), 2, 1, secs(5));
+    let found = short_hooks(with_hooks(
+        open(load, vec![wait(ms(10))]),
+        by_user(1, vec![wait(secs(5))], vec![]),
+        vec![],
+    ));
+    let ran = run_plain(found);
+    assert_eq!(
+        sightings(&ran.seen, Seen::Start),
+        [(ms(0), 1), (secs(1), 2)]
+    );
+    assert_eq!(handed(&ran.seen)[0], (2, ms(0), ms(0), secs(1)));
+    assert_eq!(
+        ran.end,
+        ArrivalEnd {
+            started: 10,
+            queue_full: 10,
+            users: 2,
+            failed_setups: 1,
+            ..NOTHING
+        }
+    );
+    assert_eq!(ran.at, secs(2));
+    assert_conserved(&ran.end, 20);
+}
+
+#[test]
 fn every_place_retired_ends_the_load_with_no_users() {
     // Both users' setups fail at their 1 s limits, at 1 s and 1.1 s. Then no
     // arrival can ever start, so the load ends at once, not at 10 s: the 11
@@ -830,6 +862,32 @@ fn a_user_that_panics_retires_its_place() {
         }
     );
     assert_conserved(&ran.end, 10);
+}
+
+#[test]
+fn an_unfinished_user_retiring_the_last_place_ends_the_run_at_once() {
+    // The only user panics at 150 ms, as its first iteration ends, and so
+    // retires the only place. The run ends then, not at 10 s: the arrival
+    // queued at 100 ms and the 98 still to come count as no_users.
+    let sim = Sim::new();
+    let log = Log {
+        panic_on: Some(1),
+        ..Log::new(&sim)
+    };
+    let load = arriving("10/s", secs(10), 1, 1_000, secs(5));
+    let ran = run_open(&sim, &log, open(load, vec![wait(ms(150))]));
+    assert_eq!(ran.at, ms(150));
+    assert_eq!(
+        ran.end,
+        ArrivalEnd {
+            started: 1,
+            no_users: 99,
+            users: 1,
+            unfinished: 1,
+            ..NOTHING
+        }
+    );
+    assert_conserved(&ran.end, 100);
 }
 
 #[test]
