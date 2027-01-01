@@ -3,6 +3,7 @@
 use std::fmt;
 use std::num::{NonZeroU32, NonZeroU64};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
 
 use super::inputs::{Iteration, Scopes, UserState, Vu};
 use super::report::{HookEnd, IterationEnd, StepSink};
@@ -47,16 +48,40 @@ impl<F: Fn() -> bool> Stop for F {
     }
 }
 
+/// The times of the arrival an iteration of an `iteration_rate` load ran
+/// for, on the load's clock. Lateness is `made − scheduled`, and the wait
+/// for a user `started − made`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Arrival {
+    /// When the schedule has the arrival.
+    pub scheduled: Instant,
+    /// When the scheduler made it: the clock reading of the wake that found
+    /// it due.
+    pub made: Instant,
+    /// When its user started the iteration, read by the user's task as the
+    /// iteration began.
+    pub started: Instant,
+}
+
 /// Where a user's loop tells how each iteration ended.
 ///
 /// The loop calls it synchronously, once for each iteration that ended, before
-/// the next one starts. A sink must not wait or block: it aggregates in
-/// memory, or hands endings on without waiting. It returns nothing, so it
-/// changes the run only through what it shares with the caller, such as a
-/// [`Stop`].
+/// the next one starts: [`ended`](Self::ended) under a closed load, and
+/// [`arrived`](Self::arrived) under an `iteration_rate` one. A sink must not
+/// wait or block: it aggregates in memory, or hands endings on without
+/// waiting. It returns nothing, so it changes the run only through what it
+/// shares with the caller, such as a [`Stop`].
 pub trait IterationSink {
     /// Takes the ending of the iteration that ran as `vu`.
     fn ended(&mut self, vu: Vu, end: IterationEnd);
+
+    /// Takes the ending of the iteration that ran as `vu` for `arrival`.
+    /// By default it calls [`ended`](Self::ended) and drops the times, so a
+    /// sink that needs no times implements only that.
+    fn arrived(&mut self, vu: Vu, arrival: Arrival, end: IterationEnd) {
+        let _ = arrival;
+        self.ended(vu, end);
+    }
 }
 
 /// A closure is a sink.
