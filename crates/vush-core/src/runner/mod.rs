@@ -15,6 +15,7 @@ mod extract;
 mod failure;
 mod file;
 mod hook;
+mod inbox;
 mod inputs;
 mod join;
 mod levels;
