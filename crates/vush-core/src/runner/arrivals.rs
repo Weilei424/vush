@@ -44,7 +44,8 @@ pub struct ArrivalEnd {
     pub expired_before_start: u64,
     /// Arrivals that no user was left to take: those queued or still to be
     /// made once every place of the block was retired, or once the end had
-    /// passed and every user had ended.
+    /// passed and every user had ended. Queued ones already past `max_wait`
+    /// then count as `expired_before_start` first.
     pub no_users: u64,
     /// How many users started.
     pub users: u64,
@@ -129,8 +130,9 @@ pub struct ArrivalEnd {
 ///   too. Any other user gives its number back as it ends, which only
 ///   happens once no user can start. Once every place of the block is
 ///   retired, no arrival can ever start, so the run returns at that wake,
-///   without waiting for the end, and counts every queued arrival and every
-///   arrival the schedule still has before the end as `no_users`.
+///   without waiting for the end. It counts the queued arrivals already past
+///   `max_wait` as `expired_before_start` first, then the other queued ones
+///   and every arrival the schedule still has before the end as `no_users`.
 /// - **The end and the drain.** No arrival is scheduled at or after the
 ///   end, but one scheduled before it and made at or after it, by a late
 ///   wake or after a yield, is made as usual. No user starts once the run's
@@ -440,15 +442,15 @@ impl<'a, E: HttpExecutor, T: Timer> Run<'a, E, T> {
     /// Drops every queued arrival whose `max_wait` ended before `now`. They
     /// are queued in the order they were made, so they are at the head.
     fn expire(&mut self, now: Instant) {
-        while let Some(head) = self.queue.front() {
+        // `made` never falls along the queue, so the expired entries are a prefix.
+        let expired = self.queue.partition_point(|work| {
             // A limit too far to add to the clock never passes.
-            let limit = head.made.checked_add(self.max_wait);
-            if !limit.is_some_and(|limit| limit < now) {
-                break;
-            }
-            self.queue.pop_front();
-            self.counts.expired_before_start = self.counts.expired_before_start.saturating_add(1);
-        }
+            let limit = work.made.checked_add(self.max_wait);
+            limit.is_some_and(|limit| limit < now)
+        });
+        self.queue.drain(..expired);
+        let expired = u64::try_from(expired).unwrap_or(u64::MAX);
+        self.counts.expired_before_start = self.counts.expired_before_start.saturating_add(expired);
     }
 
     /// Hands the oldest queued arrivals to the idle users, lowest number
