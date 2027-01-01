@@ -26,11 +26,13 @@ use crate::protocol::http::HttpExecutor;
 /// were in. Under the coordinator, the count is the run's (see [`Starts`]).
 const STARTS_PER_YIELD: u64 = 1_024;
 
-/// The users started in a run's current poll, by every scheduler of the run.
-/// The coordinator sets it to 0 as each of its polls begins, and each
-/// scheduler only adds to it, so one poll of the run starts at most
-/// [`STARTS_PER_YIELD`] users, however many scenarios start users at once.
-/// It is atomic so that the run's future, which holds it, is `Send`.
+/// What a run's current poll has counted, by every scheduler of the run:
+/// each user started, each arrival queued and each arrival handed to a user
+/// (see [`ArrivalLoad`](super::ArrivalLoad)). The coordinator sets it to 0
+/// as each of its polls begins, and each scheduler only adds to it, so one
+/// poll of the run counts at most [`STARTS_PER_YIELD`], however many
+/// scenarios start users at once. It is atomic so that the run's future,
+/// which holds it, is `Send`.
 #[derive(Default)]
 pub(super) struct Starts(AtomicU64);
 
@@ -40,13 +42,13 @@ impl Starts {
         self.0.store(0, Ordering::Relaxed);
     }
 
-    /// Counts one start.
+    /// Counts one: a user started, or an arrival queued or handed out.
     pub(super) fn add(&self) {
         self.0.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Whether the count has reached [`STARTS_PER_YIELD`], so the next start
-    /// must wait for a later poll.
+    /// Whether the count has reached [`STARTS_PER_YIELD`], so whatever would
+    /// count next must wait for a later poll.
     pub(super) fn full(&self) -> bool {
         self.0.load(Ordering::Relaxed) >= STARTS_PER_YIELD
     }
