@@ -809,7 +809,7 @@
   - From P5.1: turns are whole nanoseconds and never come early, even by rounding, and no `u64` rate overflows the arithmetic.
   - From P5.1: decide how a request refused its turn, at a hard limit or at the end, is recorded: a step's first request, a retry, or a redirect hop in the middle of an attempt. None may be reported as `timeout`, which the attempt loop records today when time runs out before the next hop (the schema's `timeout` row). Add the iteration ending for a stop at a `request_rate` load's end, a breaking enum change marked `!`.
   - From P5.1: record each request's turn and its start, so wait and lateness can be reported, and each `request_rate` load's target and achieved counts.
-  - From P5.2: build `request_rate` turns from `Schedule`, and lift the coordinator's `RequestRateLoad` refusal in a commit marked `!`.
+  - From P5.2: build `request_rate` turns from `Schedule`, and lift the coordinator's `RequestRateLoad` refusal in a commit marked `!`. The coordinator's load dispatch (`coordinator.rs`) is an `if`/`else`, so lifting the refusal alone would send a `request_rate` load into `ArrivalLoad::new(..).expect(..)`: make it a `match` with a real `request_rate` arm.
   - From P5.1: update the schema's "How long a run lasts" for a `request_rate` load, whose users end with the requests already out and a `vu_teardown` after its end.
 - [x] P5.4 Implement bounded queue/active budget, drop-newest overload, configurable expiry and detailed reason counters. (folded into P5.2, finished 2027-01-01)
   - Folded into P5.2 (2027-01-01, the user's call): `iteration_rate`'s queue, drops, expiry and counts are built there, and this item closed with it.
