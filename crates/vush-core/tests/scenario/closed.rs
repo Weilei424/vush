@@ -764,6 +764,104 @@ fn a_ramp_through_zero_starts_from_the_first_number() {
     }
 }
 
+/// An executor whose session counts the requests sent on it. It answers
+/// every request at once with a `200` that has an `X-Token`, and records
+/// each request's URL with the count its session had then.
+#[derive(Default)]
+struct Sessions(Mutex<Vec<(String, u32)>>);
+
+impl HttpExecutor for Sessions {
+    type Session = u32;
+
+    fn new_session(&self) -> u32 {
+        0
+    }
+
+    async fn send(&self, session: &mut u32, request: &HttpRequest, _deadline: Instant) -> HttpHop {
+        let url = match &request.url {
+            RequestUrl::Absolute(url) => url.clone(),
+            RequestUrl::Joined { path, .. } => path.clone(),
+        };
+        self.0.lock().unwrap().push((url, *session));
+        *session += 1;
+        let Reply::Hop(hop) = answer(200, &[("X-Token", "t")], "") else {
+            panic!("an answer is a hop");
+        };
+        hop
+    }
+
+    fn follow(
+        &self,
+        _request: &HttpRequest,
+        _response: &HttpResponse,
+    ) -> Result<Option<HttpRequest>, Failure> {
+        Ok(None)
+    }
+}
+
+#[test]
+fn a_user_that_takes_a_left_number_starts_afresh() {
+    // The level falls to 0 at 1 s and rises to 2 at 2 s, so numbers 1 and 2
+    // are each handed out twice. A user's `vu_setup` logs in only if it has
+    // no token yet, and its login is its session's first request.
+    let stages = [
+        (2, secs(1)),
+        (0, Duration::ZERO),
+        (0, secs(1)),
+        (2, Duration::ZERO),
+        (2, secs(1)),
+    ];
+    let mut found = closed("s0", ramp(2, &stages), vec![get("/a"), wait(ms(300))]);
+    found.vu_setup = vec![Step::If(IfStep {
+        when: Condition::Compare {
+            var: VarRef::Vu("token".to_owned()),
+            op: Comparison::Exists(true),
+        },
+        then: vec![get("/carried")],
+        otherwise: vec![takes(get("/login"), "token", "X-Token")],
+    })];
+    let sim = Sim::new();
+    let sessions = Arc::new(Sessions::default());
+    let team = Team {
+        runner: Arc::new(ScenarioRunner::new(plan(None, vec![found]), 0).unwrap()),
+        executor: Arc::clone(&sessions),
+        timer: Arc::new(sim.clone()),
+        env: Arc::default(),
+        global: Arc::default(),
+        scenario: Arc::default(),
+    };
+    let log = Log::new(&sim);
+    let load = ClosedLoad::new(team).unwrap();
+    let ran = run_to_return(&sim, &log, load.run(&sim, Arc::new(log.clone())));
+    check_numbers(&ran.seen, 1, 2);
+    assert_eq!(
+        ran.end,
+        ClosedEnd {
+            unfinished: 0,
+            failed_setups: 0,
+            failed_teardowns: 0
+        }
+    );
+    let zero = Duration::ZERO;
+    assert_eq!(
+        starts(&ran.seen),
+        [(zero, 1), (zero, 2), (secs(2), 1), (secs(2), 2)]
+    );
+    // All four users logged in, each as its session's first request, and
+    // none found a token left by the user before it.
+    let sent = sessions.0.lock().unwrap().clone();
+    let logins: Vec<_> = sent
+        .iter()
+        .filter(|(url, _)| url.ends_with("/login"))
+        .collect();
+    assert_eq!(logins.len(), 4, "{sent:?}");
+    assert!(logins.iter().all(|(_, count)| *count == 0), "{sent:?}");
+    assert!(
+        sent.iter().all(|(url, _)| !url.ends_with("/carried")),
+        "{sent:?}"
+    );
+}
+
 #[test]
 fn a_later_scenarios_ramp_uses_its_own_block() {
     let stages = [(2, secs(1)), (1, Duration::ZERO), (1, secs(5))];
