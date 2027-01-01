@@ -5,8 +5,10 @@
 //! most once, in the order they woke. A wake during the poll queues its
 //! future for the next poll, unless it is queued already. The poll ends right
 //! after a future that woke itself during its own poll, so a yield is never
-//! undone. A hook yields every 16 started steps and a closed scheduler every
-//! 1,024 starts, and both yield by waking themselves. A join that drained its
+//! undone. A hook yields before a step once the steps it has started are a
+//! positive multiple of 16, so one of exactly 16 steps never yields, and a
+//! closed scheduler yields after every 1,024 starts. Both yield by waking
+//! themselves. A join that drained its
 //! queue would poll a yielding future again at once.
 //!
 //! The join alone doesn't bound how much one poll of the run does. A woken
@@ -31,10 +33,11 @@
 //!
 //! Only the join owns the queue. Each future's waker points at it weakly,
 //! so a caller's waker that holds one of them makes no cycle, and the
-//! caller's waker drops with the join. A wake that began before the join
-//! dropped, on another thread, keeps the queue until it returns, and may
-//! still wake the caller's waker once. A wake that begins after the queue
-//! is gone does nothing.
+//! caller's waker drops with the join, or later while wakes on other
+//! threads hold the queue. Each wake that reaches the queue holds it until
+//! it returns, and queues its future and wakes the caller's waker as usual,
+//! so wakes that overlap the join's drop keep the queue until the last of
+//! them returns. A wake that begins after the queue is gone does nothing.
 
 use std::collections::VecDeque;
 use std::mem;
@@ -204,9 +207,9 @@ impl Wake for Slot {
     /// the join's latest waker, after the lock is let go. Its copy is the
     /// `Arc`'s, so neither the copy nor its drop runs the waker's code under
     /// the lock. Its upgraded `Arc` keeps the queue while it runs, so a wake
-    /// under way as the join drops still queues the future and wakes the
-    /// caller's waker, and the queue drops as it returns. A wake that
-    /// starts after the queue has dropped does nothing.
+    /// that reaches the queue as the join drops still queues the future and
+    /// wakes the caller's waker. The queue drops as the last such wake
+    /// returns, and a wake that starts after that does nothing.
     fn wake_by_ref(self: &Arc<Self>) {
         let Some(woken) = self.woken.upgrade() else {
             return;
