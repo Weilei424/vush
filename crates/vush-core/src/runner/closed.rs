@@ -44,13 +44,13 @@ impl Starts {
     }
 
     /// Counts one start.
-    fn add(&self) {
+    pub(super) fn add(&self) {
         self.0.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Whether the count has reached [`STARTS_PER_YIELD`], so the next start
     /// must wait for a later poll.
-    fn full(&self) -> bool {
+    pub(super) fn full(&self) -> bool {
         self.0.load(Ordering::Relaxed) >= STARTS_PER_YIELD
     }
 }
