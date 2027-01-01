@@ -15,7 +15,7 @@ pub enum RunnerError {
     /// run it.
     NotArrivals,
     /// A `max_request_rate` applies to the scenario, at file level or its
-    /// own, and no budget keeps to one until Phase 5, so a closed or an
+    /// own, and no budget keeps to one until P5.3, so a closed or an
     /// arrival load refuses to run it rather than run past it.
     RequestRate,
 }
