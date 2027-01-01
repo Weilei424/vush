@@ -80,8 +80,13 @@ fn by_user(id: i64, then: Vec<Step>, otherwise: Vec<Step>) -> Vec<Step> {
 /// What a team on `sim` shares for scenario `index` of a plan of
 /// `scenarios`, with the scripted executor and empty values.
 fn team(scenarios: Vec<Scenario>, index: usize, sim: &Sim) -> Team<Fake, Sim> {
+    team_in(plan(None, scenarios), index, sim)
+}
+
+/// The same, for scenario `index` of `plan`.
+fn team_in(plan: Arc<WorkloadPlan>, index: usize, sim: &Sim) -> Team<Fake, Sim> {
     Team {
-        runner: Arc::new(ScenarioRunner::new(plan(None, scenarios), index).unwrap()),
+        runner: Arc::new(ScenarioRunner::new(plan, index).unwrap()),
         executor: Arc::new(Fake::new(vec![])),
         timer: Arc::new(sim.clone()),
         env: Arc::default(),
@@ -815,6 +820,26 @@ fn a_load_that_isnt_closed_is_refused() {
     assert_eq!(
         RunnerError::NotClosed.to_string(),
         "the scenario's load isn't closed_vus"
+    );
+}
+
+#[test]
+fn a_request_rate_is_refused_at_either_level() {
+    let sim = Sim::new();
+    let rate = || Some("1/s".parse().unwrap());
+    let load = counted(1, 3);
+    let mut file = draft(None, vec![closed("s0", load.clone(), vec![get("/a")])]);
+    file.max_request_rate = rate();
+    let mut own = draft(None, vec![closed("s0", load, vec![get("/a")])]);
+    own.scenarios[0].max_request_rate = rate();
+    for found in [file, own] {
+        let plan = Arc::new(WorkloadPlan::new(found).unwrap());
+        let refused = ClosedLoad::new(team_in(plan, 0, &sim)).err();
+        assert_eq!(refused, Some(RunnerError::RequestRate));
+    }
+    assert_eq!(
+        RunnerError::RequestRate.to_string(),
+        "a max_request_rate applies to the scenario, and no budget can keep to it yet"
     );
 }
 
