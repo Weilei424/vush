@@ -31,7 +31,10 @@
 //!
 //! Only the join owns the queue. Each future's waker points at it weakly,
 //! so a caller's waker that holds one of them makes no cycle, and the
-//! caller's waker drops with the join; a wake after that does nothing.
+//! caller's waker drops with the join. A wake that began before the join
+//! dropped, on another thread, keeps the queue until it returns, and may
+//! still wake the caller's waker once. A wake that begins after the queue
+//! is gone does nothing.
 
 use std::collections::VecDeque;
 use std::mem;
@@ -200,7 +203,10 @@ impl Wake for Slot {
     /// Queues the future unless it is queued already, and only then wakes
     /// the join's latest waker, after the lock is let go. Its copy is the
     /// `Arc`'s, so neither the copy nor its drop runs the waker's code under
-    /// the lock. A wake after the join has dropped does nothing.
+    /// the lock. Its upgraded `Arc` keeps the queue while it runs, so a wake
+    /// under way as the join drops still queues the future and wakes the
+    /// caller's waker, and the queue drops as it returns. A wake that
+    /// starts after the queue has dropped does nothing.
     fn wake_by_ref(self: &Arc<Self>) {
         let Some(woken) = self.woken.upgrade() else {
             return;
