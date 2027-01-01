@@ -2,17 +2,14 @@
 //! a task of its own that a spawner the caller supplies starts.
 
 use std::collections::BTreeMap;
-use std::future::poll_fn;
-use std::mem;
 use std::num::{NonZeroU32, NonZeroU64};
-use std::pin::pin;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::task::{Poll, Waker};
 use std::thread;
 use std::time::Instant;
 
 use super::build::RunnerError;
+use super::inbox::{Ending, Inbox};
 use super::inputs::{Scopes, Variables};
 use super::levels::Levels;
 use super::numbers::UserNumbers;
@@ -83,6 +80,23 @@ pub struct Team<E: HttpExecutor, T: Timer> {
     pub global: Arc<Variables>,
     /// The `scenario.` values.
     pub scenario: Arc<Variables>,
+}
+
+impl<E: HttpExecutor, T: Timer> Team<E, T> {
+    /// What the team's users share, borrowed from it, as each user's task
+    /// builds it.
+    pub(super) fn shared(&self) -> Shared<'_, E, T> {
+        Shared {
+            runner: &self.runner,
+            executor: &*self.executor,
+            timer: &*self.timer,
+            scopes: Scopes {
+                env: &self.env,
+                global: &self.global,
+                scenario: &self.scenario,
+            },
+        }
+    }
 }
 
 /// Hands each user its own sinks.
@@ -325,7 +339,7 @@ impl<E: HttpExecutor, T: Timer> ClosedLoad<E, T> {
         let own = Starts::default();
         let starts = shared.unwrap_or(&own);
         loop {
-            mem::swap(&mut ended, &mut signals.ended().users);
+            signals.ended.swap(&mut ended);
             for ending in ended.drain(..) {
                 roster.ended(ending, &mut numbers);
             }
@@ -373,12 +387,7 @@ impl<E: HttpExecutor, T: Timer> ClosedLoad<E, T> {
                         steps,
                         ends,
                         guard: Guard {
-                            ending: Ending {
-                                id,
-                                returned: false,
-                                setup_failed: false,
-                                teardown_failed: false,
-                            },
+                            ending: Ending::new(id),
                             signals: Arc::clone(&signals),
                         },
                     };
@@ -400,38 +409,12 @@ impl<E: HttpExecutor, T: Timer> ClosedLoad<E, T> {
                 };
             }
             let wake = next.into_iter().chain(end.filter(|&end| now < end)).min();
-            wait(&signals, wake.map(|at| team.timer.sleep_until(at))).await;
+            // Waits until a user's task ends, or until the next level change
+            // or the end when there is one.
+            let sleep = wake.map(|at| team.timer.sleep_until(at));
+            signals.ended.wait(sleep).await;
         }
     }
-}
-
-/// Waits until a user's task ends, or until `sleep` completes when there is
-/// one. Each poll leaves its own waker for the users' guards, so an end never
-/// wakes a waker from an earlier poll.
-///
-/// The waker is copied, and the one it replaces dropped, outside the lock.
-/// A waker's own code can end a user's task, as a runtime's waker can free
-/// a task as its last copy drops, and the task's guard takes the lock. The
-/// check for ended users and the store of the new waker share one hold of
-/// the lock, so no end falls between them.
-async fn wait<F: Future<Output = ()>>(signals: &Signals, sleep: Option<F>) {
-    let mut sleep = pin!(sleep);
-    poll_fn(|context| {
-        let fresh = context.waker().clone();
-        let old = {
-            let mut ended = signals.ended();
-            if !ended.users.is_empty() {
-                return Poll::Ready(());
-            }
-            ended.waker.replace(fresh)
-        };
-        drop(old);
-        match sleep.as_mut().as_pin_mut() {
-            Some(sleep) => sleep.poll(context),
-            None => Poll::Pending,
-        }
-    })
-    .await;
 }
 
 /// The users a run has started and not yet seen end. Each change costs
@@ -499,24 +482,9 @@ impl Roster {
 struct Signals {
     /// Set once the run ends or is dropped, to stop every user.
     stopped: AtomicBool,
-    /// The users whose tasks ended since the run last looked.
-    ended: Mutex<Ended>,
-}
-
-#[derive(Default)]
-struct Ended {
-    /// How each ended user ended.
-    users: Vec<Ending>,
-    /// The waker of the run's latest poll, while it waits.
-    waker: Option<Waker>,
-}
-
-impl Signals {
-    /// The list of ended users, also after a thread panicked holding it:
-    /// every change to it is a single push or take.
-    fn ended(&self) -> MutexGuard<'_, Ended> {
-        self.ended.lock().unwrap_or_else(PoisonError::into_inner)
-    }
+    /// How each user whose task ended since the run last looked ended, and
+    /// the run's waker.
+    ended: Inbox<Ending>,
 }
 
 /// Stops every user as the run ends, even when it is dropped.
@@ -528,23 +496,8 @@ impl Drop for Closing<'_> {
         // Nothing polls the run any more. The waker drops after the lock is
         // let go, since its own code can end a user's task, whose guard
         // takes the lock.
-        let waker = self.0.ended().waker.take();
-        drop(waker);
+        self.0.ended.drop_waker();
     }
-}
-
-/// How one user's task ended, as far as it got.
-#[derive(Clone, Copy)]
-struct Ending {
-    /// The user's number.
-    id: NonZeroU32,
-    /// Whether the task returned: the user's hooks and loop, as far as it
-    /// runs them. The user's session and sinks drop after it is set.
-    returned: bool,
-    /// Whether the user's `vu_setup` failed, set as the hook ends.
-    setup_failed: bool,
-    /// Whether the user's `vu_teardown` failed, set as the hook ends.
-    teardown_failed: bool,
 }
 
 /// Tells the run that a user's task ended, as it drops, whether the task
@@ -558,16 +511,9 @@ struct Guard {
 
 impl Drop for Guard {
     fn drop(&mut self) {
-        let waker = {
-            let mut ended = self.signals.ended();
-            let mut ending = self.ending;
-            ending.returned &= !thread::panicking();
-            ended.users.push(ending);
-            ended.waker.take()
-        };
-        if let Some(waker) = waker {
-            waker.wake();
-        }
+        let mut ending = self.ending;
+        ending.returned &= !thread::panicking();
+        self.signals.ended.post(ending);
     }
 }
 
@@ -590,16 +536,7 @@ impl<E: HttpExecutor, T: Timer, S: StepSink, N: IterationSink> Seat<E, T, S, N> 
     /// and one whose `vu_setup` fails runs no loop.
     async fn run(mut self, limit: Option<NonZeroU64>, end: Option<Instant>) {
         let team = &*self.team;
-        let shared = Shared {
-            runner: &team.runner,
-            executor: &*team.executor,
-            timer: &*team.timer,
-            scopes: Scopes {
-                env: &team.env,
-                global: &team.global,
-                scenario: &team.scenario,
-            },
-        };
+        let shared = team.shared();
         let own = &*self.stop;
         let all = &self.guard.signals.stopped;
         let stop = || {
