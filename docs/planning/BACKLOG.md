@@ -779,10 +779,13 @@
   - [x] Fixes from Codex's third review (2026-12-31): the schema, the architecture notes and `Coordinator::run`'s docs say the run's bound counts every scenario from the file `setup`'s end, and that the run reaching a scenario, one poll per scenario before it at most, adds its time as a late wake does. The join's docs say a wake already under way as the join drops keeps the queue until it returns and may still wake the caller's waker once; only a wake that starts after does nothing.
   - [x] Fixes from Codex's fourth review (2026-12-31): the schema and the join's docs say a hook yields before a step once the steps it has started are a positive multiple of 16, so one of exactly 16 never yields, pinned by a test of 16 and 17 steps. The join's docs and the architecture notes say each wake that reaches the queue holds it, so overlapping wakes keep it until the last of them returns.
   - [x] CI green on all four runners after the user pushes. Run 53090096357 on `fe6809b`, 2026-12-31, covering every fix through Codex's fourth review. Phase 4 is marked complete here, in `IMPLEMENTATION_PLAN.md` and in `ARCHITECTURE_NOTES.md`.
+  - [x] Fix from Codex's review of Phase 4 (2026-12-31): `ClosedLoad::new` refuses a file or scenario `max_request_rate`, as `Coordinator::new` does, so a caller that runs a closed load on its own can't run past a rate no budget keeps to yet. `RunnerError::RequestRate` names it, and a test refuses one at each level.
+  - [ ] CI green on all four runners after the user pushes, covering the fix from Codex's review of Phase 4.
 
 ## Phase 5 Execution Checklist — Open/load control and overload
 
 - [ ] P5.1 Approve explicit request-start rate semantics for workflows, global/per-scenario budgets and retry accounting.
+  - From Phase 4 (Codex's review): `Coordinator::new` and `ClosedLoad::new` both refuse a file or scenario `max_request_rate`. Lift both refusals in the item that builds the budget, with a test at each level that the rate is kept.
 - [ ] P5.2 Implement fixed/ramping scenario-iteration arrival, independent of completion.
 - [ ] P5.3 Implement request-start pacing; report target vs achieved rate and scheduler lateness.
   - Decide a rate ceiling from measurements. P1.3 sets none, so until then rate arithmetic must not overflow for any `u64` rate. Durations are capped at `720h`.
