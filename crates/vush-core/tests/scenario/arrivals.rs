@@ -804,6 +804,32 @@ fn every_place_retired_ends_the_load_with_no_users() {
 }
 
 #[test]
+fn retired_places_count_expired_arrivals_first() {
+    // The only user's setup fails at 1 s. The queued arrival made at 0 is
+    // then past its max_wait, so it counts as expired, and the other 99 as
+    // no_users.
+    let load = arriving("10/s", secs(10), 1, 1_000, ms(950));
+    let found = short_hooks(with_hooks(
+        open(load, vec![wait(ms(10))]),
+        vec![wait(secs(5))],
+        vec![],
+    ));
+    let ran = run_plain(found);
+    assert_eq!(ran.at, secs(1));
+    assert_eq!(
+        ran.end,
+        ArrivalEnd {
+            expired_before_start: 1,
+            no_users: 99,
+            users: 1,
+            failed_setups: 1,
+            ..NOTHING
+        }
+    );
+    assert_conserved(&ran.end, 100);
+}
+
+#[test]
 fn queued_arrivals_no_user_can_take_after_the_end_count_as_no_users() {
     // The queue of one holds the arrival at 0, and one user is in vu_setup
     // for it, so no second user starts, and the nine after it are dropped.
