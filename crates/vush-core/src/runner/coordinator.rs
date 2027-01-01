@@ -252,8 +252,9 @@ impl<E: HttpExecutor, T: Timer> Coordinator<E, T> {
     }
 
     /// Runs the lifecycle of the scenario at `index`: its `setup`, its users
-    /// if that completed, and its `teardown`. `starts` is the run's count of
-    /// the users started in its current poll.
+    /// if that completed, and its `teardown`. `starts` is the run's count, for
+    /// its current poll, of the users started and the arrivals queued or
+    /// handed to a user.
     async fn scenario<P: Spawn, S: RunSinks>(
         &self,
         index: usize,
