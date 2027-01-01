@@ -25,7 +25,7 @@ pub(super) fn secs(secs: u64) -> Duration {
     Duration::from_secs(secs)
 }
 
-fn n(number: u32) -> NonZeroU32 {
+pub(super) fn n(number: u32) -> NonZeroU32 {
     NonZeroU32::new(number).unwrap()
 }
 
@@ -66,7 +66,7 @@ pub(super) fn closed(name: &str, load: ClosedVusLoad, steps: Vec<Step>) -> Scena
 }
 
 /// Steps that wait `then` for user `id`, and `otherwise` for every other.
-fn by_user(id: i64, then: Vec<Step>, otherwise: Vec<Step>) -> Vec<Step> {
+pub(super) fn by_user(id: i64, then: Vec<Step>, otherwise: Vec<Step>) -> Vec<Step> {
     vec![Step::If(IfStep {
         when: Condition::Compare {
             var: VarRef::VuId,
@@ -79,12 +79,12 @@ fn by_user(id: i64, then: Vec<Step>, otherwise: Vec<Step>) -> Vec<Step> {
 
 /// What a team on `sim` shares for scenario `index` of a plan of
 /// `scenarios`, with the scripted executor and empty values.
-fn team(scenarios: Vec<Scenario>, index: usize, sim: &Sim) -> Team<Fake, Sim> {
+pub(super) fn team(scenarios: Vec<Scenario>, index: usize, sim: &Sim) -> Team<Fake, Sim> {
     team_in(plan(None, scenarios), index, sim)
 }
 
 /// The same, for scenario `index` of `plan`.
-fn team_in(plan: Arc<WorkloadPlan>, index: usize, sim: &Sim) -> Team<Fake, Sim> {
+pub(super) fn team_in(plan: Arc<WorkloadPlan>, index: usize, sim: &Sim) -> Team<Fake, Sim> {
     Team {
         runner: Arc::new(ScenarioRunner::new(plan, index).unwrap()),
         executor: Arc::new(Fake::new(vec![])),
@@ -1953,7 +1953,7 @@ type Tasks = Arc<Mutex<Vec<Pin<Box<dyn Future<Output = ()> + Send>>>>>;
 
 /// A spawner that keeps each task it is given, and never runs one.
 #[derive(Default)]
-struct Kept(Tasks);
+pub(super) struct Kept(pub(super) Tasks);
 
 impl Spawn for Kept {
     fn spawn<F>(&self, task: F)
@@ -1967,7 +1967,7 @@ impl Spawn for Kept {
 /// A waker that drops the kept tasks as it is woken, and as its last copy
 /// drops, as a runtime's waker can free a task then. A user's task that
 /// drops tells its scheduler it ended, which takes the scheduler's lock.
-struct DropsTasks(Tasks);
+pub(super) struct DropsTasks(pub(super) Tasks);
 
 impl DropsTasks {
     fn drop_tasks(&self) {
@@ -1990,7 +1990,7 @@ impl Drop for DropsTasks {
 
 /// Runs `body` on a thread of its own, so that a deadlock fails the test
 /// instead of hanging it. The wait is a guard, not a timing.
-fn unlocked(body: impl FnOnce() + Send + 'static) {
+pub(super) fn unlocked(body: impl FnOnce() + Send + 'static) {
     let (done, finished) = mpsc::channel();
     thread::spawn(move || {
         body();
