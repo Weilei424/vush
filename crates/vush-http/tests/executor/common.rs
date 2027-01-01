@@ -52,8 +52,8 @@ use vush_core::protocol::http::{
 use vush_core::protocol::{FailureKind, FailureStage};
 use vush_core::protocol::{JsonText, JsonValue};
 use vush_core::runner::{
-    ClosedLoad, IterationEnd, IterationSink, ScenarioRunner, StepReport, Team, Timer, UserSinks,
-    Variables, Vu,
+    ClosedLoad, HookRun, IterationEnd, IterationSink, RunSinks, ScenarioRunner, StepReport, Team,
+    Timer, UserSinks, Variables, Vu,
 };
 use vush_http::{Executor, Executors, Tokio};
 
@@ -594,6 +594,33 @@ pub fn all_completed(users: u32, iterations: u64) -> Vec<Ending> {
             (0..iterations).map(move |iteration| (user, iteration, IterationEnd::Completed))
         })
         .collect()
+}
+
+// ---- Runs whose reports no test reads ----
+
+/// Sinks that drop every report and ending.
+pub struct Ignored;
+
+impl UserSinks for Ignored {
+    type Steps = fn(StepReport);
+    type Ends = fn(Vu, IterationEnd);
+
+    fn sinks(&self, _: NonZeroU32) -> (Self::Steps, Self::Ends) {
+        (|_| {}, |_, _| {})
+    }
+}
+
+impl RunSinks for Ignored {
+    type Hooks = fn(StepReport);
+    type Users = Ignored;
+
+    fn hook(&self, _: HookRun) -> Self::Hooks {
+        |_| {}
+    }
+
+    fn users(&self, _: usize) -> Arc<Self::Users> {
+        Arc::new(Ignored)
+    }
 }
 
 // ---- HTTP servers ----
