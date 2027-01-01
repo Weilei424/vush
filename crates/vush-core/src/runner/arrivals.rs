@@ -15,12 +15,13 @@ use std::time::{Duration, Instant};
 
 use super::build::RunnerError;
 use super::closed::{Spawn, Starts, Team, UserSinks};
-use super::inputs::{Scopes, Vu};
+use super::inbox::{Ending, Inbox};
+use super::inputs::Vu;
 use super::numbers::UserNumbers;
 use super::report::{HookEnd, StepSink};
 use super::schedule::Schedule;
 use super::step::Timer;
-use super::user::{Arrival, IterationSink, Shared, User};
+use super::user::{Arrival, IterationSink, User};
 use super::walk::Yield;
 use crate::plan::LoadModel;
 use crate::protocol::http::HttpExecutor;
@@ -223,7 +224,7 @@ impl<E: HttpExecutor, T: Timer> ArrivalLoad<E, T> {
         let mut run = Run::new(self, zero, starts, Arc::clone(&signals));
         let mut news = Vec::new();
         loop {
-            mem::swap(&mut news, &mut signals.news().list);
+            signals.news.swap(&mut news);
             for item in news.drain(..) {
                 run.take(item);
             }
@@ -243,39 +244,12 @@ impl<E: HttpExecutor, T: Timer> ArrivalLoad<E, T> {
             if run.passed(now) && run.made == run.total && run.roster.live.is_empty() {
                 return run.counts;
             }
-            let wake = run.wake_at(now);
-            wait(&signals, wake.map(|at| run.team.timer.sleep_until(at))).await;
+            // Waits for a user's news, or until the next arrival or the end
+            // when there is one.
+            let sleep = run.wake_at(now).map(|at| run.team.timer.sleep_until(at));
+            signals.news.wait(sleep).await;
         }
     }
-}
-
-/// Waits until a user sends news, or until `sleep` completes when there is
-/// one. Each poll leaves its own waker for the users, so news never wakes a
-/// waker from an earlier poll.
-///
-/// The waker is copied, and the one it replaces dropped, outside the lock.
-/// A waker's own code can end a user's task, as a runtime's waker can free
-/// a task as its last copy drops, and the task's guard takes the lock. The
-/// check for news and the store of the new waker share one hold of the lock,
-/// so no news falls between them.
-async fn wait<F: Future<Output = ()>>(signals: &Signals, sleep: Option<F>) {
-    let mut sleep = pin!(sleep);
-    poll_fn(|context| {
-        let fresh = context.waker().clone();
-        let old = {
-            let mut news = signals.news();
-            if !news.list.is_empty() {
-                return Poll::Ready(());
-            }
-            news.waker.replace(fresh)
-        };
-        drop(old);
-        match sleep.as_mut().as_pin_mut() {
-            Some(sleep) => sleep.poll(context),
-            None => Poll::Pending,
-        }
-    })
-    .await;
 }
 
 /// The run's start count is full: the next handout, queued arrival or start
@@ -461,12 +435,7 @@ impl<'a, E: HttpExecutor, T: Timer> Run<'a, E, T> {
                 steps,
                 ends,
                 guard: Guard {
-                    ending: Ending {
-                        id,
-                        returned: false,
-                        setup_failed: false,
-                        teardown_failed: false,
-                    },
+                    ending: Ending::new(id),
                     signals: Arc::clone(&self.roster.signals),
                 },
             };
@@ -610,8 +579,7 @@ impl Drop for Roster {
         // Nothing polls the run any more. The waker drops after the lock is
         // let go, since its own code can end a user's task, whose guard
         // takes the lock.
-        let waker = self.signals.news().waker.take();
-        drop(waker);
+        self.signals.news.drop_waker();
     }
 }
 
@@ -694,36 +662,8 @@ impl Slot {
 struct Signals {
     /// Set once the run ends or is dropped, to stop every user.
     stopped: AtomicBool,
-    /// The users' news since the run last looked.
-    news: Mutex<Inbox>,
-}
-
-#[derive(Default)]
-struct Inbox {
-    /// The news, in the order it was sent.
-    list: Vec<News>,
-    /// The waker of the run's latest poll, while it waits.
-    waker: Option<Waker>,
-}
-
-impl Signals {
-    /// The inbox, also after a thread panicked holding it: every change to
-    /// it is a single push or take.
-    fn news(&self) -> MutexGuard<'_, Inbox> {
-        self.news.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    /// Sends `news`, and wakes the run, outside the lock.
-    fn send(&self, news: News) {
-        let waker = {
-            let mut inbox = self.news();
-            inbox.list.push(news);
-            inbox.waker.take()
-        };
-        if let Some(waker) = waker {
-            waker.wake();
-        }
-    }
+    /// The users' news since the run last looked, and the run's waker.
+    news: Inbox<News>,
 }
 
 /// What a user's task tells the run. Each user sends at most one
@@ -736,20 +676,6 @@ enum News {
     Free { id: NonZeroU32 },
     /// The user's task ended, as far as it got.
     Ended(Ending),
-}
-
-/// How one user's task ended, as far as it got.
-#[derive(Clone, Copy)]
-struct Ending {
-    /// The user's number.
-    id: NonZeroU32,
-    /// Whether the task returned: the user's hooks and iterations, as far as
-    /// it runs them. The user's session and sinks drop after it is set.
-    returned: bool,
-    /// Whether the user's `vu_setup` failed, set as the hook ends.
-    setup_failed: bool,
-    /// Whether the user's `vu_teardown` failed, set as the hook ends.
-    teardown_failed: bool,
 }
 
 /// Tells the run that a user's task ended, as it drops, whether the task
@@ -765,7 +691,7 @@ impl Drop for Guard {
     fn drop(&mut self) {
         let mut ending = self.ending;
         ending.returned &= !thread::panicking();
-        self.signals.send(News::Ended(ending));
+        self.signals.news.post(News::Ended(ending));
     }
 }
 
@@ -786,16 +712,7 @@ impl<E: HttpExecutor, T: Timer, S: StepSink, N: IterationSink> Seat<E, T, S, N> 
     /// `vu_setup` fails takes no arrival.
     async fn run(mut self) {
         let team = &*self.team;
-        let shared = Shared {
-            runner: &team.runner,
-            executor: &*team.executor,
-            timer: &*team.timer,
-            scopes: Scopes {
-                env: &team.env,
-                global: &team.global,
-                scenario: &team.scenario,
-            },
-        };
+        let shared = team.shared();
         let id = self.guard.ending.id;
         let signals = &*self.guard.signals;
         // Declared after the seat, so it drops before the guard.
@@ -804,7 +721,7 @@ impl<E: HttpExecutor, T: Timer, S: StepSink, N: IterationSink> Seat<E, T, S, N> 
             let setup = user.run_vu_setup(&shared, &mut self.steps).await;
             let failed = matches!(setup, HookEnd::Failed { .. });
             self.guard.ending.setup_failed = failed;
-            signals.send(News::SetupEnded { id, failed });
+            signals.news.post(News::SetupEnded { id, failed });
             if !failed {
                 while let Some(work) = self.slot.next(&signals.stopped).await {
                     let started = team.timer.now();
@@ -819,7 +736,7 @@ impl<E: HttpExecutor, T: Timer, S: StepSink, N: IterationSink> Seat<E, T, S, N> 
                         started,
                     };
                     self.ends.arrived(vu, arrival, end);
-                    signals.send(News::Free { id });
+                    signals.news.post(News::Free { id });
                     // One poll runs at most one iteration that never waits.
                     Yield::default().await;
                 }
