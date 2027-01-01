@@ -26,6 +26,8 @@ use vush_core::runner::{
     Vu,
 };
 
+#[path = "scenario/arrivals.rs"]
+mod arrivals;
 #[path = "scenario/bounds.rs"]
 mod bounds;
 #[path = "scenario/checks.rs"]
