@@ -151,6 +151,14 @@ impl<E: HttpExecutor, T: Timer> Coordinator<E, T> {
     /// `teardown`, so a scenario still in its `setup` keeps it going
     /// whatever the others have done.
     ///
+    /// That counts each scenario from the file `setup`'s end, as though the
+    /// join polled every scenario then. It polls them in plan order and
+    /// stops after one that yields, so a scenario's first poll can wait for
+    /// one poll of the run per scenario before it. On a clock only timers
+    /// move, that takes no time. On a real one it takes as long as those
+    /// polls and the users' tasks they spawned, which adds to the bound as a
+    /// late wake does.
+    ///
     /// - **Taking the stores back.** The coordinator lends `global` to the
     ///   scenarios, and each scenario's store to its users, as an `Arc`.
     ///   Once the readers have ended, it takes the store back for the
