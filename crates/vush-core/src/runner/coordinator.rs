@@ -6,6 +6,7 @@ use std::future::poll_fn;
 use std::pin::Pin;
 use std::sync::Arc;
 
+use super::arrivals::{ArrivalEnd, ArrivalLoad};
 use super::closed::{ClosedEnd, ClosedLoad, Spawn, Starts, Team, UserSinks};
 use super::file::FileRunner;
 use super::inputs::Variables;
@@ -37,10 +38,11 @@ use crate::protocol::http::HttpExecutor;
 ///   users, its `teardown` still runs, and the other scenarios go on. A
 ///   failed `teardown` stops no other. A user's failed `vu_setup` or
 ///   `vu_teardown`, or a user that ends uncleanly, counts in its scenario's
-///   [`ClosedEnd`], as [`ClosedLoad`] gives it. [`RunEnd::failed`] tells
-///   whether any of these happened.
-/// - **Loads.** Only `closed_vus` scenarios run, each through a
-///   [`ClosedLoad`], and no `max_request_rate` is kept to yet, so
+///   [`LoadEnd`], as its load gives it. [`RunEnd::failed`] tells whether any
+///   of these happened.
+/// - **Loads.** A `closed_vus` scenario runs through a [`ClosedLoad`] and an
+///   `iteration_rate` one through an [`ArrivalLoad`]. A `request_rate` load
+///   can't run yet, and no `max_request_rate` is kept to yet, so
 ///   [`new`](Self::new) refuses a plan that needs either.
 pub struct Coordinator<E: HttpExecutor, T: Timer> {
     /// The file-level hooks.
@@ -63,8 +65,8 @@ impl<E: HttpExecutor, T: Timer> Coordinator<E, T> {
     /// the clock those executors read, and `env` as the `env.` values.
     ///
     /// It refuses, in this order, and stops at the first: a file-level
-    /// `max_request_rate`; then, scenario by scenario in plan order, a load
-    /// that isn't `closed_vus`, then a scenario `max_request_rate`; then a
+    /// `max_request_rate`; then, scenario by scenario in plan order, a
+    /// `request_rate` load, then a scenario `max_request_rate`; then a
     /// count of `scenarios` that isn't the plan's count of scenarios. It
     /// builds the file's runner and one runner per scenario, and runs
     /// nothing, reads no clock and sends nothing.
@@ -79,8 +81,8 @@ impl<E: HttpExecutor, T: Timer> Coordinator<E, T> {
             return Err(CoordinatorError::RequestRate { scenario: None });
         }
         for (index, scenario) in plan.scenarios().iter().enumerate() {
-            if !matches!(scenario.load, LoadModel::ClosedVus(_)) {
-                return Err(CoordinatorError::NotClosed { scenario: index });
+            if matches!(scenario.load, LoadModel::RequestRate { .. }) {
+                return Err(CoordinatorError::RequestRateLoad { scenario: index });
             }
             if scenario.max_request_rate.is_some() {
                 return Err(CoordinatorError::RequestRate {
@@ -122,12 +124,13 @@ impl<E: HttpExecutor, T: Timer> Coordinator<E, T> {
     ///    lifecycle is one future, and the run joins them. Its `setup` runs on
     ///    its executor, reading `env` and `global` and writing a new store of
     ///    its own, with the sink `sinks.hook(HookRun::ScenarioSetup(i))`. If
-    ///    that completed, its users run through [`ClosedLoad`], with
-    ///    `sinks.users(i)`, its runner and executor, the timer, and `env`,
-    ///    `global` and its store, each read-only. A load whose users have all
-    ///    ended, and that can start no more, ends then, without waiting for
-    ///    the other scenarios. Its `teardown` runs whenever its `setup` ran,
-    ///    on its executor, reading `env` and `global` and reading and writing
+    ///    that completed, its users run through [`ClosedLoad`] or
+    ///    [`ArrivalLoad`], as its load model says, with `sinks.users(i)`, its
+    ///    runner and executor, the timer, and `env`, `global` and its store,
+    ///    each read-only. A load whose users have all ended, and that can
+    ///    start no more, ends then, without waiting for the other
+    ///    scenarios. Its `teardown` runs whenever its `setup` ran, on its
+    ///    executor, reading `env` and `global` and reading and writing
     ///    its store, with the sink `sinks.hook(HookRun::ScenarioTeardown(i))`.
     /// 3. **The file `teardown`** runs once every scenario has ended, or at
     ///    once if the file `setup` failed, on the file's executor, reading
@@ -143,13 +146,18 @@ impl<E: HttpExecutor, T: Timer> Coordinator<E, T> {
     /// within its `hook_timeout`, the file's for the file hooks and the
     /// scenario's merged value for a scenario's hooks and its users'. A
     /// scenario lasts at most its `setup`, then its load, then its
-    /// `teardown`. Its load starts as its `setup` completes, and its users
-    /// end as [`ClosedLoad::run`] says, up to the longer of an iteration and
-    /// a `vu_setup`, plus a `vu_teardown`, after its `duration` or last
-    /// stage. A scenario whose `setup` fails runs no load. The run lasts at
-    /// most the file `setup`, then the longest scenario, then the file
-    /// `teardown`, so a scenario still in its `setup` keeps it going
-    /// whatever the others have done.
+    /// `teardown`. Its load starts as its `setup` completes. Under
+    /// `closed_vus`, its users end as [`ClosedLoad::run`] says, up to the
+    /// longer of an iteration and a `vu_setup`, plus a `vu_teardown`, after
+    /// its `duration` or last stage. Under `iteration_rate`, they end as
+    /// [`ArrivalLoad::run`] says, up to the longer of its `max_wait` plus an
+    /// iteration and a `vu_setup`, plus a `vu_teardown`, after its `duration`
+    /// or last stage: with iterations shorter than `hook_timeout`, the
+    /// scenario lasts at most its schedule's duration, plus its `max_wait`,
+    /// plus four of its `hook_timeout`s. A scenario whose `setup` fails runs
+    /// no load. The run lasts at most the file `setup`, then the longest
+    /// scenario, then the file `teardown`, so a scenario still in its `setup`
+    /// keeps it going whatever the others have done.
     ///
     /// That counts each scenario from the file `setup`'s end, as though the
     /// join polled every scenario then. It polls them in plan order and
@@ -163,21 +171,21 @@ impl<E: HttpExecutor, T: Timer> Coordinator<E, T> {
     ///   scenarios, and each scenario's store to its users, as an `Arc`.
     ///   Once the readers have ended, it takes the store back for the
     ///   `teardown`. By then no reader holds it, so it moves: a user's task
-    ///   drops its share before it reports its end, and [`ClosedLoad::run`]
-    ///   drops its own before it returns. If a reader ever did still hold it,
+    ///   drops its share before it reports its end, and the load's run drops
+    ///   its own before it returns. If a reader ever did still hold it,
     ///   the coordinator would copy it rather than fail.
     /// - **The join.** Each scenario's future has a waker of its own, so a
     ///   wake polls only the scenarios that woke, each at most once a poll,
     ///   in the order they woke, and a poll stops right after a scenario that
     ///   woke itself, as a hook's and a scheduler's yields do. The run's
-    ///   schedulers share one count of the users started in its current
-    ///   poll, which the run sets to 0 as each poll begins, and each yields
-    ///   before a start once the count is at 1,024. So one poll of the run
-    ///   starts at most 1,024 users, however many scenarios start users at
-    ///   once.
+    ///   schedulers share one count of the users started, and the arrivals
+    ///   handed out or queued, in its current poll, which the run sets to 0
+    ///   as each poll begins, and each yields before the next once the count
+    ///   is at 1,024. So one poll of the run starts at most 1,024 users,
+    ///   however many scenarios start users at once.
     /// - **Cancelling.** Dropping the future cancels the run. The hook
     ///   running in each scenario is dropped, as its runner's cancelling
-    ///   rules give, and so is each scenario's [`ClosedLoad`] future, which
+    ///   rules give, and so is each scenario's load future, which
     ///   tells its users to stop: each finishes the `vu_setup` or iteration
     ///   it is in and runs its `vu_teardown`, on its own task. No file or
     ///   scenario `teardown` runs.
@@ -283,9 +291,14 @@ impl<E: HttpExecutor, T: Timer> Coordinator<E, T> {
                 global: Arc::clone(&global),
                 scenario: Arc::clone(&shared),
             };
-            let load = ClosedLoad::new(team)
-                .expect("new refused every load that isn't closed_vus, and every max_request_rate");
-            let end = load.run_sharing(spawn, sinks.users(index), starts).await;
+            let end = if matches!(runner.scenario().load, LoadModel::ClosedVus(_)) {
+                let load = ClosedLoad::new(team).expect("new refused every max_request_rate");
+                LoadEnd::Closed(load.run_sharing(spawn, sinks.users(index), starts).await)
+            } else {
+                let load = ArrivalLoad::new(team)
+                    .expect("new refused every request_rate load, and every max_request_rate");
+                LoadEnd::Arrivals(load.run_sharing(spawn, sinks.users(index), starts).await)
+            };
             store = Arc::unwrap_or_clone(shared);
             Some(end)
         } else {
@@ -316,8 +329,8 @@ impl<E: HttpExecutor, T: Timer> Coordinator<E, T> {
 /// count, never a value from the plan.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CoordinatorError {
-    /// The scenario at this index isn't `closed_vus`.
-    NotClosed {
+    /// The scenario at this index is `request_rate`, which can't run yet.
+    RequestRateLoad {
         /// The scenario's index in the plan.
         scenario: usize,
     },
@@ -339,9 +352,9 @@ pub enum CoordinatorError {
 impl fmt::Display for CoordinatorError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::NotClosed { scenario } => write!(
+            Self::RequestRateLoad { scenario } => write!(
                 f,
-                "the scenario at index {scenario} isn't closed_vus, and only closed_vus can run yet"
+                "the scenario at index {scenario} is request_rate, which can't run yet"
             ),
             Self::Executors { expected, given } => write!(
                 f,
@@ -406,8 +419,8 @@ pub struct RunEnd {
 impl RunEnd {
     /// Whether the run failed: a hook failed, a user's `vu_setup` or
     /// `vu_teardown` included, or a user ended uncleanly
-    /// ([`ClosedEnd::unfinished`]). A failed iteration doesn't fail the run:
-    /// that is for thresholds.
+    /// ([`LoadEnd::failed`]). A failed iteration doesn't fail the run, and
+    /// nor does a dropped or expired arrival: those are for thresholds.
     pub fn failed(&self) -> bool {
         let failed = |end: &HookEnd| matches!(end, HookEnd::Failed { .. });
         failed(&self.file_setup)
@@ -415,11 +428,7 @@ impl RunEnd {
             || self.scenarios.iter().any(|scenario| {
                 scenario.setup.as_ref().is_some_and(failed)
                     || scenario.teardown.as_ref().is_some_and(failed)
-                    || scenario.users.is_some_and(|users| {
-                        users.unfinished > 0
-                            || users.failed_setups > 0
-                            || users.failed_teardowns > 0
-                    })
+                    || scenario.users.is_some_and(|users| users.failed())
             })
     }
 }
@@ -431,7 +440,29 @@ pub struct ScenarioEnd {
     /// scenario never started.
     pub setup: Option<HookEnd>,
     /// How its users ended. `None` when its `setup` failed or never ran.
-    pub users: Option<ClosedEnd>,
+    pub users: Option<LoadEnd>,
     /// How its `teardown` ended. `None` only when its `setup` never ran.
     pub teardown: Option<HookEnd>,
+}
+
+/// How a scenario's load ended, by its load model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoadEnd {
+    /// A `closed_vus` load.
+    Closed(ClosedEnd),
+    /// An `iteration_rate` load.
+    Arrivals(ArrivalEnd),
+}
+
+impl LoadEnd {
+    /// Whether the load fails its run: a user ended uncleanly, or a user's
+    /// `vu_setup` or `vu_teardown` failed. Dropped and expired arrivals don't
+    /// fail it.
+    pub fn failed(&self) -> bool {
+        let (unfinished, failed_setups, failed_teardowns) = match self {
+            Self::Closed(end) => (end.unfinished, end.failed_setups, end.failed_teardowns),
+            Self::Arrivals(end) => (end.unfinished, end.failed_setups, end.failed_teardowns),
+        };
+        unfinished > 0 || failed_setups > 0 || failed_teardowns > 0
+    }
 }
