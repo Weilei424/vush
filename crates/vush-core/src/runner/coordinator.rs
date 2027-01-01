@@ -283,7 +283,8 @@ impl<E: HttpExecutor, T: Timer> Coordinator<E, T> {
                 global: Arc::clone(&global),
                 scenario: Arc::clone(&shared),
             };
-            let load = ClosedLoad::new(team).expect("new refused every load that isn't closed_vus");
+            let load = ClosedLoad::new(team)
+                .expect("new refused every load that isn't closed_vus, and every max_request_rate");
             let end = load.run_sharing(spawn, sinks.users(index), starts).await;
             store = Arc::unwrap_or_clone(shared);
             Some(end)
