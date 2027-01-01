@@ -247,10 +247,10 @@ A scenario's hooks read `global.` values but never write them, and write only th
 
 Each hook run ends within its `hook_timeout`: the file's for the file `setup` and `teardown`, and the scenario's for its `setup`, `teardown`, `vu_setup` and `vu_teardown`, where a scenario's value overrides the file's. With the clock waking on time:
 
-- **A scenario** lasts at most its `setup`, then its load, then its `teardown`. Its load starts once its `setup` completes, and ends once its users have. Under `duration` or `stages`, with iterations shorter than the scenario's `hook_timeout`, the users end at most two of them after `duration` or the last stage (see [Stopping](#closed_vus)). So such a scenario lasts at most its `duration`, or its stages' total, plus four of its `hook_timeout`s. One whose `setup` fails runs no load and lasts at most two. An iteration's time includes its requests' waits for their turns (see [Pacing](#pacing)). A load with `iterations` ends once its users have run them, which only each step's own limits, and its requests' waits for their turns, bound.
+- **A scenario** lasts at most its `setup`, then its load, then its `teardown`. Its load starts once its `setup` completes, and ends once its users have. Under `duration` or `stages`, with iterations shorter than the scenario's `hook_timeout`, the users end at most two of them after `duration` or the last stage (see [Stopping](#closed_vus)). So such a scenario lasts at most its `duration`, or its stages' total, plus four of its `hook_timeout`s. One whose `setup` fails runs no load and lasts at most two. An iteration's time includes its requests' waits for their turns (see [Pacing](#pacing)). An `iteration_rate` load's users end after its queue has drained (see [`iteration_rate`](#iteration_rate)). With iterations shorter than the scenario's `hook_timeout`, such a scenario lasts at most its `duration`, or its stages' total, plus its `max_wait`, plus four of its `hook_timeout`s. A load with `iterations` ends once its users have run them, which only each step's own limits, and its requests' waits for their turns, bound.
 - **The run** lasts at most the file `setup`, then the longest scenario, then the file `teardown`: the longest scenario plus two of the file's `hook_timeout`s. So the run lasts at least as long as its slowest scenario: one still in its `setup` keeps it going after every other scenario's users have ended.
 
-These bounds also take every scenario as starting the moment the file `setup` ends. The run gives its scenarios a go each, in file order, and a go ends early once the run has started 1,024 users, or once a hook that has started 16 steps, or a multiple of 16, comes to start another. So a scenario starts only once each scenario before it in the file has had a go. That takes as long as the users started before it take to begin, longer on a busy machine, and, as with a late wake, that time adds to the bounds.
+These bounds also take every scenario as starting the moment the file `setup` ends. The run gives its scenarios a go each, in file order, and a go ends early once the run has counted 1,024, each user started and each `iteration_rate` arrival handed to a user or queued counting one, or once a hook that has started 16 steps, or a multiple of 16, comes to start another. So a scenario starts only once each scenario before it in the file has had a go. That takes as long as the users and iterations started before it take to begin, longer on a busy machine, and, as with a late wake, that time adds to the bounds.
 
 ### Failures
 
@@ -301,14 +301,14 @@ The request steps of a hook are reported like any step, as they end. `wait`, `re
 
 Each user runs its scenario's `vu_setup` once, before its first iteration, for example to log in, and `vu_teardown` once, after its last, for example to log out.
 
-- **When they run:** a user that is stopped before its `vu_setup` starts, as one started just before the end can be, runs neither hook and no iteration. `vu_teardown` runs once `vu_setup` started, whatever happened after; an empty `vu_setup` counts as started. A user that a ramp stops runs `vu_teardown` before its place is free.
+- **When they run:** a user that is stopped before its `vu_setup` starts, as one started just before the end can be, runs neither hook and no iteration. `vu_teardown` runs once `vu_setup` started, whatever happened after; an empty `vu_setup` counts as started. A user that a ramp stops runs `vu_teardown` before its place is free. Under `iteration_rate`, the end stops no user before its `vu_setup`: a user started before the end runs it, also after the end (see [`iteration_rate`](#iteration_rate)). Only a cancelled run stops one before it.
 - **Session and variables:** both use the user's own session and variables. So the cookies and values a `vu_setup` gets carry into the iterations, and `vu_teardown` sees what the last iteration left, also under `state: reset_each_iteration`. They read `${vu.id}`, `${env.X}`, `global.` and `scenario.` values, the last two read only. A step that passes writes what it extracts into the user's variables, and one that fails clears them there.
 - **`vu.iteration`:** the number of iterations the user has started: 0 in `vu_setup`, and in `vu_teardown` the count after the last one. Neither hook counts as an iteration.
 - **Limit:** each `vu_setup` and each `vu_teardown` run has `hook_timeout` as a hard limit, counted from its own start, as under [A hook run](#a-hook-run).
 - **A `vu_setup` that fails** (it ends as failed, as under [How a hook run ends](#how-a-hook-run-ends)): the user runs no iteration, still runs `vu_teardown`, and is retired for the rest of the run. No new user takes its number, also when a ramp falls and rises again, so its place stays empty and the level runs fewer users. A required step of `vu_teardown` that reads a value `vu_setup` never wrote fails as `unset_variable`, so guard it with an `if` on `{ var: token, exists: true }`.
 - **A `vu_teardown` that fails:** the user's number is free as usual, unless its `vu_setup` failed.
 - **The run:** any failed hook fails the run. An optional step that fails doesn't fail its hook.
-- **Stopping:** a stop doesn't cut a hook short. A user told to stop during `vu_setup` finishes it, runs no iteration, then runs `vu_teardown`. One told to stop during an iteration finishes it, then runs `vu_teardown`. Under a `request_rate` load, the iteration instead stops at the load's end (see [`request_rate`](#request_rate)). Its place stays taken until `vu_teardown` ends.
+- **Stopping:** a stop doesn't cut a hook short. A user told to stop during `vu_setup` finishes it, runs no iteration, then runs `vu_teardown`. One told to stop during an iteration finishes it, then runs `vu_teardown`. Under a `request_rate` load, the iteration instead stops at the load's end (see [`request_rate`](#request_rate)). Under `iteration_rate`, the end stops no user during its `vu_setup` or an iteration: queued arrivals still start after it, and an idle user stopped once the queue is empty runs `vu_teardown`. Its place stays taken until `vu_teardown` ends.
 
 ## `load`
 
@@ -363,7 +363,7 @@ When the level falls to `k`, the users numbered past the first `k` stop, the hig
 ### `iteration_rate`
 
 - `max_vus` (1 or more) is required. It is the most users that can run iterations at once.
-- `queue` is optional, with `capacity` (1 or more, default `1000`) and `max_wait` (a duration, default `1s`, can be `0s`). An iteration waits in the queue until a user is free. When the queue is full, the newest arrival is dropped. Anything that waits longer than `max_wait` expires and never runs late. With `max_wait: 0s`, an arrival is dropped when no user is free. A wait for a request's turn inside an iteration doesn't count toward `max_wait`, which covers only the wait before the iteration starts (see [Pacing](#pacing)).
+- `queue` is optional, with `capacity` (1 or more, default `1000`) and `max_wait` (a duration, default `1s`, can be `0s`). An iteration that finds no user free waits in this queue, as **The queue** below says.
 - Fixed: `rate` (above zero) and `duration` (longer than zero).
 - Ramping: `stages` (a non-empty list of `{ to: <rate>, over: <duration> }`) and an optional `start` (a rate, default `0/s`).
 
@@ -383,6 +383,32 @@ load:
     - { to: 50/s, over: 10m }
     - { to: 0/s, over: 1m }
 ```
+
+**Arrivals.** Each arrival is one iteration due to start. Arrivals follow the schedule, whatever the users are doing: they never wait for iterations to end. Time zero is when the scenario's `setup` completed. The load keeps a running count, the area under its rate from time zero, and the k-th arrival is scheduled at the moment that count moves past k − 1, rounded up to a whole nanosecond, so none comes early. No arrival is scheduled at or after `duration` or the last stage's end.
+
+- A fixed `10/s` for `1s` makes ten arrivals, at 0, 100ms, …, 900ms.
+- A ramp from `0/s` to `10/s` over `1s` makes five, at 0, 447,213,596ns, 632,455,533ns, 774,596,670ns and 894,427,191ns.
+- A stretch at `0/s` makes none. The next one comes only once the rate rises above zero.
+- A stage over `0s` moves the rate at once and adds nothing to the count.
+
+Vush *makes* an arrival when it wakes at or after its scheduled time. A busy machine can make it late, and that lateness is kept apart from the wait in the queue.
+
+**Users.** An arrival starts on the idle user with the lowest number. With none idle, it waits in the queue. Users are created on demand: a new one starts while fewer users are in `vu_setup` than arrivals are queued, up to `max_vus`, and never at or after the end. So a wait for a new user's `vu_setup` is part of the arrival's wait in the queue. A user is kept and reused, and runs one iteration at a time. Between iterations it keeps its session, its connections and, under `state: persist`, its variables. `state: reset_each_iteration`, `vu.iteration` and the [per-user hooks](#per-user-hooks) work as for `closed_vus` users. Users take their [numbers](#variables) as closed users do, the lowest free number in the scenario's block, and a retired place's number is never used again. A user started before the end runs its `vu_setup`, also when that begins after the end.
+
+**The queue.** It holds at most `capacity` arrivals, oldest first. When it is full, the newest arrival is dropped. A user that becomes free takes the oldest queued arrival before any new arrival is made, so a new arrival never overtakes a queued one. `max_wait` counts from when an arrival is made. It covers only the wait for a user, never the lateness in making the arrival and never a wait inside the iteration, such as a wait for a request's turn (see [Pacing](#pacing)). An arrival can start exactly `max_wait` after it is made. Past that it expires, and it never runs late. With `max_wait: 0s`, an arrival starts only on a user free the moment it is made, so an arrival that a new user is started for expires.
+
+**The end.** At `duration` or the last stage's end, arrivals stop and the queue drains: users that become free still take queued arrivals until each has started or expired. An arrival scheduled before the end but made after it, because Vush woke late, goes to an idle user or into the queue like any other. No user is started for it, so it expires if no existing user takes it within `max_wait`. Once every arrival is made and the queue is empty, each idle user stops and runs its `vu_teardown`. A busy user finishes its iteration first. A user still in its `vu_setup` finishes it, takes a queued arrival if one is left, and then stops the same way. No hook or iteration is cut short. So a scenario's users can end up to the longer of `max_wait` plus one iteration and one `vu_setup`, plus one `vu_teardown`, after the end. As under `closed_vus`, each late wake adds its lateness. The scenario ends once the end has passed and every user has ended.
+
+**Every place retired.** A user whose `vu_setup` fails, or that ends uncleanly, which only a bug can cause, is retired, and its place stays empty for the rest of the run. Its arrival isn't bound to it: it stays queued for another user, or expires. So a login that always fails is tried at most `max_vus` times. Once all `max_vus` places are retired, the load ends at once, without waiting for the end. Queued arrivals already past `max_wait` count as `expired_before_start`. The other queued arrivals, and every arrival not yet made, count as `no_users`. The same applies if no user is live after the end, as when the last user's `vu_setup` fails then: whatever remains counts as `no_users`.
+
+**Counts.** Every arrival the schedule makes is counted exactly once, as one of:
+
+- `started`: handed to a user.
+- `queue_full`: dropped because the queue was full.
+- `expired_before_start`: waited longer than `max_wait`.
+- `no_users`: no user was left to take it.
+
+Together they add up to the schedule's arrivals before its end. Dropped and expired arrivals aren't replayed, and they don't fail the run.
 
 ### `request_rate`
 
