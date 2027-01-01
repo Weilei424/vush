@@ -7,13 +7,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{MutexGuard, PoisonError};
 use std::thread;
 
-use vush_core::plan::{QueuePolicy, RateSchedule};
+use vush_core::plan::RateSchedule;
 use vush_core::runner::{
-    ClosedEnd, Coordinator, CoordinatorError, HookRun, IterationSink, RunEnd, RunSinks,
-    ScenarioEnd, StepSink, UserSinks,
+    ArrivalEnd, ClosedEnd, Coordinator, CoordinatorError, HookRun, IterationSink, LoadEnd, RunEnd,
+    RunSinks, ScenarioEnd, StepSink, UserSinks,
 };
 
-use super::closed::{closed, counted, hooked, ms, secs, short_hooks, timed};
+use super::arrivals::arriving;
+use super::closed::{by_user, closed, counted, hooked, ms, secs, short_hooks, timed};
 use super::sim::Sim;
 use super::*;
 
@@ -34,7 +35,7 @@ const CLEAN: ClosedEnd = ClosedEnd {
 /// A scenario that ran every part, each without a failure.
 const RAN: ScenarioEnd = ScenarioEnd {
     setup: Some(HookEnd::Completed),
-    users: Some(CLEAN),
+    users: Some(LoadEnd::Closed(CLEAN)),
     teardown: Some(HookEnd::Completed),
 };
 
@@ -417,21 +418,42 @@ fn failure(end: &HookEnd) -> Option<(usize, StepFailure)> {
     }
 }
 
-/// A scenario named `name` whose load is `iteration_rate`.
-fn not_closed(name: &str) -> Scenario {
+/// A scenario named `name` whose load is `request_rate`.
+fn request_rated(name: &str) -> Scenario {
     let schedule = RateSchedule::Fixed {
         rate: "1/s".parse().unwrap(),
         duration: secs(1),
     };
     Scenario {
-        load: LoadModel::IterationRate {
+        load: LoadModel::RequestRate {
             schedule,
-            max_vus: NonZeroU32::new(2).unwrap(),
-            queue: QueuePolicy::default(),
+            vus: NonZeroU32::new(2).unwrap(),
         },
         ..plain(name)
     }
 }
+
+/// A scenario named `name` of `steps` whose load is `iteration_rate`: `10/s`
+/// for 1 s, on at most `max_vus` users, with room to queue every arrival for
+/// up to 1 s.
+fn arrival(name: &str, max_vus: u32, steps: Vec<Step>) -> Scenario {
+    Scenario {
+        load: arriving("10/s", secs(1), max_vus, 1_000, secs(1)),
+        ..named(scenario(steps), name)
+    }
+}
+
+/// An arrival load's end with every count 0.
+const NO_ARRIVALS: ArrivalEnd = ArrivalEnd {
+    started: 0,
+    queue_full: 0,
+    expired_before_start: 0,
+    no_users: 0,
+    users: 0,
+    unfinished: 0,
+    failed_setups: 0,
+    failed_teardowns: 0,
+};
 
 /// `found`, with a `max_request_rate`.
 fn rated(found: Scenario) -> Scenario {
@@ -456,13 +478,93 @@ fn refused(rate: bool, scenarios: Vec<Scenario>, executors: usize) -> Option<Coo
 }
 
 #[test]
-fn a_scenario_that_isnt_closed_is_refused() {
-    let refused = refused(false, vec![plain("s0"), not_closed("s1")], 2);
-    assert_eq!(refused, Some(CoordinatorError::NotClosed { scenario: 1 }));
+fn a_request_rate_scenario_is_refused() {
+    let refused = refused(false, vec![plain("s0"), request_rated("s1")], 2);
     assert_eq!(
-        CoordinatorError::NotClosed { scenario: 1 }.to_string(),
-        "the scenario at index 1 isn't closed_vus, and only closed_vus can run yet"
+        refused,
+        Some(CoordinatorError::RequestRateLoad { scenario: 1 })
     );
+    assert_eq!(
+        CoordinatorError::RequestRateLoad { scenario: 1 }.to_string(),
+        "the scenario at index 1 is request_rate, which can't run yet"
+    );
+}
+
+#[test]
+fn an_arrival_scenario_under_max_request_rate_is_refused() {
+    let found = rated(arrival("s0", 2, vec![wait(ms(50))]));
+    assert_eq!(
+        refused(false, vec![found], 1),
+        Some(CoordinatorError::RequestRate { scenario: Some(0) })
+    );
+}
+
+#[test]
+fn an_arrival_scenario_runs_beside_a_closed_one() {
+    let s0 = closed("s0", counted(2, 1), vec![wait(ms(300))]);
+    let s1 = arrival("s1", 2, vec![wait(ms(50))]);
+    let ran = run_plan(file_plan(vec![], vec![], vec![s0, s1]));
+    let arrived = ScenarioEnd {
+        users: Some(LoadEnd::Arrivals(ArrivalEnd {
+            started: 10,
+            users: 1,
+            ..NO_ARRIVALS
+        })),
+        ..RAN
+    };
+    assert_eq!(ran.end.scenarios, [RAN, arrived]);
+    assert!(!ran.end.failed());
+    // The arrival load's end, where its idle user is stopped.
+    assert_eq!(ran.at, secs(1));
+}
+
+#[test]
+fn a_failed_arrival_login_fails_the_run() {
+    let found = short_hooks(Scenario {
+        vu_setup: by_user(1, vec![wait(secs(5))], vec![]),
+        ..arrival("s0", 1, vec![wait(ms(50))])
+    });
+    let ran = run_plan(file_plan(vec![], vec![], vec![found]));
+    assert!(ran.end.failed());
+    // The only place is retired at 1 s, so every arrival queued by then is
+    // left with no user.
+    assert_eq!(
+        ran.end.scenarios[0].users,
+        Some(LoadEnd::Arrivals(ArrivalEnd {
+            no_users: 10,
+            users: 1,
+            failed_setups: 1,
+            ..NO_ARRIVALS
+        }))
+    );
+    assert_eq!(ran.at, secs(1));
+}
+
+#[test]
+fn an_arrival_load_fails_on_its_users_not_its_dropped_arrivals() {
+    let dropped = ArrivalEnd {
+        queue_full: 1,
+        expired_before_start: 1,
+        no_users: 1,
+        ..NO_ARRIVALS
+    };
+    assert!(!LoadEnd::Arrivals(dropped).failed());
+    for end in [
+        ArrivalEnd {
+            unfinished: 1,
+            ..dropped
+        },
+        ArrivalEnd {
+            failed_setups: 1,
+            ..dropped
+        },
+        ArrivalEnd {
+            failed_teardowns: 1,
+            ..dropped
+        },
+    ] {
+        assert!(LoadEnd::Arrivals(end).failed(), "{end:?}");
+    }
 }
 
 #[test]
@@ -515,20 +617,20 @@ fn the_wrong_number_of_executors_is_refused() {
 #[test]
 fn refusals_come_in_their_order() {
     assert_eq!(
-        refused(true, vec![not_closed("s0"), plain("s1")], 2),
+        refused(true, vec![request_rated("s0"), plain("s1")], 2),
         Some(CoordinatorError::RequestRate { scenario: None })
     );
     assert_eq!(
-        refused(false, vec![rated(not_closed("s0")), plain("s1")], 2),
-        Some(CoordinatorError::NotClosed { scenario: 0 })
+        refused(false, vec![rated(request_rated("s0")), plain("s1")], 2),
+        Some(CoordinatorError::RequestRateLoad { scenario: 0 })
     );
     assert_eq!(
-        refused(false, vec![rated(plain("s0")), not_closed("s1")], 2),
+        refused(false, vec![rated(plain("s0")), request_rated("s1")], 2),
         Some(CoordinatorError::RequestRate { scenario: Some(0) })
     );
     assert_eq!(
-        refused(false, vec![plain("s0"), not_closed("s1")], 1),
-        Some(CoordinatorError::NotClosed { scenario: 1 })
+        refused(false, vec![plain("s0"), request_rated("s1")], 1),
+        Some(CoordinatorError::RequestRateLoad { scenario: 1 })
     );
 }
 
@@ -563,22 +665,22 @@ fn run_end_fails_on_any_failed_hook_or_user() {
         &|end| end.scenarios[0].setup = Some(failed.clone()),
         &|end| end.scenarios[0].teardown = Some(failed.clone()),
         &|end| {
-            end.scenarios[0].users = Some(ClosedEnd {
+            end.scenarios[0].users = Some(LoadEnd::Closed(ClosedEnd {
                 unfinished: 1,
                 ..CLEAN
-            });
+            }));
         },
         &|end| {
-            end.scenarios[0].users = Some(ClosedEnd {
+            end.scenarios[0].users = Some(LoadEnd::Closed(ClosedEnd {
                 failed_setups: 1,
                 ..CLEAN
-            });
+            }));
         },
         &|end| {
-            end.scenarios[0].users = Some(ClosedEnd {
+            end.scenarios[0].users = Some(LoadEnd::Closed(ClosedEnd {
                 failed_teardowns: 1,
                 ..CLEAN
-            });
+            }));
         },
     ];
     for (index, change) in changes.iter().enumerate() {
@@ -791,10 +893,10 @@ fn an_early_scenario_ends_without_waiting_for_the_other() {
     let ran = run_plan(file_plan(vec![], vec![get("/ft")], vec![s0, s1]));
     assert_eq!(
         ran.end.scenarios[0].users,
-        Some(ClosedEnd {
+        Some(LoadEnd::Closed(ClosedEnd {
             failed_setups: 2,
             ..CLEAN
-        })
+        }))
     );
     assert_eq!(ran.ledger.times("s0", "/st"), [secs(1)]);
     assert_eq!(ran.ledger.times("s1", "/st"), [secs(5)]);
@@ -817,10 +919,10 @@ fn an_unfinished_user_fails_the_run() {
         RunEnd {
             file_setup: HookEnd::Completed,
             scenarios: vec![ScenarioEnd {
-                users: Some(ClosedEnd {
+                users: Some(LoadEnd::Closed(ClosedEnd {
                     unfinished: 1,
                     ..CLEAN
-                }),
+                })),
                 ..RAN
             }],
             file_teardown: HookEnd::Completed,
