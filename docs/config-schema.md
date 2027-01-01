@@ -308,7 +308,7 @@ Each user runs its scenario's `vu_setup` once, before its first iteration, for e
 - **A `vu_setup` that fails** (it ends as failed, as under [How a hook run ends](#how-a-hook-run-ends)): the user runs no iteration, still runs `vu_teardown`, and is retired for the rest of the run. No new user takes its number, also when a ramp falls and rises again, so its place stays empty and the level runs fewer users. A required step of `vu_teardown` that reads a value `vu_setup` never wrote fails as `unset_variable`, so guard it with an `if` on `{ var: token, exists: true }`.
 - **A `vu_teardown` that fails:** the user's number is free as usual, unless its `vu_setup` failed.
 - **The run:** any failed hook fails the run. An optional step that fails doesn't fail its hook.
-- **Stopping:** a stop doesn't cut a hook short. A user told to stop during `vu_setup` finishes it, runs no iteration, then runs `vu_teardown`. One told to stop during an iteration finishes it, then runs `vu_teardown`. Its place stays taken until `vu_teardown` ends.
+- **Stopping:** a stop doesn't cut a hook short. A user told to stop during `vu_setup` finishes it, runs no iteration, then runs `vu_teardown`. One told to stop during an iteration finishes it, then runs `vu_teardown`. Under a `request_rate` load, the iteration instead stops at the load's end (see [`request_rate`](#request_rate)). Its place stays taken until `vu_teardown` ends.
 
 ## `load`
 
@@ -407,7 +407,7 @@ load:
 
 **Users.** The `vus` users all start at time zero, when the scenario's `setup` completed, and run iterations back to back, as `closed_vus` users do, with `vu_setup` first and `vu_teardown` last (see [Per-user hooks](#per-user-hooks)). Each request in an iteration waits for the load's next turn. The load never adds a user, and a user retired by its `vu_setup` leaves its place empty. When every user is busy, turns pass unused and are lost, so the rate achieved falls below the target.
 
-**The end.** No request starts at or after `duration` or the last stage's end, a retry or a redirect included. Requests already sent finish: their responses are read, and their steps' checks and `extract` run. An iteration stops when its next request's turn would come at or after the end, or at the end itself when it is in a `wait` or in any step other than a request already sent. A stop isn't a failure. The step refused its turn ends as a stop, and its report keeps the attempts it made. The user then runs `vu_teardown`, paced only by `max_request_rate`. When a turn is past both the end and a `repeat`'s `deadline`, whichever comes first decides: the end stops the iteration, and the deadline fails the step as `deadline`.
+**The end.** No request of an iteration starts at or after `duration` or the last stage's end, a retry or a redirect included. A request in flight finishes: its response is read, and its step's checks and `extract` run. An iteration stops when its next request's turn would come at or after the end, or at the end itself when none of its requests is in flight, as in a `wait` or a retry's `backoff`. A stop isn't a failure. The step refused its turn ends as a stop, and its report keeps the attempts it made. A user still in its `vu_setup` at the end finishes it and runs no iteration, as under `closed_vus`. Each user then runs `vu_teardown`, paced only by `max_request_rate`. When a turn is past both the end and a `repeat`'s `deadline`, whichever comes first decides: the end stops the iteration, and the deadline fails the step as `deadline`.
 
 These rules take effect in Phase 5.
 
